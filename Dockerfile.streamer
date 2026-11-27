@@ -1,0 +1,12 @@
+# Production image for Cinema Hub Streamer (边下边播 + ffmpeg)
+FROM python:3.13-alpine
+WORKDIR /app
+
+RUN apk add --no-cache ffmpeg
+
+COPY tools/streamer.py /app/streamer.py
+COPY tools/streamerlib /app/streamerlib
+COPY tools/static /app/static
+
+EXPOSE 8900
+CMD ["python3", "-u", "streamer.py"]

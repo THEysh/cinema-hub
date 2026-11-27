@@ -1,0 +1,12 @@
+# 全部强制 LF：这些文件会 bind mount 进 Linux 容器（Alpine / .NET / Python）。
+# CRLF 会让 tmdb_hosts_sync.sh 报 `not found`（shebang 尾部带了 \r），
+# 也会给 .py 混进无意义的行尾差异。工作区 checkout 也保持 LF。
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.html text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.png binary
+*.jpg binary
+*.db binary

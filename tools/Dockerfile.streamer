@@ -1,0 +1,15 @@
+# streamer 的运行环境：python + ffmpeg。
+#
+# 为什么需要这个文件：streamer.py 本身只用标准库，但「浏览器有声播放」和
+# 「内嵌字幕抽取」都要调 ffmpeg/ffprobe。之前在容器里手动 apk add 过一次，
+# 那只是可写层，`docker compose up -d` 重建容器就没了 —— 表现是页面还能开、
+# 一播就 500「容器里没有 ffmpeg」。所以固化进镜像。
+#
+# 构建（Docker Hub 直连不通，base 用本地已有的 python:3.13-alpine）：
+#   docker compose build streamer
+FROM python:3.13-alpine
+
+# --no-cache：镜像里不留 apk 索引，省 5MB；ffmpeg 约 90MB，解出 ffmpeg/ffprobe
+RUN apk add --no-cache ffmpeg
+
+WORKDIR /app

@@ -1,0 +1,25 @@
+# 可选层：Jellyfin 走 NVIDIA NVENC 硬件转码
+#
+# 用法（.env）：COMPOSE_FILE=docker-compose.yml;docker-compose.gpu.yml
+#
+# ★ 没有 N 卡（或没装 NVIDIA 驱动 / 没装 Docker 的 nvidia runtime）**千万别启用**：
+#   `driver: nvidia` 找不到显卡时容器直接起不来（could not select device driver），
+#   报错在 `docker compose up` 那一步，页面根本打不开。
+#   纯 CPU 软转的后果是 4K/HEVC 只有 1~3x 速度、缓冲很薄，1080p 一般还行。
+#
+# capabilities 必须带 video：缺了会出现「容器里 nvidia-smi 正常、ffmpeg 报
+# Cannot load libnvidia-encode.so」这种半通状态（2026-11-05 踩过）。
+services:
+  jellyfin:
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-compute,video,utility}
+    # 等价 `--gpus all`（compose v2 起会把 reservations 翻译成 device request）。
+    # 不写 runtime: nvidia 是为了不依赖 daemon 的默认 runtime。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-all}
+              capabilities: [gpu]

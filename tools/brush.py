@@ -1,0 +1,2225 @@
+"""馒头刷流引擎（只服务 M-Team，不碰影视入库）。
+
+## 刷流的原理（决定了这里的每一条规则）
+
+免费种只解决「下载量不计」，上传量来自**发布后涌入的下载者**。所以刷流的
+本质是「抢首发窗口的做种位」：发布 1 小时内、做种个位数、等种上百人的种，
+进去就是独家供给；晚 3 小时进场，做种数已经几十上百，只能分汤。
+
+实测（2026-11-04，馒头免费种按发布时间倒序）：
+    发布 1.3h / 1 个做种 / 455 人等 / 31.4GB   ← 最优
+    发布 0.5h / 3 个做种 / 363 人等 / 42.9GB
+    发布 1.6h / 216 个做种 / 313 人等          ← 已经饱和，进去等于白下
+所以打分是 `新鲜度 × √(等种/做种) × 体积系数`，而不是「挑热门」。
+
+## 三条硬边界（本文件存在的意义）
+
+1. **落点 `{盘根}/brush`**，与 `media` / `downloads` / `temp_dl` **平级**。
+   organizer 只扫 `downloads/<分类>` 和 `media/<kind>`，所以刷流种永远不会被
+   当成待入库资源，也永远不会进 `_state["organized"]` —— 这样它既不占媒体库，
+   也不会被「三向删除」当成用户删掉的条目去删种子。
+   ★ 绝不能放 `downloads/brush`：downloads 根目录下任何未注册的子目录都会被
+     `scan_once()` 当「无分类条目」逐条 `organize_entry()`，几十个刷流种会
+     批量链进 media/other。
+
+2. **只打 tag `brush`，不建 qB 分类**。qB 的分类树被 finder 当「下载目录映射」
+   用（`cat_of_path` 反推 cat_key），塞一个 `brush` 进去会污染任务列表的分类判定。
+
+3. **删除连带文件一起清，判据只认路径**：`save_path` / `content_path` 落在 brush
+   根下就是刷流资源，`tag` 只当辅助。这个目录是刷流专用区，organizer 不扫、媒体库里
+   也没有它的硬链接，「删种子留着文件」没有意义。真正保护影视资源的那道闸是
+   「路径不在 brush 根下」。
+   ★ `_on_brush_root()` 必须认「等于根」：qB 报的 `save_path` 就是 brush 根本身，
+     只判 `startswith(root + "/")` 会永远不匹配（2026-11-04 九条孤儿种子的根因）。
+
+## 免费期的账
+
+家用 IP 在免费期内下载不计流量；免费期一结束，还在下的部分开始全额计。
+所以「免费剩余 < 预计下完时间」的种，加了就是纯亏。这里用
+`min_free_left_h` + 「到期仍未下完立即删」两道闸挡住。
+"""
+import json
+import math
+import os
+import re
+import shutil
+import threading
+import time
+from datetime import datetime
+
+import organizer            # 只读用：DISKS / STATE_DIR
+
+BRUSH_DIRNAME = "brush"
+STATE_FILE = os.path.join(organizer.STATE_DIR, "brush.json")
+
+# 默认策略。改值走前端 POST /api/brush/config，落 brush.json，重启不丢。
+DEFAULTS = {
+    "enabled": False,          # 全自动开关，默认关：第一次部署不该自己动磁盘
+    "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
+    "size_min_gb": 15,         # 太小上传天花板低（几小时就吃满）
+    "size_max_gb": 150,
+    # 成人区几乎全是合集，单种常在 100GB~1.3TB，用综合区的上限会把这一区全挡掉。
+    # 单独放宽，实际能不能加还得过磁盘配额那一关。
+    "size_max_adult_gb": 400,
+    "max_active": 3,           # 同时刷几个；家宽上行有限，3 个就够吃满
+    # 自动加种的分数门槛：宁可让槽位空着，也不为了填满去加低分种。
+    # 实测候选池里 0.2~0.6 分的那批（做种 60~280）加了基本刷不出东西，
+    # 却要占 70~90GB 磁盘好几天。手动点「加入」不受这个门槛限制。
+    "min_score": 1.0,
+    "quota_ratio": 0.10,       # 每盘最多占「剩余空间」的比例
+    "quota_cap_gb": 0,         # 0 = 不额外封顶
+    "min_free_after_gb": 25,   # 加种后盘里至少还要剩这么多，别把盘塞死
+    # ★ 新下载默认存到哪块盘：auto = 按配额自动挑（老行为）；d1/d2... = 固定那块。
+    #   2026-11-26 H: 盘坏了之后，用户要求「存储做到 I: 盘」，把这里设成 d2 即可，
+    #   自动刷流和手动加种都会落到 /data/d2，不再往坏盘上写。
+    "default_disk": "auto",
+    "keep_hours": 24,          # 做种多久后删（家用 IP 没有盒子那套 3×体积限制）
+    "min_leech": 20,           # 等种人数下限：没人要的种挂了也不产上传
+    "max_seeders": 300,        # 做种人数上限：超过就是红海，抢不到
+    "min_free_left_h": 3.0,    # 免费期至少还剩这么久才考虑
+    "max_age_h": 12,           # 太老的免费种（别人早刷完了）不看
+    "api_gap_sec": 180,        # 两次搜馒头的最小间隔：避开「請求過於頻繁」
+    # ★ 死种判据（2026-11-06）：progress 一直 0、0 速、无可用分片的种是「断种」，
+    #   不是「独家供给」。加入超过 dead_after_h 仍 0% 就判死删除；dead_grace_h
+    #   是保护性宽限（刚发布的新种可能还没出源），宽限期内绝不判死。
+    "dead_after_h": 6,         # 加入后 progress 仍 0 超过这个小时数 → 死种
+    "dead_grace_h": 3,         # 加入后这个小时内绝不判死（避免误删刚发布新种）
+    # 估下载速度用的兜底值（MB/s）；0 = 用实测。意义见 `_est_speed_mbps()`。
+    "assume_dl_mbps": 0,
+    "loop_sec": 60,            # 清理轮询
+    "dl_limit_mbps": 0,        # 0 = 不限速
+}
+
+_lock = threading.RLock()   # RLock：读侧也要加锁（见 _disk_state），
+                            # 免得「锁内再取一次锁」把扫描线程锁死
+_started = False
+_cfg = dict(DEFAULTS)
+_QB_DOWN_MSG = "qB 没响应，这一轮什么都没做（不动记录、不删文件）"
+
+_HASH40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _num_or(v, dflt=0.0):
+    """把任何东西变成**有限**数字（NaN/inf/字符串/None 都归 dflt）。
+
+    ★ 2026-11-20（第二十二轮）：state 里的 items 可能是手写/旧版本/中断写入留下的
+      畸形条目（`size: "很大"`、`added: "昨天"`），`status()` 原来直接 `int(...)`
+      就 ValueError → `/api/brush/status` 500 → 刷流卡整块空白。
+    """
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return dflt
+    if x != x or x in (float("inf"), float("-inf")):
+        return dflt
+    return x
+
+
+def _norm_item(key, it):
+    """把一条刷流记录规整成「我们敢用」的形状；认不出就返回 None（丢弃）。
+
+    必须丢弃的只有两种：不是对象、hash 认不出。其余字段一律就地夹正，
+    因为把这些条目扔掉等于「忘了这颗种子在刷流」—— 脱管也不该悄悄发生。
+    """
+    if not isinstance(it, dict):
+        return None
+    h = it.get("hash")
+    h = (h.strip().lower() if isinstance(h, str) else "") or str(key or "").strip().lower()
+    if not _HASH40.match(h):
+        return None
+    out = dict(it)
+    out["hash"] = h
+    out["added"] = _num_or(it.get("added"), 0.0)
+    out["size"] = int(_num_or(it.get("size"), 0))
+    for k in ("name", "tag", "mode", "hold", "free_end"):
+        if k in out and not isinstance(out.get(k), (str, int, float, type(None))):
+            out[k] = ""
+    return out
+
+_state = {
+    "items": {},        # hash -> {tid,name,size,save_path,added,free_end,mode}
+    "log": [],          # 最近 60 条事件
+    "last_api": 0.0,    # 上次搜馒头的时间
+    "last_round": 0.0,
+    "error": "",
+    "stats": {"added": 0, "deleted": 0, "uploaded": 0},
+}
+
+# 由 server.configure() 注入，避免循环 import
+_qb = None           # QB 客户端（需要 .call / .add_brush_file / .delete_hashes）
+_search = None       # (mode, page, size) -> rows
+_torrent = None      # (tid) -> {raw, info_hash, name}
+_throttle = None     # () -> (剩余秒数, 连续命中档位)；馒头限速状态
+
+
+def configure(qb, search, torrent, throttle=None):
+    """注入外部依赖。server.py 在 main() 里调一次。
+
+    `throttle` 让刷流页能把「馒头在限流」和「真的出错」分开显示 ——
+    限流是等一会儿就好的事，不该吓成红字错误。
+    """
+    global _qb, _search, _torrent, _throttle
+    _qb, _search, _torrent, _throttle = qb, search, torrent, throttle
+
+
+# ---------------------------------------------------------------- 持久化
+def _atomic_json(path, obj):
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception as exc:      # noqa: BLE001
+        print(f"[brush] 写状态失败：{type(exc).__name__}: {exc}", flush=True)
+
+
+QUOTA_FLOOR = 0.05      # 低于这个比例，一颗常见的免费种都放不下（见 _load）
+
+
+def _load():
+    global _cfg, _state
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return
+    # ★ 2026-11-20 实测：brush.json 里只要是一段「合法 JSON 但不是对象」的内容
+    #   （`null` / `1.5` / `"hi"` / `[1,2]` / `true`），下面 `data.get(...)` 就抛
+    #   AttributeError；而 `start()`（服务启动时会调）第一件事就是 `_load()`，于是
+    #   **整个找片助手起不来**。一份写坏的状态文件不该让服务开不了机。
+    if not isinstance(data, dict):
+        print("[brush] 状态文件形状不对（%s），按「没配置过」处理"
+              % type(data).__name__, flush=True)
+        return
+    cfg = data.get("config")
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            if k not in DEFAULTS:
+                continue
+            dv = DEFAULTS[k]
+            # 只做形状校验，不做区间夹取：加载时不该悄悄改用户的策略再回写文件。
+            # 类型对不上就整条丢掉（宁可用默认值，也不要让 `max_active="abc"` 进来，
+            # 那会在主循环里 `>= "abc"` 抛 TypeError，把刷流整个卡死）。
+            if isinstance(dv, bool):
+                ok = isinstance(v, bool)
+            elif isinstance(dv, int):
+                ok = isinstance(v, int) and not isinstance(v, bool)
+            elif isinstance(dv, float):
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool)
+            elif isinstance(dv, list):
+                # 分区名要过滤：写坏的 modes 里混进 'zzz' 会让每轮都去查一个不存在的
+                # 分区（站方直接报错，候选池永远空着）。
+                v = [str(x) for x in v if str(x) in ("normal", "adult")]
+                ok = bool(v)
+            else:
+                ok = isinstance(v, str)
+            if ok:
+                _cfg[k] = v
+    # ★ 配额比例的「历史默认值」太紧：0.02 在 2.5 TB 的盘上只有 ~46 GB，
+    #   而馒头当天的免费种基本都在 50~76 GB —— 于是引擎每轮都跳过，界面上只有
+    #   「活跃 0」。低于下界直接抬到本文件里的 DEFAULTS，并明确打印一次。
+    try:
+        qr = float(_cfg.get("quota_ratio") or 0)
+        if 0 < qr < QUOTA_FLOOR:
+            _cfg["quota_ratio"] = DEFAULTS["quota_ratio"]
+            print("[brush] 配额占比 %.0f%% 太紧（一颗常见免费种都放不下），"
+                  "已放宽到 %.0f%%；想更保守可以在页面上调回去"
+                  % (qr * 100, DEFAULTS["quota_ratio"] * 100), flush=True)
+            _save()
+    except (TypeError, ValueError):
+        _cfg["quota_ratio"] = DEFAULTS["quota_ratio"]
+    items = data.get("items")
+    if isinstance(items, dict):
+        clean = {}
+        for k2, v2 in items.items():
+            norm = _norm_item(k2, v2)
+            if norm:
+                clean[norm["hash"]] = norm
+        if len(clean) != len(items):
+            print("[brush] 状态里有 %d 条记录形状不对，已规整/丢弃"
+                  % (len(items) - len(clean)), flush=True)
+        _state["items"] = clean
+    st = data.get("stats")
+    if isinstance(st, dict):
+        _state["stats"].update({k3: v for k3, v in st.items()
+                                if k3 in _state["stats"] and isinstance(v, int)})
+
+
+def _save():
+    with _lock:
+        snap = {"config": dict(_cfg), "items": dict(_state["items"]),
+                "stats": dict(_state["stats"])}
+    _atomic_json(STATE_FILE, snap)
+
+
+def _log(msg):
+    line = "%s %s" % (time.strftime("%m-%d %H:%M:%S"), msg)
+    _state["log"].append(line)
+    if len(_state["log"]) > 60:
+        del _state["log"][:len(_state["log"]) - 60]
+    print("[brush] " + msg, flush=True)
+
+
+# ---------------------------------------------------------------- 目录与配额
+def disk_brush_root(disk):
+    """刷流根：与 media / downloads / temp_dl 平级，永不进 organizer 的扫描范围。"""
+    return os.path.join(disk["root"], BRUSH_DIRNAME)
+
+
+def _free_bytes(path):
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
+
+
+def _disk_state(progress=None):
+    """每块盘的刷流配额与已占用。空盘/掉线盘自然算出 0 配额。
+
+    `progress` 传 {hash: 0~1} 就复用调用方已经拿到的 qB 数据，不传则自己拉一次。
+
+    ★ 已占用不能直接累加 `size`：qB 开了预分配，**一旦开始下载就占满整个文件**，
+      但完全没开始（progress=0）的种一个字节都不占。实测 d2 配额显示 256G 里
+      130.8G 是一个 0% 空壳，虚高的配额会让自动加种以为盘满了、直接停摆。
+    """
+    if progress is None:
+        progress = {}
+        alive, ok = _qb_brush_map()
+        if ok:
+            for h, r in alive.items():
+                try:
+                    progress[h] = float(r.get("progress") or 0)
+                except (TypeError, ValueError):
+                    progress[h] = 0.0
+    out = []
+    for d in organizer.DISKS:
+        root = disk_brush_root(d)
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError:
+            continue
+        free = _free_bytes(root)
+        if free <= 0:
+            continue
+        quota = int(free * float(_cfg["quota_ratio"]))
+        cap = int(float(_cfg["quota_cap_gb"]) * 1024 ** 3)
+        if cap > 0:
+            quota = min(quota, cap)
+        used = 0
+        # ★ 加锁拍快照：/api/brush/status 每 5 秒从 HTTP 线程调到这里，而
+        #   刷流线程同时在 add/clean 里增删 items —— 直接迭代实时 dict 会抛
+        #   RuntimeError: dictionary changed size during iteration，
+        #   上层一吞就变成「面板偶发 500 / 候选偶发 502」。
+        with _lock:
+            snap = list(_state["items"].items())
+        for h, it in snap:
+            if not isinstance(it, dict):        # 第二十二轮：畸形条目跳过
+                continue
+            if (it.get("save_path") or "").startswith(root + "/"):
+                p = progress.get(h)
+                # 没有 qB 信息（种子已不在）时按满额算，宁可少加也不要把盘塞死
+                if p is None or p > 0:
+                    used += int(it.get("size") or 0)
+        out.append({"id": d["id"], "root": d["root"], "dir": root,
+                    "free": free, "quota": quota, "used": used})
+    return out
+
+
+def _room_bytes():
+    """每块盘「还能放多久」的最大值（字节）；盘读不到返回 None。
+
+    口径：`min(配额剩余, 实际剩余 - 保留量)`，两块盘取最大 —— 与 `_pick_disk` 一致。
+    """
+    try:
+        keep = int(float(_cfg["min_free_after_gb"]) * 1024 ** 3)
+        return max([min(ds["quota"] - ds["used"], ds["free"] - keep)
+                    for ds in _disk_state()] or [0])
+    except Exception:            # noqa: BLE001
+        return None
+
+
+def _gb(n):
+    """字节 → 「12.3 GB」这种人话。"""
+    try:
+        x = float(n or 0)
+    except (TypeError, ValueError):
+        x = 0.0
+    if x >= 1024 ** 4:
+        return "%.2f TB" % (x / 1024 ** 4)
+    if x >= 1024 ** 3:
+        return "%.1f GB" % (x / 1024 ** 3)
+    return "%.0f MB" % (x / 1024 ** 2)
+
+
+def disk_choices():
+    """「下载到哪块盘」的选项表：界面下拉框和 GET /api/disks 共用。
+
+    比 `_disk_state()` 多三样：给人看的 label、四舍五入的 free_gb、
+    以及「现在默认是哪块」。掉线的盘也会列出来（online=False），
+    这样用户能看见「盘不在了」，而不是从下拉框里神秘消失。
+    """
+    try:
+        states = {ds["id"]: ds for ds in _disk_state()}
+    except Exception:            # noqa: BLE001
+        states = {}
+    dflt = str(_cfg.get("default_disk") or "auto")
+    out = []
+    for d in organizer.DISKS:
+        ds = states.get(d["id"]) or {}
+        free = int(ds.get("free") or 0)
+        writable = organizer._is_disk_writable(d["id"]) if hasattr(organizer, "_is_disk_writable") else True
+        out.append({
+            "id": d["id"], "label": d.get("label") or d["id"], "root": d["root"],
+            "dir": ds.get("dir") or disk_brush_root(d),
+            "free": free, "free_gb": round(free / 1024 ** 3, 1),
+            "quota": int(ds.get("quota") or 0), "used": int(ds.get("used") or 0),
+            "online": free > 0, "is_default": dflt == d["id"],
+            "writable": writable, "mode": "rw" if writable else "ro",
+        })
+    return {"disks": out, "default": dflt}
+
+
+def _choose_target(size, disk=None):
+    """这颗种下到哪块盘。返回 (ds, dir, err)。
+
+    用户明确指定了盘 → 就按那块盘算配额（不满意就报错，别偷偷换盘 ——
+    「我明明选了 I 盘，怎么落到 H 盘上了」是不可接受的）；
+    没指定 / auto → 老行为：按配额自动挑富余最多的那块。
+    """
+    want = str(disk or _cfg.get("default_disk") or "auto").strip().lower()
+    try:
+        states = _disk_state()
+    except Exception as exc:            # noqa: BLE001
+        return None, "", "盘状态读不出来：%s: %s" % (type(exc).__name__, exc)
+    if want in ("", "auto"):
+        pick = _pick_disk(size)
+        if not pick:
+            return None, "", ("磁盘配额不足（可调大占比或先删旧的；"
+                              "也可以在「保存到」里指定盘）")
+        return pick["ds"], pick["ds"]["dir"], ""
+    if hasattr(organizer, "_is_disk_writable") and not organizer._is_disk_writable(want):
+        return None, "", "%s 已设为只读（停止写入），请先恢复写入或选择其他盘" % want
+    keep = int(float(_cfg["min_free_after_gb"]) * 1024 ** 3)
+    for ds in states:
+        if ds["id"] != want:
+            continue
+        left = ds["quota"] - ds["used"]
+        if size and left < size:
+            return None, "", ("%s 的刷流配额不够：这颗 %s，配额只剩 %s"
+                              "（可调大配额占比，或先删几个旧种）"
+                              % (want, _gb(size), _gb(max(left, 0))))
+        if size and ds["free"] - size < keep:
+            return None, "", ("%s 实际只剩 %s，下完这颗 %s 之后不到保留量 %s"
+                              % (want, _gb(ds["free"]), _gb(size), _gb(keep)))
+        return ds, ds["dir"], ""
+    ids = ", ".join(x["id"] for x in states) or "无"
+    return None, "", "指定的盘 %s 不可用（当前可用：%s）" % (want, ids)
+
+
+def _pick_disk(size):
+    """挑一块盘：可写、配额还有富余、且加完不至于挤爆。富余最多的优先。"""
+    best = None
+    for ds in _disk_state():
+        if hasattr(organizer, "_is_disk_writable") and not organizer._is_disk_writable(ds["id"]):
+            continue
+        left = ds["quota"] - ds["used"]
+        keep = int(float(_cfg["min_free_after_gb"]) * 1024 ** 3)
+        if left < size or ds["free"] - size < keep:
+            continue
+        if not best or left > best["left"]:
+            best = {"ds": ds, "left": left}
+    return best
+
+
+# ---------------------------------------------------------------- 候选与打分
+def _parse_dt(s):
+    s = (s or "").replace("/", "-").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _est_speed_mbps():
+    """估这颗种大概能跑多快（MB/s），用来判断「免费期内下得完吗」。
+
+    ★ 这一条是实测逼出来的：2026-11-04 实测家宽下行对冷门新种只有 0.8MB/s，
+      而候选池里一颗 43GB 的种免费只剩 5.4 小时 —— 按 0.8MB/s 要下 15 小时，
+      加进去必然「免费期结束还没下完」，到点被删，白烧 43GB 下载量和磁盘。
+      打分只看「等种/做种」会漏掉这一层，所以必须有速度维度。
+
+    取值顺序：配置 assume_dl_mbps > 正在刷的种的实测速度 > 全局下载速度 > 5MB/s。
+    实测值来自 qB 自己的 dlspeed，不需要额外探测。
+    """
+    if float(_cfg.get("assume_dl_mbps") or 0) > 0:
+        return float(_cfg["assume_dl_mbps"])
+    # 用**峰值**而不是瞬时值：瞬时速度随时在抖，某颗慢种不该把全站的估算拖死。
+    # 再给一个 3MB/s 的保守下限：这一项只用来「粗筛」，真正兜底的是
+    # 「免费期结束仍未下完 → 立刻删」。下限压到实测的 1MB/s 会让候选池直接归零
+    # （实测发生过），等于把这个功能关掉；下限放到 5MB/s 又会放过明显下不完的种。
+    best = 0.0
+    with _lock:                     # 同 _disk_state：HTTP 线程会调到这里
+        snap = list(_state["items"].values())
+    for it in snap:
+        try:
+            best = max(best, float(it.get("dl_peak") or it.get("dl_mbps") or 0))
+        except (TypeError, ValueError):
+            continue
+    return max(3.0, best)
+
+
+def _score(row, now):
+    """返回 (score, 归一化后的字段)；不合格返回 None。
+
+    打分三项相乘，每一项都对应一条真实约束：
+      · 新鲜度 exp(-age/12)：发布 12 小时就只剩 37%，24 小时 13% —— 首发窗口
+        是全部上传量的来源，与「做种人数」是同一件事的两面。
+      · 供需 √(等种/做种)：等的人多、有货的人少 → 你进去就是主要供给。
+      · 体积系数：15~80GB 满分（下载者要搬的数据多、几小时吃不饱）；超过
+        80GB 要打折 —— 免费期内下不完的风险陡增（下不完就全额计流量）。
+    """
+    st = row.get("status") or {}
+    try:
+        size = int(row.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if not size:
+        return None
+    size_gb = size / 1024.0 ** 3
+    lo = float(_cfg["size_min_gb"])
+    hi = float(_cfg["size_max_adult_gb"] if row.get("_mode") == "adult"
+               else _cfg["size_max_gb"])
+    if size_gb < lo or size_gb > hi:
+        return None
+    seeders = int(st.get("seeders") or 0)
+    leechers = int(st.get("leechers") or 0)
+    # ★ 断种直接过滤（2026-11-06）：seeders=0 大概率是「没源」而非「独家供给」。
+    #   发布者一旦上线就会立即做种（seeders≥1），seeders=0 几乎等于死种，
+    #   加进来只会 0 速白占槽位 + 磁盘。实测这类种 availability=0，一字节下不动。
+    if seeders <= 0:
+        return None
+    if seeders > int(_cfg["max_seeders"]):
+        return None
+    if leechers < int(_cfg["min_leech"]):
+        return None
+    created = _parse_dt(row.get("createdDate") or st.get("createdDate"))
+    if not created:
+        return None
+    age_h = (now - created).total_seconds() / 3600.0
+    if age_h < 0 or age_h > float(_cfg["max_age_h"]):
+        return None
+    end = _parse_dt(st.get("discountEndTime"))
+    # 没有结束时间 = 全站活动/永久免费，按「很久」算（不会因此被排除）
+    left_h = (end - now).total_seconds() / 3600.0 if end else 999.0
+    if left_h < float(_cfg["min_free_left_h"]):
+        return None
+    # 免费期内下得完吗？留 1.6 倍余量（速度会抖，免费结束那一刻还在下就全额计流量）
+    speed = _est_speed_mbps()
+    est_h = size_gb * 1024.0 / max(0.2, speed) / 3600.0
+    if left_h < 900 and est_h * 1.6 > left_h:
+        return None
+    discount = str(st.get("discount") or "FREE")
+    fresh = math.exp(-max(0.0, age_h) / 12.0)
+    supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
+    if 15 <= size_gb <= 80:
+        vf = 1.0
+    elif size_gb < 15:
+        vf = 0.78
+    else:
+        vf = 0.85
+    # 2x 免费 = 上传翻倍，同样体积收益高一档
+    multi = 1.5 if "2X" in discount else 1.0
+    return {
+        "tid": str(row.get("id") or ""),
+        "name": (row.get("name") or "").strip(),
+        "size": size,
+        "size_gb": round(size_gb, 1),
+        "seeders": seeders,
+        "leechers": leechers,
+        "age_h": round(age_h, 1),
+        "free_left_h": round(left_h, 1) if left_h < 900 else None,
+        "discount": discount,
+        "mode": row.get("_mode") or "normal",
+        "score": round(fresh * supply * vf * multi, 2),
+        "why": ("首发窗口" if age_h < 2 and seeders < 10 else
+                "供需失衡" if supply > 1.5 else "常规"),
+    }
+
+
+_LAST_CAND = {"ts": 0.0, "rows": []}
+# 按模式缓存：馒头对同一 IP 有频率限制（实测触发后本地要静默 120 秒，
+# 而且会连带影响「搜索」页），所以**每个模式的一次真实请求必须按 api_gap_sec
+# 摊开**。前端 60~90 秒轮一次页面、每次都会打这个函数，如果每次都转成
+# 2 个站方请求，几分钟就被限速 —— 必须在这里挡住，而不是靠前端自觉。
+_MODE_CACHE = {}
+# ★ 每个模式的错误单独记，最后再合成一条：曾经在这里被「后一个模式成功就把
+#   error 清空」坑过 —— 综合区被限速、成人区正常，页面显示「没有符合条件的
+#   免费种」，看起来像策略太严，实际是根本没查成。
+#   mode -> {"text": 文案, "ts": 时间}
+#
+# ★ 为什么必须带时间戳（2026-11-10 现场）：用户在刷流正常运行时仍然看到
+#   「馒头限流，暂时取不到新种」，而后端日志里一条限流记录都没有、档位全程 0。
+#   原因是提示**粘住**了：① _fetch_mode 命中缓存时直接 return、不清错误；
+#   ② 分区交替后每个分区隔一轮才真查，清错机会减半；③ 槽位满时 _auto_fill
+#   直接 return，根本不调 candidates()，连刷新都没有。一次几秒的瞬时限流
+#   可以在页面上挂几个小时。现在靠 ERR_TTL 让它自己过期。
+_MODE_ERR = {}
+ERR_TTL = float(os.environ.get("BRUSH_ERR_TTL", "300"))   # 错误提示的保鲜期
+# 这次该真查哪个分区。站方按**请求数**限速（1 req/s、突发 3），两个分区连着查
+# 就是翻倍请求；候选池本来 90 秒才刷新一次，交替查的代价只是「另一个分区晚一轮
+# 更新」，换来的是不再撞限流。
+_MODE_TURN = {"i": -1}
+
+
+def _mode_err_texts(now=None):
+    """当前还在保鲜期内的分模式错误文案（顺带把过期的清掉）。"""
+    now = time.time() if now is None else now
+    out = []
+    for mode in list(_MODE_ERR):
+        rec = _MODE_ERR.get(mode)
+        if not isinstance(rec, dict):
+            _MODE_ERR.pop(mode, None)      # 旧格式/脏数据，直接丢
+            continue
+        if now - float(rec.get("ts") or 0) > ERR_TTL:
+            _MODE_ERR.pop(mode, None)      # 过期：这次限流早就过去了
+            continue
+        out.append(rec.get("text") or "")
+    return [t for t in out if t]
+
+
+def _mode_list():
+    return list(_cfg.get("modes") or ["normal"])
+
+
+def _next_mode(modes):
+    if not modes:
+        return ""
+    if len(modes) == 1:
+        return modes[0]
+    _MODE_TURN["i"] = (_MODE_TURN["i"] + 1) % len(modes)
+    return modes[_MODE_TURN["i"]]
+
+
+def _cached_mode(mode):
+    """只看缓存，不发请求（轮空的那个分区用它）。"""
+    return (_MODE_CACHE.get(mode) or {}).get("rows") or []
+
+
+def _throttle_state():
+    """(剩余秒数, 连续命中档位)。没注入就当没被限速。"""
+    try:
+        left, level = _throttle() if _throttle else (0.0, 0)
+        return float(left or 0), int(level or 0)
+    except Exception:      # noqa: BLE001
+        return 0.0, 0
+
+
+def _err_text(mode, exc):
+    """把异常翻译成一句人话。
+
+    ★ 绝不能直接把 `type(exc).__name__` 甩给用户：`MteamThrottled: 請求過於頻繁`
+    这种既有内部类名又有繁体站方原文，用户只会以为功能坏了。
+    """
+    name = type(exc).__name__
+    if name == "MteamThrottled" or "频繁" in str(exc) or "頻繁" in str(exc):
+        # 不带剩余秒数：那会让这条文案每轮都变，前端跟着闪。
+        # 精确的「还剩多久」由前面对着 throttle.left 倒计时显示。
+        return "%s区：馒头限流，暂时取不到新种" % ("成人" if mode == "adult" else "综合")
+    return "%s区拉取失败：%s" % ("成人" if mode == "adult" else "综合", exc)
+
+
+def _fetch_mode(mode, ttl):
+    """取某个模式的最新免费种（带 TTL 缓存）。命中缓存时**不发任何请求**。"""
+    now = time.time()
+    hit = _MODE_CACHE.get(mode)
+    if hit and now - hit["ts"] < ttl:
+        # ★ 缓存是上一次**成功**请求写进来的，命中它说明那个分区现在是好的
+        #   —— 必须顺手清掉旧错误，否则一次瞬时限流会一直挂在页面上
+        #   （2026-11-10 现场：日志里零限流，页面却一直显示「馒头限流」）。
+        _MODE_ERR.pop(mode, None)
+        return hit["rows"]
+    try:
+        rows = _search(mode, 1, 100) or []
+    except Exception as exc:      # noqa: BLE001
+        # ★ 同一句错误不重复写：文案里刻意不带剩余秒数（带的话每轮都变），
+        #   前端 90 秒拉一次也不会看到字在跳。
+        text = _err_text(mode, exc)
+        cur = _MODE_ERR.get(mode)
+        if not isinstance(cur, dict) or cur.get("text") != text:
+            _MODE_ERR[mode] = {"text": text, "ts": now}
+        else:
+            cur["ts"] = now        # 同样的错误还在延续：刷新时间，别让它提前过期
+        # 失败时保留上一轮的行：限流期间页面仍有东西可看，
+        # 而不是突然变成「没有符合策略的免费种」（那是误报）。
+        return (hit or {}).get("rows") or []
+    _MODE_CACHE[mode] = {"ts": now, "rows": rows}
+    _MODE_ERR.pop(mode, None)
+    return rows
+
+
+def candidates(force=False):
+    """拉最新免费种并打分排序（综合/成人两个分区**轮流**真查）。
+
+    force 只绕过「打分结果」的 60 秒缓存，**不绕过按模式的请求缓存** ——
+    手动刷新按钮连点几下不该把站方限速打出来。
+    """
+    now = time.time()
+    if not force and _LAST_CAND["rows"] and now - _LAST_CAND["ts"] < 60:
+        return _LAST_CAND["rows"]
+    if not _search:
+        return []
+    ttl = max(60, int(_cfg["api_gap_sec"]))
+    modes = _mode_list()
+    pick = _next_mode(modes)      # 这一轮只真查它，其余分区读缓存
+    rows = []
+    for mode in modes:
+        # ★ 一次只查一个分区：站方按请求数限速，两个分区连着查在站方那边就是
+        #   两份请求；候选池 90 秒才刷新一次，交替查只是让另一个分区晚一轮更新。
+        #   首次遇到某个分区（缓存还是空的）时补查一次，否则那一栏会一直空着。
+        if mode == pick or not _MODE_CACHE.get(mode):
+            part = _fetch_mode(mode, ttl)
+        else:
+            part = _cached_mode(mode)
+        for r in part:
+            if isinstance(r, dict):
+                r = dict(r)
+                r["_mode"] = mode
+                rows.append(r)
+    ts = datetime.now()
+    seen, out = set(), []
+    for r in rows:
+        s = _score(r, ts)
+        if not s or not s["tid"] or not s["name"]:
+            continue
+        if s["tid"] in seen:
+            continue
+        seen.add(s["tid"])
+        out.append(s)
+    # 每行标一下「按现在的配额放得下吗」。
+    # ★ 2026-11-20 用户反馈「点加入没反应」：真实原因是 quota_ratio 只有 2%，
+    #   两颗盘各只剩 46/56 GB，而候选池里 7 颗里有 5 颗是 52~77 GB —— 后端老老实实
+    #   回了「磁盘配额不足」，但页面只把按钮文字改成「失败」2 秒就还原，没有人看见原因。
+    #   这里把「放不下」提前算出来，页面上直接把按钮做成灰的并写清差多少。
+    room = _room_bytes()
+    for r in out:
+        size = int(r.get("size") or 0) or 40 * 1024 ** 3
+        r["fit"] = True if room is None else bool(room >= size)
+        r["quota_left_gb"] = None if room is None else round(max(0, room) / 1024 ** 3, 1)
+
+    out.sort(key=lambda x: -x["score"])
+    # ★ 别把「qB 没响应」这种跨轮的错抹掉：以前这里无条件写分模式错误文本，
+    #   而它通常是空串 —— 于是 clean() 刚写上的「qB 没响应」被同一轮的
+    #   候选刷新抹成 ""，页面上又只剩「活跃 0」，看不出是 qB 挂了。
+    #   分模式错误由 status() 自己按 mode_err 展示，这里只在没有 qB 故障时落盘。
+    if (_state.get("error") or "") != _QB_DOWN_MSG:
+        _state["error"] = "；".join(_mode_err_texts())
+    _LAST_CAND.update({"ts": now, "rows": out})
+    return out
+
+
+# ---------------------------------------------------------------- 加种
+def add(tid, by="manual", disk=None, subdir=""):
+    """把某个 tid 加进刷流。返回 (ok, msg)。"""
+    tid = str(tid or "").strip()
+    if not tid:
+        return False, "缺少 tid"
+    # 馒头种子号一定是数字。以前传 `abc` / `-5` 会把 mteam 那边的原始异常原样
+    # 吐给用户（「Method parameter 'id': Failed to convert」「種子未找到」），
+    # 看着像程序坏了；这里先挡一道，给一句能照着做的话。
+    if not tid.isdigit():
+        return False, "种子号必须是数字（在馒头种子页的地址里，形如 1293945）"
+    for it in _state["items"].values():
+        if str(it.get("tid")) == tid:
+            return False, "已经在刷了"
+    if not _torrent:
+        # 没配 MTEAM_API_KEY 时 _torrent 还没接上，直接调会炸出
+        # 「取种失败：TypeError: 'NoneType' object is not callable」——用户看到这句
+        # 只会以为程序坏了。这里给它一句能动手的话。
+        return False, "馒头接口没配置（.env 里的 MTEAM_API_KEY），取不到种子"
+    meta = None
+    for c in _LAST_CAND["rows"]:
+        if c["tid"] == tid:
+            meta = c
+            break
+    if not meta:
+        # 不在候选池里（手动指定/刚发布）→ 现查一次详情，拿不到就按保守值算
+        meta = {"tid": tid, "name": tid, "size": 0, "size_gb": 0,
+                "free_left_h": None, "mode": "normal", "score": 0}
+    size = int(meta.get("size") or 0)
+    # 体积未知时先按 40GB 估：真实值等 qB 报回来再修正（clean() 每轮同步）
+    ds, target_dir, err = _choose_target(size or 40 * 1024 ** 3, disk)
+    if err:
+        return False, err
+    if subdir:
+        # 子目录只是「在这块盘的刷流区里分个类」，别让它跑出盘外。
+        sub = str(subdir).strip().strip("/")
+        if sub and (".." in sub.split("/") or ":" in sub or sub.startswith("~")):
+            return False, "子目录不合法：%s" % subdir
+        if sub:
+            target_dir = os.path.join(target_dir, sub)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        t = _torrent(tid)
+    except Exception as exc:      # noqa: BLE001
+        return False, f"取种失败：{type(exc).__name__}: {exc}"
+    if not t or not t.get("raw"):
+        return False, "取种失败：返回为空"
+    info_hash = t.get("info_hash") or ""
+    try:
+        ok = _qb.add_brush_file(t["raw"], (t.get("name") or tid) + ".torrent",
+                                target_dir, info_hash=info_hash,
+                                dl_limit=int(float(_cfg["dl_limit_mbps"]) * 1024 ** 2))
+    except Exception as exc:      # noqa: BLE001
+        return False, f"qB 加种失败：{type(exc).__name__}: {exc}"
+    if not ok:
+        return False, "qB 拒绝了这个种子"
+    end = None
+    if meta.get("free_left_h"):
+        end = time.time() + float(meta["free_left_h"]) * 3600
+    with _lock:
+        _state["items"][info_hash] = {
+            "tid": tid, "name": t.get("name") or meta["name"],
+            "size": int(meta.get("size") or 0),
+            "save_path": os.path.join(target_dir, t.get("name") or tid),
+            "dir": target_dir, "disk": ds["id"] if ds else "",
+            "added": time.time(), "free_end": end,
+            "mode": meta.get("mode") or "normal", "by": by,
+        }
+        _state["stats"]["added"] += 1
+    _save()
+    _log(f"加入刷流：{t.get('name') or tid}（{meta.get('size_gb')}GB，"
+         f"做种 {meta.get('seeders')}／等种 {meta.get('leechers')}）")
+    if not _cfg.get("enabled"):
+        # 开关是关的：这个种进来就得停住，否则「停止刷流」等于没停。
+        # 不能默默 pause —— 前端据此提示「已加入，但刷流关着，已暂停」，
+        # 否则用户会以为加种失败（进度一动不动）。
+        if _qb.pause(info_hash):
+            _qb_add_tags(info_hash, HOLD_TAG)
+            return True, "已加入（刷流已关闭，已暂停）"
+    return True, "已加入"
+
+
+# ---------------------------------------------------------------- 清理
+def _qb_info(h):
+    try:
+        rows = json.loads(_qb.call(f"/api/v2/torrents/info?hashes={h}") or "[]")
+    except Exception:            # noqa: BLE001
+        return None
+    return rows[0] if rows else None
+
+
+def _on_brush_root(path):
+    """路径是否落在某块盘的 brush 根下（**含根目录本身**）。
+
+    ★ 必须包含「等于根」这一种：qB 报的 `save_path` 就是 brush 根本身，
+      不带尾部斜杠。早期只判 `startswith(root + "/")` → 永远不匹配 →
+      每次 `_drop()` 都走「移出记录、不删文件」分支，9 个种子的记录被清空，
+      种子和几百 GB 文件全成孤儿（`stats.deleted` 一直是 0，就是这件事的信号）。
+    """
+    p = (path or "").replace("\\", "/").rstrip("/")
+    if not p:
+        return False
+    # 规范化：种子名理论上可以带 `..`，`/data/brush/../media/x` 只要 startswith
+    # 就能过检查 —— 必须先算成真实路径再比。
+    p = os.path.normpath(p).replace("\\", "/")
+    for d in organizer.DISKS:
+        root = disk_brush_root(d).replace("\\", "/").rstrip("/")
+        if p == root or p.startswith(root + "/"):
+            return True
+    return False
+
+
+def _top_entry(save, content):
+    """种子的「顶层条目名」：相对 save_path 的第一段。
+
+    qB 的 `content_path` 指向**第一个文件**（多文件种也是），所以不能直接拿它
+    删 —— 要退回到 save_path 下的第一段，才是整个种子目录。
+    """
+    s = (save or "").replace("\\", "/").rstrip("/")
+    c = (content or "").replace("\\", "/")
+    if not s or not c.startswith(s + "/"):
+        return ""
+    return c[len(s) + 1:].split("/")[0]
+
+
+def _rm_path(path):
+    """删一个文件或目录，返回释放的字节数。只允许在 brush 根下动手。"""
+    p = (path or "").replace("\\", "/").rstrip("/")
+    if not p:
+        return 0
+    p = os.path.normpath(p).replace("\\", "/")
+    if not _on_brush_root(p):
+        return 0
+    # 根目录本身永远不删
+    for d in organizer.DISKS:
+        if p == disk_brush_root(d).replace("\\", "/").rstrip("/"):
+            return 0
+    freed = 0
+    try:
+        if os.path.isdir(p) and not os.path.islink(p):
+            for dirpath, _dirs, files in os.walk(p):
+                for f in files:
+                    try:
+                        freed += os.path.getsize(os.path.join(dirpath, f))
+                    except OSError:
+                        pass
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.exists(p):
+            try:
+                freed = os.path.getsize(p)
+            except OSError:
+                freed = 0
+            os.remove(p)
+    except OSError as exc:        # noqa: BLE001
+        _log(f"删文件失败：{type(exc).__name__}: {exc}")
+        return 0
+    return freed
+
+
+def _prune_dirs(path):
+    """从 path 逐级上删空目录，**停在 brush 根**（根本身不删）。"""
+    roots = set(disk_brush_root(d).replace("\\", "/").rstrip("/") for d in organizer.DISKS)
+    cur = (path or "").replace("\\", "/").rstrip("/")
+    while cur and cur not in roots and _on_brush_root(cur):
+        try:
+            if not os.path.isdir(cur) or os.listdir(cur):
+                break
+            os.rmdir(cur)
+        except OSError:
+            break
+        cur = os.path.dirname(cur)
+
+
+def _drop(h, reason, delete_files=True):
+    """删一个刷流种：**种子 + 文件 + 记录 + 空目录** 一起清掉。
+
+    判据只认路径：落点在 brush 根下就是刷流资源，`tag` 只当辅助。brush 目录
+    是刷流专用区，organizer 不扫、媒体库里也没有它的硬链接，所以这里的文件
+    除了刷流没有任何用途 —— 用户明确要求「删的时候全删干净」。
+    真正要保护影视资源的那道闸是「路径不在 brush 根下」，不是 tag。
+    """
+    it = _state["items"].get(h) or {}
+    info = _qb_info(h) or {}
+    save = (info.get("save_path") or it.get("save_path") or "").replace("\\", "/")
+    content = (info.get("content_path") or "").replace("\\", "/")
+    name = it.get("name") or info.get("name") or h
+    # 记录里的 save_path 是「条目全路径」，qB 的 save_path 是根：两头都认
+    on_root = _on_brush_root(save) or _on_brush_root(content)
+    if not on_root:
+        with _lock:
+            _state["items"].pop(h, None)
+        _save()
+        _log(f"移出记录（不在 brush 目录，未删文件）：{name[:40]}")
+        return False
+
+    top = _top_entry(save, content) or os.path.basename(save.rstrip("/"))
+    root_dir = save
+    if it.get("dir"):
+        root_dir = it["dir"]
+    target = os.path.join(root_dir, top) if top else ""
+
+    try:
+        _qb.delete_hashes([h], delete_files=bool(delete_files))
+    except Exception as exc:      # noqa: BLE001
+        _state["error"] = f"删种失败：{type(exc).__name__}: {exc}"
+        return False
+
+    with _lock:
+        _state["items"].pop(h, None)
+        _state["stats"]["deleted"] += 1
+    _save()
+    _log(f"删除（{reason}）：{name[:44]}")
+
+    # ★ 兜底：qB 的 delete_files 不保证删干净（种子在暂停/校验、文件被占用、
+    #   外置盘权限）→ 自己再按顶层条目删一次。删不到说明 qB 已经删了。
+    if delete_files and target:
+        freed = _rm_path(target)
+        if freed:
+            _log(f"  兜底清理残留 {freed / 1024 ** 3:.1f}GB")
+        _prune_dirs(os.path.dirname(target))
+    return True
+
+
+def drop(h, reason="手动删除"):
+    """手动删一个刷流种（前端「停止并删除」按钮）。
+
+    ★ 标了「保留」的也照删 —— 手动删除的优先级最高，但同时把保留标记一起清掉，
+    否则名单里会留一条永远等不到的「保留中」。
+    """
+    if not h:
+        return False, "缺少 hash"
+    if h not in _state["items"]:
+        return False, "这条不在刷流记录里"
+    if h in _keeps:
+        keep_unmark(h)
+    ok = _drop(h, reason)
+    return (True, "已删除") if ok else (False, "删除失败，见错误栏")
+
+
+# ---------------------------------------------------------------- qB 全量概览
+_OV_CACHE = {"ts": 0.0, "data": None}
+
+
+def set_limits(limits):
+    """qB 全局限速刚被改过：把缓存就地更新，页面下一轮立刻看到新值。
+
+    `limits` 是 {dl, up}（字节/秒）。不主动去读 qB —— 调用方刚设完就已经拿到
+    实际值了；把 ts 归零是为了让下一轮 _qb_allstats 再校准一次。
+    """
+    data = _OV_CACHE.get("data")
+    if isinstance(data, dict):
+        data["dl_limit"] = int(limits.get("dl") or 0)
+        data["up_limit"] = int(limits.get("up") or 0)
+    _OV_CACHE["ts"] = 0.0
+
+# 带宽曲线（页面「实时带宽」那块的小折线）。只在**真打了一次 qB** 时记一个点，
+# 命中缓存不记 —— 否则 5 秒轮询配 4 秒缓存，同一次读数会被记成两个台阶。
+# 元素：[ts, 下载 B/s, 上传 B/s]。120 个点 ≈ 10 分钟（页面 5 秒一次）。
+_SPEED_HIST = []
+_SPEED_MAX = 120
+_SPEED_GAP = 60.0        # 上一段曲线停在 60 秒前就重开：中间没人看页面，不能拉一条假直线连过去
+
+
+def _qb_allstats(max_age=4.0):
+    """qB 全量概览：生涯累计 + 全部种子的实时带宽 / 做种情况。
+
+    ★ 为什么用 `server_state.alltime_ul` 而不是累加 `torrents/info` 的
+      `uploaded`：后者只是「当前存活种子」之和，`_drop()` 删掉几个几十 GB 的
+      刷流种，这个和会凭空掉几百 GB —— 累计值必须单调递增才有意义。qB 的
+      alltime 计数器删种不清零，这才是「本机总共给站方贡献了多少」。
+
+    ★ 为什么页面主指标必须算全部种子：用户自己下的影视资源也在持续做种上传，
+      只统计 `tag=brush` 会把本机贡献系统性低估。实测账号 10.7TB、刷流种
+      514MB，两个数字放一起会让人误判刷流没用。
+
+    ★ 速度用 `server_state.dl_info_speed / up_info_speed` 做**头条**，不用逐种
+      相加：两个字段都来自同一次 `sync/maindata`，但 qB 里 `torrent.upspeed` 是
+      一段窗口的平滑值、`server_state` 是 qB 自己的瞬时总量（qB 网页页脚那个数）。
+      实测同一刻两者差 30%（1 839 325 vs 1 284 734 B/s），拿平滑值当「qB 总速度」
+      会和用户在 qB 界面上看到的不一致。刷流 / 其他 的拆分只能逐种算，所以
+      「其他」= 头条值 − 刷流值（钳到 0），保证三数能对上。
+
+    缓存 4 秒：页面 5 秒轮询一次，留 1 秒余量保证每次都是新读数（速度是即时值，
+    缓 10 秒会让曲线每隔一个点重复一次）。`sync/maindata` 不带 rid 是全量返回，
+    几十个种几百 KB，5 秒一次对局域网 qB 可以忽略。
+    """
+    now = time.time()
+    cached = _OV_CACHE["data"]
+    if cached is not None and now - _OV_CACHE["ts"] < max_age:
+        return cached
+    if not _qb:
+        return None
+    out = {"ok": False}
+    try:
+        md = json.loads(_qb.call("/api/v2/sync/maindata") or "{}")
+    except Exception:              # noqa: BLE001
+        _OV_CACHE.update({"ts": now, "data": out})
+        return out
+    # ★ 2026-11-20（第十七轮）：qB 回来的**不是对象**时（代理页/登录页/版本差异
+    #   都会给一段 JSON 数组或裸字符串），下面 `md.get(...)` 直接 AttributeError，
+    #   而 status() → /api/brush/status → 500，整张刷流卡空白。
+    #   这里只认对象，认不出就当「这轮没读到」，返回 ok=False。
+    if not isinstance(md, dict):
+        _OV_CACHE.update({"ts": now, "data": out})
+        return out
+    ss = md.get("server_state") or {}
+    torrents = md.get("torrents") or {}
+    if not isinstance(ss, dict) or not isinstance(torrents, dict):
+        _OV_CACHE.update({"ts": now, "data": out})
+        return out
+    sum_up = sum_dl = 0
+    brush_up = brush_dl = 0
+    seeding = seeding_brush = 0
+    downloading = downloading_brush = 0
+    paused = 0
+    for t in torrents.values():
+        try:
+            up = int(t.get("upspeed") or 0)
+            dl = int(t.get("dlspeed") or 0)
+        except (TypeError, ValueError):
+            up = dl = 0
+        sum_up += up
+        sum_dl += dl
+        state = t.get("state") or ""
+        is_brush = "brush" in (t.get("tags") or "").split(",")
+        if is_brush:
+            brush_up += up
+            brush_dl += dl
+        if state in _SEEDING_STATES:
+            seeding += 1
+            if is_brush:
+                seeding_brush += 1
+        elif state in _DOWNLOADING_STATES:
+            downloading += 1
+            if is_brush:
+                downloading_brush += 1
+        elif state in _PAUSED_STATES:
+            paused += 1
+
+    def _num(v, fallback):
+        """server_state 缺字段（老版本 qB / 精简响应）时退回逐种相加。"""
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return fallback
+
+    up_speed = _num(ss.get("up_info_speed"), sum_up)
+    dl_speed = _num(ss.get("dl_info_speed"), sum_dl)
+    # 刷流部分按逐种算，剩下归「其他」（用户自己下的影视做种），钳到 0
+    brush_up = min(brush_up, up_speed)
+    brush_dl = min(brush_dl, dl_speed)
+    out = {
+        "ok": True,
+        "alltime_ul": int(ss.get("alltime_ul") or 0),
+        "alltime_dl": int(ss.get("alltime_dl") or 0),
+        "session_ul": int(ss.get("up_info_data") or 0),
+        "session_dl": int(ss.get("dl_info_data") or 0),
+        "seeding": seeding,
+        "seeding_brush": seeding_brush,
+        "downloading": downloading,
+        "downloading_brush": downloading_brush,
+        "paused": paused,
+        "up_speed": up_speed,
+        "dl_speed": dl_speed,
+        "brush_up_speed": brush_up,
+        "brush_dl_speed": brush_dl,
+        "other_up_speed": max(0, up_speed - brush_up),
+        "other_dl_speed": max(0, dl_speed - brush_dl),
+        # qB 自己的全局限速（B/s，0 = 不限）。刷流另有一条**单种**限速
+        # （dl_limit_mbps），这里显示的是 qB 全局那条，两者不是一回事。
+        "up_limit": int(ss.get("up_rate_limit") or 0),
+        "dl_limit": int(ss.get("dl_rate_limit") or 0),
+        "conns": int(ss.get("total_peer_connections") or 0),
+        "total": len(torrents),
+        "ts": int(now),
+    }
+    if _SPEED_HIST and now - _SPEED_HIST[-1][0] > _SPEED_GAP:
+        del _SPEED_HIST[:]
+    _SPEED_HIST.append([int(now), dl_speed, up_speed])
+    del _SPEED_HIST[:-_SPEED_MAX]
+    _OV_CACHE.update({"ts": now, "data": out})
+    return out
+
+
+# qB 里算「在做种」的状态（不含 pausedUP：暂停的不产生上传，计进去会虚高）
+_SEEDING_STATES = ("uploading", "stalledUP", "queuedUP", "forcedUP")
+
+# 「在下载」的状态。checkingDL / allocating 也算：它们马上就会开始传数据，
+# 排除掉会让「下载中 2」在刚加种那一刻显示成 0，看起来像没加上。
+_DOWNLOADING_STATES = ("downloading", "stalledDL", "metaDL", "queuedDL",
+                       "forcedDL", "forcedMetaDL", "allocating", "checkingDL")
+
+# 暂停态。qB 5.x 把 paused* 改名成了 stopped*，两个都得认（同一份代码要能
+# 跑在两个大版本上，dev 和用户机器不一定同步升级）。
+_PAUSED_STATES = ("pausedDL", "pausedUP", "stoppedDL", "stoppedUP")
+
+# 引擎暂停过的种打这个 tag。qB 是唯一真相：brush.json 丢了、进程重启、
+# 用户在 qB 里翻过，都能凭 tag 认出「这个种是我停的」，不会误伤用户手动暂停的。
+HOLD_TAG = "brushpaused"
+_hold_tag_ok = None      # None=还没试过；True/False = qB 这套接口能不能用
+
+
+# ---------------------------------------------------------------- 对账
+def _qb_brush_map():
+    """qB 里 tag=brush 的全部种子 → (hash -> info, ok)。
+
+    ok=False 表示**查询失败**，这一轮必须整轮放弃：把「qB 暂时不可达」当成
+    「种子已被删」去清记录，就是 2026-11-04 那 9 条孤儿种子的成因之一。
+    """
+    if not _qb:
+        return {}, False
+    try:
+        rows = json.loads(_qb.call("/api/v2/torrents/info?tag=brush") or "[]")
+    except Exception:             # noqa: BLE001
+        return {}, False
+    if not isinstance(rows, list):
+        return {}, False
+    return {r["hash"]: r for r in rows if r.get("hash")}, True
+
+
+def _qb_add_tags(hashes, tags):
+    """追加 tag（不覆盖已有 tag）。qB 不认这套接口时返回 False，不影响主流程。"""
+    if not hashes:
+        return False
+    try:
+        _qb.call("/api/v2/torrents/addTags", {"hashes": hashes, "tags": tags})
+        return True
+    except Exception:                 # noqa: BLE001
+        return False
+
+
+def _qb_remove_tags(hashes, tags):
+    if not hashes:
+        return False
+    try:
+        _qb.call("/api/v2/torrents/removeTags", {"hashes": hashes, "tags": tags})
+        return True
+    except Exception:                 # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------- 保留（立刻转正 → 等入库）
+# 用户 2026-11-24 的需求：刷流页看到想收的片，标一下「保留」，下完自动进影片库。
+#
+# 流程（用户 m24735 定稿，比最初那版多一步，也更贴近直觉）：
+#
+#   保留 ──► 立刻从刷流区挪走（变成普通下载）──► 等下完 ──► 入库中 ──► 已入库
+#             （失败可重试）                    （失败可重试）
+#
+# 为什么「立刻挪」比「下完再挪」好：
+#   * 用户的动作当场有结果：这条片立刻从「正在刷流」列表里消失，出现在保留卡片的
+#     「已移出·下载中」，不用盯着进度猜它会不会被删；
+#   * 挪走之后它当场不再占刷流配额、不再被免费期/配额/死种规则碰；
+#   * 挪动是**同盘 rename**（qB 下载中也能做，只搬已有分片），秒级、不复制；
+#   * 入库形态与「手动下载的片」完全一致：记录落在 downloads/<分类> 下，
+#     移动 / 删除 / 集管理 / 对账 / Jellyfin 同步全都天然可用。
+#
+# 只允许同盘：跨盘 setLocation 是真正的复制（馒头免费种常在 50~76GB），既慢又翻倍
+# 占空间。刷流在哪块盘，转正就落在那块盘的 downloads 下。
+#
+# 为什么不「原地入库」：organizer 的 `_is_entry_path()` 只认 downloads 之内的路径，
+# 记录落在 brush 根下之后就再也无法移动/删除/集管理（F-20 那类 bug）。
+KEEP_FILE = os.path.join(organizer.STATE_DIR, "brush_keep.json")
+# claiming 还没挪走（会重试）→ downloading 已是普通下载 → ingesting 等扫描器入库
+# → done 已入库；failed 重试多次仍失败（等用户点重试）；gone 种子被删
+KEEP_STATES = ("claiming", "downloading", "ingesting", "done", "failed", "gone")
+KEEP_MAX_TRIES = 5                      # 挪动连续失败这么多次就停下等用户重试
+KEEP_MOVE_WAIT = float(os.environ.get("KEEP_MOVE_WAIT") or 20)   # 等 qB 改落点的上限（秒）
+_keeps = {}      # hash -> {hash,cat,at,state,error,name,size,dest,at_state,tries}
+
+
+def _keep_load():
+    """读保留名单。坏形状一律自愈（一条坏记录不该让整个刷流起不来）。"""
+    global _keeps
+    try:
+        with open(KEEP_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        print("[brush] 保留名单形状不对（%s），按空处理" % type(data).__name__,
+              flush=True)
+        return
+    out = {}
+    for k, v in data.items():
+        if not isinstance(v, dict):
+            continue
+        h = str(v.get("hash") or k or "").strip().lower()
+        cat = str(v.get("cat") or "").strip().strip("/")
+        if not _HASH40.match(h) or not cat:
+            continue
+        st = str(v.get("state") or "claiming")
+        # 老版本（2026-11-24 上午）用过 waiting/moving/moved，改个名继续用
+        st = {"waiting": "claiming", "moving": "claiming", "moved": "ingesting"}.get(st, st)
+        out[h] = {
+            "hash": h,
+            "cat": cat,
+            "at": _num_or(v.get("at"), 0.0),
+            "state": st if st in KEEP_STATES else "claiming",
+            "error": str(v.get("error") or ""),
+            "name": str(v.get("name") or ""),
+            "size": int(_num_or(v.get("size"), 0)),
+            "dest": str(v.get("dest") or ""),
+            "at_state": _num_or(v.get("at_state"), 0.0),
+            "tries": int(_num_or(v.get("tries"), 0)),
+        }
+    _keeps = out
+
+
+def _keep_save():
+    with _lock:
+        snap = {h: dict(v) for h, v in _keeps.items()}
+    _atomic_json(KEEP_FILE, snap)
+
+
+def _keep_get(h):
+    with _lock:
+        return dict(_keeps.get(h) or {})
+
+
+def keep_entries():
+    """保留名单（给 status 用；进度/体积由 status 从 qB 补）。"""
+    with _lock:
+        return [dict(v) for v in _keeps.values()]
+
+
+def _norm_p(p):
+    """路径归一成「正斜杠、无尾斜杠」再比。
+
+    ★ 为什么不用裸 `os.path.join`：宿主是 Windows、容器是 Linux，`os.path.join`
+      在 Windows 上会给出 `\\`，而 qB 要的是容器内 POSIX 路径。比较两边必须用
+      同一个归一函数，否则「明明一样的两条路径」永远判不等。
+    """
+    s = str(p or "").replace("\\", "/")
+    s = os.path.normpath(s).replace("\\", "/") if s else ""
+    return s.rstrip("/")
+
+
+def _keep_disk_of(h, it, info):
+    """这条刷流种落在哪块盘上（决定转正后去哪块盘的 downloads）。"""
+    cands = [(info or {}).get("save_path"), (info or {}).get("content_path"),
+             (it or {}).get("save_path"), (it or {}).get("dir")]
+    for d in organizer.DISKS:
+        root = _norm_p(disk_brush_root(d))
+        for p in cands:
+            q = _norm_p(p)
+            if not q:
+                continue
+            if q == root or q.startswith(root + "/"):
+                return d
+    return None
+
+
+def _qb_infos(hashes):
+    """一次问 qB 要多个种子的状态（保留的种已经不在 tag=brush 里，得单独问）。"""
+    hs = [h for h in hashes if h]
+    if not hs:
+        return {}
+    try:
+        rows = json.loads(_qb.call(
+            "/api/v2/torrents/info?hashes=" + "|".join(hs)) or "[]")
+    except Exception:            # noqa: BLE001
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {r["hash"]: r for r in rows if isinstance(r, dict) and r.get("hash")}
+
+
+def _keep_claim(h, it, info):
+    """把一条刷流种**立刻**转正到「同一块盘」的 downloads/<cat>。
+
+    顺序：建分类 → setCategory → setLocation → 等 qB 落点真的变了 → 摘 brush 标签
+    → 从刷流记录里摘掉（它已经是普通下载了）。返回 (ok, error)。
+    任何一步失败都**不动文件**、不摘标签（摘了会脱管），只记原因等下一轮重试。
+    """
+    kp = _keep_get(h)
+    cat = kp.get("cat") or ""
+    disk = _keep_disk_of(h, it, info)
+    if not cat:
+        return False, "保留名单里没有落点分类"
+    if not disk:
+        return False, "找不到这条种落在哪块盘上（可能已被移出 brush 目录）"
+    dest = _norm_p(organizer.disk_dl_root(disk["id"]) + "/" + cat)
+    # 落点目录先建出来：qB 的 setLocation 只是告诉它「搬到哪」，目录不存在时
+    # 不同版本行为不一样（有的自己建、有的直接失败）。finder 挂的就是同一块盘，
+    # 这里建一下最省事，也省得把「目录不存在」误报成「qB 拒绝移动」。
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError as exc:
+        return False, "建不了落点目录 %s（%s）" % (dest, exc)
+    try:
+        _qb.ensure_category(cat, disk["id"])
+    except Exception:            # noqa: BLE001
+        pass                     # 分类建不出来不阻塞：setLocation 才是关键
+    try:
+        _qb.call("/api/v2/torrents/setCategory", {"hashes": h, "category": cat})
+        _qb.call("/api/v2/torrents/setLocation", {"hashes": h, "location": dest})
+    except Exception as exc:     # noqa: BLE001
+        return False, "qB 拒绝移动：%s: %s" % (type(exc).__name__, exc)
+    # 等 qB 真的把落点改过来（同盘 rename 一般 1~2 秒，下载中的种只搬已有分片）
+    info2 = info or {}
+    save2 = ""
+    tries = max(1, int(KEEP_MOVE_WAIT))
+    for i in range(tries):
+        info2 = _qb_info(h) or info2
+        save2 = _norm_p(info2.get("save_path"))
+        if save2 == dest:
+            break
+        if i + 1 < tries:
+            time.sleep(1)
+    if save2 != dest:
+        return False, "落点没变过来（qB 仍指向 %s）" % (save2 or "未知位置")
+    _qb_remove_tags([h], "brush")      # 交出去：刷流从此不管它
+    with _lock:
+        cur = _keeps.get(h)
+        if cur:
+            cur.update(state="downloading", dest=dest, error="", tries=0,
+                       at_state=time.time())
+            cur["name"] = cur.get("name") or info2.get("name") or it.get("name") or ""
+            cur["size"] = int(_num_or(info2.get("size"), cur.get("size") or 0))
+        _state["items"].pop(h, None)   # 不再是刷流种：不占配额、不进刷流列表
+    _keep_save()
+    _save()
+    _log("保留：已从刷流移出，转为普通下载 → %s（同盘移动，不复制）"
+         % cat)
+    return True, ""
+
+
+def keep_mark(h, cat):
+    """标记「保留」：**立刻**从刷流区挪进「同一块盘」的 downloads/<cat>。
+
+    返回 (code, payload)。可以在一加进刷流就标（用户：一下载就能标）。
+    """
+    h = (h or "").strip().lower()
+    if not _HASH40.match(h):
+        return 400, {"ok": False, "error": "种子哈希格式不对"}
+    cat = (cat or "").strip().strip("/")
+    if not cat:
+        return 400, {"ok": False, "error": "先选一个落点分类"}
+    try:
+        reg = organizer.cats()
+    except Exception:            # noqa: BLE001
+        reg = []
+    if cat not in reg:
+        return 400, {"ok": False,
+                     "error": "没有这个分类：%s（先在下拉里新建一个）" % cat}
+    it = _state["items"].get(h) or {}
+    info = _qb_info(h) or {}
+    if not it and not info:
+        return 404, {"ok": False, "error": "这条不在刷流记录里（可能已经被删了）"}
+    disk = _keep_disk_of(h, it, info)
+    if not disk:
+        return 409, {"ok": False,
+                     "error": "找不到这条种落在哪块盘的 brush 目录，先让它出现在列表里再标"}
+    prev = _keep_get(h)
+    with _lock:
+        _keeps[h] = {
+            "hash": h,
+            "cat": cat,
+            "at": prev.get("at") or time.time(),
+            "state": "claiming",
+            "error": "",
+            "name": it.get("name") or info.get("name") or "",
+            "size": int(_num_or(info.get("size") or it.get("size"), 0)),
+            "dest": _norm_p(organizer.disk_dl_root(disk["id"]) + "/" + cat),
+            "at_state": time.time(),
+            "tries": 0,
+        }
+    _keep_save()
+    ok, err = _keep_claim(h, it, info)
+    if not ok:
+        with _lock:
+            cur = _keeps.get(h)
+            if cur:
+                cur.update(state="claiming", error=err, tries=1, at_state=time.time())
+        _keep_save()
+        _log("保留：还没挪走（%s），下一轮重试" % err)
+        return 200, {"ok": True, "keep": _keep_get(h), "note": err}
+    return 200, {"ok": True, "keep": _keep_get(h)}
+
+
+def keep_unmark(h):
+    h = (h or "").strip().lower()
+    with _lock:
+        cur = _keeps.pop(h, None)
+    if not cur:
+        return 404, {"ok": False, "error": "这条没有标记保留"}
+    _keep_save()
+    _log("取消保留：%s" % (cur.get("name") or h)[:40])
+    return 200, {"ok": True}
+
+
+def _keep_tick(alive=None):
+    """一轮保留处理：没挪走的重试挪 → 等下载 → 等扫描器入库。返回动作条数。
+
+    ★ 与 clean() 分开跑：刷流开关关掉时 clean() 冻结，但**保留的种要照常走完**
+      （用户明确「永远等，除非我手动删」）。
+    """
+    if not _qb or not _keeps:
+        return 0
+    now = time.time()
+    pending = [h for h, kp in _keeps.items()
+               if kp.get("state") in ("claiming", "downloading", "ingesting")]
+    if not pending:
+        return 0
+    infos = _qb_infos(pending)
+    acted = 0
+    for h in pending:
+        kp = _keep_get(h)
+        state = str(kp.get("state") or "claiming")
+        info = infos.get(h) or {}
+        if not info:
+            # qB 里没有这个种：被删了（用户手动删 / 种子坏了）→ 不再无限等
+            with _lock:
+                cur = _keeps.get(h)
+                if cur:
+                    cur.update(state="gone", at_state=now,
+                               error="种子已不在 qB（被删了？）")
+            _keep_save()
+            continue
+        try:
+            prog = float(info.get("progress") or 0)
+        except (TypeError, ValueError):
+            prog = 0.0
+        if state == "claiming":
+            it = _state["items"].get(h) or {}
+            ok, err = _keep_claim(h, it, info)
+            acted += 1
+            if not ok:
+                t = int(kp.get("tries") or 0) + 1
+                with _lock:
+                    cur = _keeps.get(h)
+                    if cur:
+                        cur.update(state="failed" if t >= KEEP_MAX_TRIES else "claiming",
+                                   error=err, tries=t, at_state=now)
+                _keep_save()
+                _log("保留：转正失败（第 %d 次）：%s" % (t, err))
+            continue
+        if state == "downloading":
+            with _lock:                    # 顺手刷新展示字段
+                cur = _keeps.get(h)
+                if cur:
+                    cur["size"] = int(_num_or(info.get("size"), cur.get("size") or 0))
+                    cur["name"] = cur.get("name") or info.get("name") or ""
+            if prog >= 0.999:
+                with _lock:
+                    cur = _keeps.get(h)
+                    if cur:
+                        cur.update(state="ingesting", at_state=now)
+                _keep_save()
+                _log("保留：已下完，等扫描器入库：%s" % str(kp.get("name") or h)[:40])
+            continue
+        if state == "ingesting":
+            try:
+                hit = organizer.find_keys_by_hash([h])
+            except Exception:              # noqa: BLE001
+                hit = []
+            if hit:
+                with _lock:
+                    cur = _keeps.get(h)
+                    if cur:
+                        cur.update(state="done", error="", at_state=now)
+                _keep_save()
+                _log("保留完成，已入库：%s" % str(kp.get("name") or h)[:40])
+            continue
+    return acted
+
+
+def _apply_engine_switch(alive=None):
+    """把 qB 里刷流种的「跑 / 停」收敛到当前开关状态。
+
+    ★ 开关语义是**一关全停**，不是「别再招新种」：
+
+        开 → 恢复引擎暂停过的种，clean() 与 _auto_fill() 正常跑
+        关 → 没下完的全部 pause；**已完成的一个都不动，继续做种上传**
+
+    这正是用户要的「停止刷流 = 暂停所有下载，已下载好的内容上传不受影响」。
+    旧版只挡住 `_auto_fill()`，qB 里跑到一半的种照样全速下载，`clean()` 还
+    照常到期删种删文件 —— 两条都和这个语义相反。
+
+    收敛式而不是事件式：进程重启、手改 brush.json、在 qB 里手动动过，下一轮
+    都会纠回来，不依赖「上次是谁按的开关」。
+    """
+    global _hold_tag_ok
+    if not _qb:
+        return {"paused": 0, "resumed": 0, "held": 0}
+    if alive is None:
+        alive, ok = _qb_brush_map()
+        if not ok:
+            return {"paused": 0, "resumed": 0, "held": 0}
+    on = bool(_cfg.get("enabled"))
+    now = time.time()
+    can_pause, can_resume, held = [], [], []
+    for h, info in alive.items():
+        try:
+            prog = float(info.get("progress") or 0)
+        except (TypeError, ValueError):
+            prog = 0.0
+        st = str(info.get("state") or "")
+        is_paused = st in _PAUSED_STATES
+        mine = HOLD_TAG in [t.strip() for t in str(info.get("tags") or "").split(",")]
+        if on:
+            # 开机：只恢复「引擎自己停的」。有 tag 机制时，用户手动暂停的刷流种
+            # 一律不碰（他会以为机器把他暂停的种偷偷放开了）。
+            if not is_paused:
+                continue
+            if _hold_tag_ok and not mine:
+                continue
+            it = _state["items"].get(h) or {}
+            fe = it.get("free_end")
+            if prog < 0.999 and fe and now > float(fe):
+                # 免费期在暂停期间过掉了：恢复下载就是全额计费。保持暂停，
+                # 让用户自己决定（页面上标「免费已过」，可删可去 qB 手动放开）。
+                held.append(h)
+                continue
+            can_resume.append(h)
+        else:
+            # 关机：没下完的全停。已完成的（progress≥99.9%）绝不动 —— 它们
+            # 正在做种上传，暂停就等于掐掉用户要保留的那部分。
+            # ★ 标了「保留」的种也不停：用户要的是「这部片我要」，关刷流不等于
+            #   放弃它（他的原话是「永远等，除非我手动删」）。
+            if is_paused or prog >= 0.999 or h in _keeps:
+                continue
+            can_pause.append(h)
+
+    out = {"paused": 0, "resumed": 0, "held": len(held)}
+    if can_pause:
+        hs = "|".join(can_pause)
+        if _qb.pause(hs):
+            if _hold_tag_ok is None:
+                _hold_tag_ok = _qb_add_tags(hs, HOLD_TAG)
+            elif _hold_tag_ok:
+                _qb_add_tags(hs, HOLD_TAG)
+            out["paused"] = len(can_pause)
+            _log(f"停止刷流：暂停 {len(can_pause)} 个未下完的种"
+                 f"（已完成的不动，继续做种）")
+    if can_resume:
+        hs = "|".join(can_resume)
+        if _qb.resume(hs):
+            _qb_remove_tags(hs, HOLD_TAG)
+            out["resumed"] = len(can_resume)
+            _log(f"恢复刷流：继续下载 {len(can_resume)} 个种")
+    dirty = False
+    for h in held:
+        it = _state["items"].get(h)
+        if it is not None and it.get("hold") != "free_over":
+            it["hold"] = "free_over"
+            dirty = True
+    for h in can_resume:
+        it = _state["items"].get(h)
+        if it is not None and it.pop("hold", None) is not None:
+            dirty = True
+    if held:
+        _log(f"恢复刷流：{len(held)} 个种免费期已过，保持暂停（再下要全额计费）")
+    if dirty:
+        _save()
+    return out
+
+
+def _sync_records(alive, dry=False):
+    """把「qB 里有 tag=brush、记录里却没有」的种子补回记录。返回补回的种子名列表。
+
+    只要记录被移出过一次（历史 bug / 手动改 json / 状态文件丢了），`add()`
+    就再也管不到它：不占配额统计、不会到期清理、页面上也看不到。所以每轮
+    清理前先对一次账，比事后人工收拾便宜得多。
+    `dry=True` 只统计不写入（对账预览用）。
+    """
+    if not alive:
+        return []
+    names = []
+    for h, r in alive.items():
+        if h in _state["items"]:
+            continue
+        save = (r.get("save_path") or "").replace("\\", "/")
+        content = (r.get("content_path") or "").replace("\\", "/")
+        if not _on_brush_root(save) and not _on_brush_root(content):
+            continue
+        top = _top_entry(save, content)
+        try:
+            size = int(r.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        names.append(r.get("name") or h)
+        if dry:
+            continue
+        with _lock:
+            _state["items"][h] = {
+                "tid": "", "name": r.get("name") or h, "size": size,
+                "save_path": os.path.join(save, top) if top else content,
+                "dir": save, "added": float(r.get("added_on") or time.time()),
+                "free_end": None, "mode": "normal", "by": "sync",
+            }
+    if names and not dry:
+        _save()
+        _log(f"对账补回 {len(names)} 个失控种子（qB 有、记录没有）")
+    return names
+
+
+def _is_dead(it, info, now):
+    """死种判定（2026-11-06）：加入超过「宽限期」且「判死阈值」、progress 仍 0%、
+    当前 0 速、无可用分片 → 判死删除。
+
+    宽限期保护「刚发布还没出源」的正常种不被误删。死种的定义是「没人做种的
+    断种」——seeders=0 的种 availability=0（一个分片都拿不到），加入后只会 0 速
+    白占槽位 + 磁盘。判死阈值 `dead_after_h` 恒大于宽限 `dead_grace_h`。
+    """
+    added = float(it.get("added") or 0)
+    age_h = (now - added) / 3600.0 if added > 0 else 0.0
+    # ★ 暂停中的种绝不判死：`_apply_engine_switch` 一停就把未下完的 pause，
+    #   它们的 dlspeed 必然是 0、availability 也会跟着掉 —— 不排除的话，
+    #   停止刷流满 dead_after_h 小时，这批种会被「死种清理」删种删文件，
+    #   等于把「暂停」做成了「缓刑 6 小时」。
+    if str(info.get("state") or "") in _PAUSED_STATES:
+        return False
+    try:
+        progress = float(info.get("progress") or 0)
+        dlspeed = float(info.get("dlspeed") or 0)
+        avail = float(info.get("availability") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (age_h > float(_cfg["dead_grace_h"])
+            and age_h > float(_cfg["dead_after_h"])
+            and progress < 0.001
+            and dlspeed <= 0
+            and avail <= 0.05)
+
+
+def clean():
+    """一轮清理。返回动作条数。
+
+    ★ 开关关着时**只对账、不删任何东西**（`frozen`）。旧版关着也照跑全部删除
+      规则，于是「停止刷流」之后做种满 keep_hours 的种仍会被删种删文件 ——
+      和用户要的「已下载好的内容、上传部分不受影响」正好相反。
+      脱管记录（qB 里已经没有的种）照样清掉：那是记录同步，不碰磁盘。
+    """
+    if not _qb:
+        return 0
+    # ★ 一次批量拉取，不再逐个 hash 查：单次查询抖动会被当成「种子已被删」，
+    #   从而把记录清掉（9 条孤儿种子的一半成因）。查询失败就整轮放弃。
+    alive, ok = _qb_brush_map()
+    if not ok:
+        # ★ 只写日志不够：status 上的 error 才是用户能看见的那一格。
+        #   2026-11-20 排查「刷流没启动」时，qB 断连和「候选池空」在页面上长得一样。
+        _state["error"] = _QB_DOWN_MSG
+        _log("qB 不可达，本轮跳过（不动记录、不删文件）")
+        return 0
+    if (_state.get("error") or "") == _QB_DOWN_MSG:
+        _state["error"] = ""            # qB 回来了，把上一轮的原因清掉
+    _sync_records(alive)
+    now = time.time()
+    frozen = not _cfg.get("enabled")
+    keep_sec = float(_cfg["keep_hours"]) * 3600
+    acted = 0
+    for h, it in list(_state["items"].items()):
+        if not isinstance(it, dict):
+            with _lock:
+                _state["items"].pop(h, None)
+            continue
+        info = alive.get(h)
+        if not info:
+            with _lock:
+                _state["items"].pop(h, None)
+            _save()
+            _log(f"记录里的种已不在 qB：{(it.get('name') or h)[:40]}")
+            continue
+        # 顺手同步真实体积（加种时可能只是估算）
+        try:
+            real = int(info.get("size") or 0)
+            if real and abs(real - int(it.get("size") or 0)) > 1024 ** 2:
+                it["size"] = real
+        except (TypeError, ValueError):
+            pass
+        try:
+            cur = round(float(info.get("dlspeed") or 0) / 1048576.0, 2)
+            it["dl_mbps"] = cur
+            it["dl_peak"] = max(float(it.get("dl_peak") or 0), cur)
+        except (TypeError, ValueError):
+            pass
+        if frozen:
+            # 停机：展示数据照更新（体积/速度），删除规则一条都不跑
+            continue
+        progress = float(info.get("progress") or 0)
+        seeding = float(info.get("seeding_time") or 0)
+        free_end = it.get("free_end")
+        # ★ 标了「保留」的种一条删除规则都不适用：免费期过了也要继续下、
+        #   做种到期也不删（用户要求「永远做种，直到我手动删」）。
+        #   转正成功时会摘掉 brush 标签并移出记录，之后这里根本不认识它。
+        if h in _keeps:
+            continue
+        if progress < 0.999 and free_end and now > free_end:
+            # 免费期结束还没下完 → 之后的流量全额计下载，立刻停手
+            acted += _drop(h, "免费已结束仍未下完")
+            continue
+        if progress >= 0.999 and seeding >= keep_sec:
+            acted += _drop(h, "做种到期")
+            continue
+        # ★ 死种清理（2026-11-06）：见 `_is_dead()`。
+        if _is_dead(it, info, now):
+            acted += _drop(h, "死种（0%无源）")
+            continue
+    if frozen:
+        # 配额删除同样冻结：它删的正是「已完成、正在做种」的种 —— 一删就不只
+        # 是停了下载，连上传也没了。磁盘告急由页面提示 + 用户手动清理。
+        return acted
+    # 配额：某块盘超了就从「已完成且做种最久」开始删
+    for ds in _disk_state():
+        over = ds["used"] - ds["quota"]
+        if over <= 0:
+            continue
+        alive_done = []
+        for h, it in _state["items"].items():
+            if h in _keeps:
+                continue               # 保留的不参与配额淘汰
+            if (it.get("dir") or "") == ds["dir"]:
+                info = alive.get(h) or {}
+                if float(info.get("progress") or 0) >= 0.999:
+                    alive_done.append((float(info.get("seeding_time") or 0), h))
+        for _, h in sorted(alive_done, reverse=True):
+            if over <= 0:
+                break
+            it = _state["items"].get(h) or {}
+            over -= int(it.get("size") or 0)
+            acted += _drop(h, "超出磁盘配额")
+    return acted
+
+
+def _brush_top_of(save, content):
+    """这个种子占用的是「哪块盘的 brush 根下的哪个一级条目」。返回 (root, top)。"""
+    c = (content or "").replace("\\", "/")
+    for d in organizer.DISKS:
+        root = disk_brush_root(d).replace("\\", "/").rstrip("/")
+        if c.startswith(root + "/"):
+            return root, c[len(root) + 1:].split("/")[0]
+    s = (save or "").replace("\\", "/").rstrip("/")
+    for d in organizer.DISKS:
+        root = disk_brush_root(d).replace("\\", "/").rstrip("/")
+        if s.startswith(root + "/"):
+            return root, s[len(root) + 1:].split("/")[0]
+    return None, ""
+
+
+def _all_referenced():
+    """qB 里**全部**种子占用的 (brush根, 一级条目) 集合；拿不到返回 None。
+
+    必须用全量而不是 tag=brush：万一有种子被摘了 tag 但文件还在，删了它的
+    文件会让 qB 变成 missingFiles 再resume重下。拿不到列表就一个字节都不删。
+    """
+    if not _qb:
+        return None
+    try:
+        rows = json.loads(_qb.call("/api/v2/torrents/info") or "[]")
+    except Exception:             # noqa: BLE001
+        return None
+    if not isinstance(rows, list):
+        return None
+    ref = set()
+    for r in rows:
+        root, top = _brush_top_of(r.get("save_path"), r.get("content_path"))
+        if root and top:
+            ref.add((root, top))
+    return ref
+
+
+def _path_size(p):
+    if os.path.isdir(p) and not os.path.islink(p):
+        total = 0
+        for dirpath, _dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, f))
+                except OSError:
+                    pass
+        return total
+    try:
+        return os.path.getsize(p)
+    except OSError:
+        return 0
+
+
+def gc(dry=True):
+    """对账 + 清残留。返回报告 dict。
+
+    三件事，顺序不能反：
+      1. 先补记录（qB 有 tag=brush、记录没有 → 补回来，它们还在做种，不该丢）；
+      2. 再清记录（qB 已经没了 → 删记录，文件交给第 3 步扫）；
+      3. 最后扫磁盘：brush 根下**没有被任何 qB 种子引用**的条目就是纯残留
+         （种子删了、文件还在），删掉。
+
+    ★ 只碰 brush 根下的一级条目。`.!qB` 临时文件和隐藏文件一律跳过 ——
+      那是 qB 正在写的，删了等于毁种。
+    """
+    alive, ok = _qb_brush_map()
+    if not ok:
+        return {"error": "qB 不可达，什么都没动"}
+    ref = _all_referenced()
+    if ref is None:
+        return {"error": "拿不到 qB 全量种子列表，拒绝删文件"}
+
+    # ★ 2026-11-21（第 84 轮）：`disks` 让「哪块盘的刷流目录没读到」能说出来。
+    #   以前第 3 步对读不到的根直接 `continue`，报告里 orphans 就是 0，界面随即宣布
+    #   「记录、种子、磁盘三方一致」—— 而那块盘里的残留根本没查（红线 R2 的又一次
+    #   变形：不报错、不提示、结论是错的）。
+    report = {"dry": bool(dry), "synced": 0, "synced_names": [],
+              "dropped": [], "orphans": [], "kept": 0, "skipped": 0,
+              "freed": 0, "freed_h": 0.0, "disks": [], "offline": 0}
+
+    # 1. 补记录
+    report["synced_names"] = _sync_records(alive, dry=dry)
+    report["synced"] = len(report["synced_names"])
+
+    # 2. 记录里有、qB 里没了
+    gone = [h for h in _state["items"] if h not in alive]
+    for h in gone:
+        it = _state["items"].get(h) or {}
+        report["dropped"].append({"name": it.get("name") or h,
+                                  "path": it.get("save_path") or ""})
+        if not dry:
+            with _lock:
+                _state["items"].pop(h, None)
+    if not dry and gone:
+        _save()
+        _log(f"清理记录 {len(gone)} 条（qB 里已没有这些种子）")
+
+    # 3. 磁盘残留
+    for d in organizer.DISKS:
+        root = disk_brush_root(d).replace("\\", "/").rstrip("/")
+        info = {"id": d.get("id") or "", "root": root, "online": False,
+                "orphans": 0, "skipped": 0, "freed": 0, "error": ""}
+        report["disks"].append(info)
+        # 判「这块盘在不在」用盘根，不用 brush 根：刷流目录可能还没建（全新环境），
+        # 那是「没有残留」而不是「盘掉了」。
+        if not os.path.isdir((d.get("root") or "").rstrip("/") or "/"):
+            info["error"] = "这块盘现在读不到（没挂上）"
+            report["offline"] += 1
+            continue
+        if not os.path.isdir(root):
+            info["online"] = True          # 盘在、刷流目录还没建 → 就是没有残留
+            continue
+        try:
+            names = sorted(os.listdir(root))
+        except OSError as exc:
+            info["error"] = "刷流目录读不动：%s" % exc
+            report["offline"] += 1
+            continue
+        info["online"] = True
+        for name in names:
+            p = os.path.join(root, name)
+            if name.startswith(".") or name.endswith(".!qB"):
+                report["skipped"] += 1       # qB 正在写的临时文件
+                info["skipped"] += 1
+                continue
+            if (root, name) in ref:
+                report["kept"] += 1
+                continue
+            size = _path_size(p)
+            report["orphans"].append({"path": p, "size": size, "disk": info["id"]})
+            info["orphans"] += 1
+            if not dry:
+                _n = _rm_path(p)
+                report["freed"] += _n
+                info["freed"] += _n
+    report["freed_h"] = round(report["freed"] / 1024.0 ** 3, 2)
+    if not dry and report["orphans"]:
+        _log(f"清残留 {len(report['orphans'])} 项，释放 {report['freed_h']:.1f}GB")
+    return report
+
+
+# ---------------------------------------------------------------- 主循环
+def _active_count():
+    return len(_state["items"])
+
+
+def _auto_fill():
+    """有空槽就补种。搜馒头有最小间隔，避免触发「請求過於頻繁」。"""
+    now = time.time()
+    if now - float(_state["last_api"]) < float(_cfg["api_gap_sec"]):
+        return 0
+    _state["last_api"] = now
+    need = int(_cfg["max_active"]) - _active_count()
+    if need <= 0:
+        _state["idle_why"] = ""
+        return 0
+    cands = candidates(force=True)
+    # ★ 「开着开关却什么都不加」必须说得出来。2026-11-20 用户问过一次「刷流没启动」，
+    #   真实原因是 quota_ratio 只有 2%（每盘约 46 GB），而馒头当天的免费种全是
+    #   50~76 GB —— 引擎每轮都老老实实跳过，界面上却只有「活跃 0」，看不出为什么。
+    if not cands:
+        _state["idle_why"] = ("候选池是空的：这一轮没拉到合格免费种"
+                              "（可能被站方限流，或全部不合「体积/等种/免费期」条件）")
+        return 0
+    added = 0
+    for c in cands:
+        if added >= need:
+            break
+        if float(c.get("score") or 0) < float(_cfg["min_score"]):
+            _state["idle_why"] = ("候选都低于最低分 %.1f（这一批最好的是 %.1f）"
+                                  % (float(_cfg["min_score"]),
+                                     float(cands[0].get("score") or 0)))
+            break          # 已按得分倒序，后面只会更低
+        if _pick_disk(int(c["size"])) is None:
+            room = _room_bytes()
+            smallest = min(int(x["size"]) for x in cands if x.get("size")) if cands else 0
+            _state["idle_why"] = (
+                "磁盘配额放不下：配额还剩 %.0f GB，最小的候选要 %.0f GB"
+                % (max(0, room if room is not None else 0) / 1024.0 ** 3,
+                   smallest / 1024.0 ** 3)
+                if room is not None else "磁盘配额放不下，而且盘信息读不到")
+            break          # 磁盘不够了，这一轮到此为止
+        ok, msg = add(c["tid"], by="auto")
+        if ok:
+            added += 1
+            _state["idle_why"] = ""
+        elif "已经在刷" not in msg:
+            _state["error"] = msg
+    return added
+
+
+def _loop():
+    global _started
+    time.sleep(15)         # 让 organizer / qB 先就绪
+    while True:
+        try:
+            _state["last_round"] = time.time()
+            # 每轮先把「跑 / 停」收敛到开关状态：qB 里被手动动过、上次 pause
+            # 请求超时、进程刚重启 —— 都靠这一步纠回来（幂等，不会反复停/开）。
+            try:
+                _apply_engine_switch()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 收敛开关状态失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+            if _cfg.get("enabled"):
+                clean()
+                _auto_fill()
+            else:
+                # 关着也要对账：已加进去的种不能因为关了开关就无人管理。
+                # clean() 内部按 frozen 只同步记录、不删任何东西。
+                clean()
+            # 保留（下完转正入库）：开关关着也照跑 —— 用户要的是「这部片我要」，
+            # 与「刷流跑不跑」是两件事。
+            try:
+                _keep_tick()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 保留处理失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+        except Exception as exc:      # noqa: BLE001
+            _state["error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[brush] 循环异常：{type(exc).__name__}: {exc}", flush=True)
+        time.sleep(max(30, int(_cfg["loop_sec"])))
+
+
+def start():
+    global _started
+    if _started:
+        return False
+    _load()
+    _keep_load()
+    if not _torrent:
+        return False
+    _started = True
+    threading.Thread(target=_loop, name="brush", daemon=True).start()
+    return True
+
+
+# ---------------------------------------------------------------- 对外视图
+def config():
+    return dict(_cfg)
+
+
+def set_config(patch):
+    """白名单式改配置：类型按默认值对齐，非法值丢弃（不让前端把引擎写崩）。"""
+    changed = []
+    with _lock:
+        for k, v in (patch or {}).items():
+            if k not in DEFAULTS:
+                continue
+            dv = DEFAULTS[k]
+            try:
+                if isinstance(dv, bool):
+                    # ★ bool("false") / bool("0") / bool("off") 全是 True ——
+                    #   只要有任何一条路径用字符串下发（表单、curl -d、前端某次
+                    #   序列化失误），enabled=false 就会变成「开启自动刷流」；
+                    #   而这个开关一开就会自动加种、到期自动删种删文件，后果
+                    #   不可逆。必须按白名单转换，不认识的值直接丢弃。
+                    if isinstance(v, bool):
+                        pass
+                    elif isinstance(v, (int, float)):
+                        v = bool(v)
+                    elif isinstance(v, str):
+                        low = v.strip().lower()
+                        if low in ("1", "true", "yes", "on"):
+                            v = True
+                        elif low in ("0", "false", "no", "off", ""):
+                            v = False
+                        else:
+                            continue
+                    else:
+                        continue
+                elif isinstance(dv, int):
+                    v = int(float(v))
+                elif isinstance(dv, float):
+                    v = float(v)
+                elif isinstance(dv, list):
+                    v = [str(x) for x in (v or []) if str(x) in ("normal", "adult")]
+                    if not v:
+                        continue
+                else:
+                    v = str(v)
+            except (TypeError, ValueError):
+                continue
+            # 把危险值夹回可用区间（比如把做种时长设成 0 会立刻删光）
+            if k == "max_active":
+                v = max(0, min(10, v))
+            if k == "quota_ratio":
+                # ★ 下界必须和 _load() 的 QUOTA_FLOOR 一致：只靠加载时抬一次
+                #   是不够的 —— 运行时从页面把它设回 2%，候选池会被 _pick_disk
+                #   全挡掉，引擎每轮静默跳过（2026-11-20 用户遇到的「刷流开着
+                #   却一颗不加」就是这个数）。
+                v = max(QUOTA_FLOOR, min(0.8, float(v)))
+            if k == "quota_cap_gb":
+                # 0 = 不封顶；负数会让 _disk_state() 里 `cap > 0` 判假，
+                # 行为上等于不封顶，但页面上会显示「-5 GB」，必须夹回 0。
+                v = max(0, min(200000, v))
+            if k == "keep_hours":
+                v = max(1, min(24 * 30, v))
+            if k == "min_free_after_gb":
+                v = max(0, min(2000, v))
+            if k == "loop_sec":
+                v = max(30, min(600, v))
+            if k == "api_gap_sec":
+                v = max(60, min(3600, v))
+            if k == "dead_after_h":
+                v = max(2, min(72, v))
+            if k == "dead_grace_h":
+                v = max(0, min(24, v))
+            if k == "default_disk":
+                # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
+                # 而失败原因藏在「配额不足」里，很难看出是配置写错了。
+                v = str(v or "auto").strip().lower()
+                ids = [d["id"] for d in organizer.DISKS]
+                if v not in (["auto"] + ids):
+                    continue
+            if k == "size_min_gb" and v < 1:
+                v = 1
+            if k == "size_max_gb" and v <= _cfg.get("size_min_gb", 1):
+                continue
+            if _cfg.get(k) != v:
+                _cfg[k] = v
+                changed.append(k)
+    if changed:
+        _save()
+        _log("策略更新：" + "、".join(changed))
+    if "enabled" in changed:
+        # 立刻收敛，不等下一轮 _loop（最长 loop_sec 秒）：用户按下「停止刷流」，
+        # 下载应该当场停，而不是一分钟后才停。qB 正常时这里只多花一次 info +
+        # 一次 stop，百毫秒级；qB 不可达也只是让这次 POST 慢一点，状态最终仍由
+        # 下一轮 _loop 收敛。
+        try:
+            _apply_engine_switch()
+        except Exception as exc:      # noqa: BLE001
+            _state["error"] = f"切换开关失败：{type(exc).__name__}: {exc}"
+    return {"ok": True, "changed": changed, "config": dict(_cfg)}
+
+
+def status():
+    """页面主数据。qB 侧信息实时拉，拿不到就降级成记录里的估值。
+
+    ★ 一次批量拉 `tag=brush`，不要逐 hash 查：页面 5 秒轮询一次，10 个种就是
+      10 次请求；而且逐条查失败会被误判成「种子已删」。
+    """
+    alive, qb_ok = _qb_brush_map()
+    items = []
+    up_total = 0
+    progress = {}
+    for h, it in list(_state["items"].items()):
+        if not isinstance(it, dict):       # 第二十二轮：畸形条目不许把整张卡打崩
+            continue
+        info = alive.get(h) or {}
+        if info:                       # 只在 qB 里真有这个种时才记进度
+            progress[h] = float(info.get("progress") or 0)
+        up = int(info.get("uploaded") or 0)
+        up_total += up
+        state = str(info.get("state") or "")
+        items.append({
+            "hash": h, "tid": it.get("tid"), "name": it.get("name"),
+            "size": int(_num_or(info.get("size") or it.get("size"), 0)),
+            "progress": round(float(info.get("progress") or 0) * 100, 1),
+            "uploaded": up,
+            "upspeed": int(info.get("upspeed") or 0),
+            "dlspeed": int(info.get("dlspeed") or 0),
+            "ratio": round(float(info.get("ratio") or 0), 2),
+            "seeding_h": round(float(info.get("seeding_time") or 0) / 3600.0, 1),
+            "state": state,
+            # 暂停态给前端：条目行要显示「已暂停」而不是「下载 17.3%」，
+            # 否则开关关着、进度不动，看起来像卡住了。
+            "paused": state in _PAUSED_STATES,
+            # 恢复时被扣下的（免费期已过，再下要全额计费）
+            "hold": it.get("hold") or "",
+            "free_end": it.get("free_end"),
+            "added": _num_or(it.get("added"), 0.0),
+            "mode": it.get("mode") or "normal",
+            "keep_hours": _cfg["keep_hours"],
+            # 保留状态：前端行内据此在「保留」和「已标记」之间切换
+            "keep": (_keeps.get(h) or {}).get("state") or "",
+            "keep_cat": (_keeps.get(h) or {}).get("cat") or "",
+        })
+    items.sort(key=lambda x: -(x["added"] or 0))
+    disks = []
+    for ds in _disk_state(progress):
+        disks.append({"id": ds["id"], "free": ds["free"],
+                      "quota": ds["quota"], "used": ds["used"]})
+    # ★ error 里混着三种完全不同的东西：候选池拉取失败（限流/网络，等一会儿就好）、
+    #   删种失败、手动刷新失败。以前前端只看「有没有 error」就把整个面板换成一行红字，
+    #   于是「馒头限流」这种临时状态看起来像刷流整个坏了。
+    #   这里给出 error_kind + throttle，让前端分开显示：限流是黄条倒计时，真错误才红。
+    left, level = _throttle_state()
+    # ★ 只认保鲜期内的错误：_state["error"] 可能还留着几小时前的那次限流
+    #   （槽位满时 _auto_fill 根本不刷新它），拿它当「现在正在被限流」会误导用户。
+    mode_texts = _mode_err_texts()
+    mode_err = "；".join(mode_texts)
+    _err = _state.get("error") or ""
+    if _err == mode_err:
+        err = mode_err                      # 两者一致：以新鲜的分模式错误为准
+    elif mode_texts:
+        err = mode_err
+    elif _err and "限流" in _err:
+        err = ""                            # 只剩陈旧的限流文案 → 不再上报
+        _state["error"] = ""
+    else:
+        err = _err                          # 删种失败这类真错误照常上报
+    if not err:
+        kind = ""
+    elif err == mode_err and left > 0 and all("限流" in t for t in mode_texts):
+        kind = "throttle"
+    else:
+        kind = "error"
+    # 「开着却什么都没加」的原因：页面上要能一眼看出来，不用猜。
+    _blocked = ""
+    if _cfg.get("enabled") and not _state["items"]:
+        _blocked = str(_state.get("idle_why") or "")
+    # 保留队列：进度从 qB 实时补（保留的种可能已经转正、不在 tag=brush 里了）
+    keep_rows = []
+    for kp in keep_entries():
+        h = kp.get("hash") or ""
+        info = alive.get(h) or {}
+        if not info and kp.get("state") in ("waiting", "moving"):
+            info = _qb_info(h) or {}
+        try:
+            prog = round(float(info.get("progress") or 0) * 100, 1)
+        except (TypeError, ValueError):
+            prog = 0.0
+        keep_rows.append({
+            "hash": h,
+            "name": kp.get("name") or (info.get("name") or ""),
+            "cat": kp.get("cat") or "",
+            "state": kp.get("state") or "claiming",
+            "error": kp.get("error") or "",
+            "size": int(_num_or(info.get("size") or kp.get("size"), 0)),
+            "progress": prog,
+            "dest": kp.get("dest") or "",
+            "at": _num_or(kp.get("at"), 0.0),
+            "at_state": _num_or(kp.get("at_state"), 0.0),
+            "tries": int(_num_or(kp.get("tries"), 0)),
+            "in_qb": bool(info),
+        })
+    keep_rows.sort(key=lambda x: -(x["at"] or 0))
+    return {
+        "enabled": bool(_cfg["enabled"]),
+        # frozen = 引擎停机：未下完的种已暂停、clean() 一条都不删。
+        # 前端据此把「停止刷流」的真实含义写清楚，别让用户以为只是不加新种。
+        "frozen": not bool(_cfg["enabled"]),
+        "paused_count": sum(1 for x in items if x.get("paused")),
+        "holds": sum(1 for x in items if x.get("hold")),
+        # 保留（下完自动转正入库）：名单 + 各状态计数
+        "keeps": keep_rows,
+        "keep_count": len(keep_rows),
+        # 「还在路上」= 没挪走的 + 已挪走在下载的 + 已下完等入库的
+        "keep_waiting": sum(1 for x in keep_rows
+                            if x["state"] in ("claiming", "downloading", "ingesting")),
+        "keep_failed": sum(1 for x in keep_rows if x["state"] == "failed"),
+        "qb_ok": qb_ok,
+        "config": dict(_cfg),
+        "items": items,
+        "disks": disks,
+        "active": len(items),
+        # 刷流专项累计（只算 tag=brush）—— 副行里用来和「全部种子」对照
+        "uploaded_total": up_total,
+        # 本机全量：生涯累计 + 所有种子的做种数 + 实时带宽。页面主指标读这里。
+        "qb": _qb_allstats(),
+        # 带宽曲线：[ts, 下载, 上传]，页面直接画折线。放状态里而不是前端自己攒，
+        # 是为了「切到别的页再回来 / 手机重开」曲线不用从空白重新长。
+        "speed_hist": [list(x) for x in _SPEED_HIST],
+        "last_round": _state["last_round"],
+        "next_api_in": max(0, int(float(_cfg["api_gap_sec"]) -
+                                  (time.time() - float(_state["last_api"])))),
+        "error": err,
+        "error_kind": kind,
+        # 馒头限流状态：前端据此显示「约 N 分钟后自动恢复」，并把候选池标成「等一等」
+        "throttle": {"left": round(left, 1), "level": level},
+        "log": _state["log"][-20:],
+        "blocked": _blocked,
+        "pool": len(_LAST_CAND.get("rows") or []),
+        "stats": dict(_state["stats"]),
+    }

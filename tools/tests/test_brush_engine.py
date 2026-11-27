@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""刷流引擎的「开关 / 冻结 / 配额 / 免费期 / 死种」五条删除与暂停语义（纯离线）。
+
+为什么单独一个文件：这几条规则**都会删种删文件**，而它们的正确性不能靠「读代码
+觉得对」。2026-11-20 长期测试第七轮把每条都写成断言，顺手证明了两件事：
+
+1. 引擎只接管 `tag=brush` 的种 —— 用户在 qB 里自己的 26 个种一个都不会被暂停/删掉。
+   万一有人把标签去掉了，引擎就**脱管**（宁可不碰，也不靠「路径像刷流」去猜）。
+2. 开关关掉 = 一切删除规则冻结，只暂停「没下完的刷流种」，已完成的继续做种上传。
+
+跑法：python tools/tests/test_brush_engine.py
+"""
+
+import os
+import sys
+import json
+import time
+import tempfile
+import shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+sys.path.insert(0, TOOLS)
+
+TMP = tempfile.mkdtemp(prefix="mpj_be_")
+os.environ["STATE_DIR"] = TMP
+
+import organizer          # noqa: E402
+import brush              # noqa: E402
+
+PASSED, FAILED = [], []
+
+
+def check(cond, msg, extra=""):
+    (PASSED if cond else FAILED).append(msg)
+    print(("  ✓ " if cond else "  ✗ ") + msg + (("  → " + str(extra)) if extra and not cond else ""))
+
+
+class FakeQB:
+    """只实现 brush 用到的那几个端点；`?tag=` 由这里模拟 qB 侧的过滤。"""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def call(self, path, form=None, retry=True):
+        self.calls.append((path, form))
+        if path.startswith("/api/v2/torrents/info"):
+            if "tag=" in path:
+                want = path.split("tag=")[-1].split("&")[0]
+                return json.dumps([r for r in self.rows
+                                   if want in [t.strip() for t in str(r.get("tags") or "").split(",")]])
+            return json.dumps(self.rows)
+        return ""
+
+    def pause(self, hashes):
+        self.calls.append(("pause", hashes))
+        return True
+
+    def resume(self, hashes):
+        self.calls.append(("resume", hashes))
+        return True
+
+    def delete(self, hashes, delete_files=False):
+        self.calls.append(("delete", hashes, delete_files))
+        return True
+
+
+def row(h, name, save, prog, seeding=0, state="downloading", tags="brush",
+        size=10 * 1024 ** 3):
+    return {"hash": h, "name": name, "save_path": save, "content_path": save + "/" + name,
+            "progress": prog, "seeding_time": seeding, "state": state, "tags": tags,
+            "size": size, "dlspeed": 0, "upspeed": 0, "uploaded": 0, "ratio": 0,
+            "category": "brush"}
+
+
+def reset(items=None):
+    brush._state = {"items": dict(items or {}), "error": "", "last_api": 0,
+                    "log": [], "stats": {"added": 0, "deleted": 0}, "idle_why": ""}
+    brush._cfg = dict(brush.DEFAULTS)
+    brush._cfg.update({"enabled": True, "max_active": 4, "keep_hours": 6})
+    brush._LAST_CAND = {"ts": 0, "rows": []}
+
+
+def item(name, dirp="/data/brush", size=10 * 1024 ** 3, **kw):
+    d = {"tid": "1", "name": name, "size": size, "dir": dirp,
+         "save_path": dirp + "/" + name, "added": time.time() - 7200, "mode": "normal"}
+    d.update(kw)
+    return d
+
+
+def fake_drop(qb, order=None):
+    def _drop(h, why):
+        if order is not None:
+            order.append((h[:5], why))
+        qb.delete(h)
+        brush._state["items"].pop(h, None)
+        return 1
+    return _drop
+
+
+def main():
+    brush.STATE_FILE = os.path.join(TMP, "brush.json")
+
+    print("\n[1] 只接管 tag=brush 的种（绝不碰用户自己的下载）")
+    brush._qb = FakeQB([row("a" * 40, "刷流种", "/data/brush", 0.5),
+                        row("b" * 40, "用户的电影", "/data/downloads/movies", 0.5, tags=""),
+                        row("c" * 40, "用户的剧", "/data/downloads/tv", 1.0,
+                            state="stalledUP", tags="")])
+    alive, ok = brush._qb_brush_map()
+    check(ok and set(alive) == {"a" * 40}, "靠 tag=brush 过滤，用户的种一个都不进", sorted(alive))
+    check(any("tag=brush" in c[0] for c in brush._qb.calls), "请求里确实带了 tag=brush")
+    brush._qb = FakeQB([row("a" * 40, "刷流种", "/data/brush", 0.5, tags="")])
+    alive2, _ = brush._qb_brush_map()
+    check(alive2 == {}, "标签被去掉的种不再被接管（宁可不碰，也不猜路径）")
+
+    print("\n[2] 开关关掉：只暂停没下完的刷流种，已完成的继续做种")
+    reset({"a" * 40: item("刷流种"), "c" * 40: item("已完种")})
+    brush._cfg["enabled"] = False
+    qb = FakeQB([row("a" * 40, "刷流种", "/data/brush", 0.5),
+                 row("c" * 40, "已完种", "/data/brush", 1.0, state="stalledUP")])
+    brush._qb = qb
+    out = brush._apply_engine_switch()
+    paused = [c for c in qb.calls if c[0] == "pause"]
+    check(out["paused"] == 1 and paused and paused[0][1] == "a" * 40,
+          "只暂停了没下完的那一个", out)
+    check(not any(c[0] == "resume" for c in qb.calls), "没有顺手 resume 任何东西")
+
+    print("\n[3] 冻结：到期也不删")
+    reset({"a" * 40: item("刷流种")})
+    brush._cfg["enabled"] = False
+    brush._cfg["keep_hours"] = 1
+    qb = FakeQB([row("a" * 40, "刷流种", "/data/brush", 1.0, seeding=10 * 3600,
+                     state="stalledUP")])
+    brush._qb = qb
+    acted = brush.clean()
+    check(acted == 0 and not any(c[0] == "delete" for c in qb.calls),
+          "做种已超 keep_hours 但开关关着 → 一个都不删", acted)
+    check("a" * 40 in brush._state["items"], "记录还在")
+
+    print("\n[4] 开着：到期要删（对照组）")
+    reset({"a" * 40: item("刷流种")})
+    brush._cfg["keep_hours"] = 1
+    qb = FakeQB([row("a" * 40, "刷流种", "/data/brush", 1.0, seeding=10 * 3600,
+                     state="stalledUP")])
+    brush._qb = qb
+    brush._drop = fake_drop(qb)
+    check(brush.clean() == 1 and any(c[0] == "delete" for c in qb.calls),
+          "开关开着 → 到期删掉")
+
+    print("\n[5] 免费期过了还没下完：立刻停手（再下要全额计费）")
+    reset({"b" * 40: item("半截种", free_end=time.time() - 60)})
+    qb = FakeQB([row("b" * 40, "半截种", "/data/brush", 0.4)])
+    brush._qb = qb
+    brush._drop = fake_drop(qb)
+    check(brush.clean() == 1, "删")
+
+    print("\n[6] 配额超了：只删已完成的，先删做种最久的")
+    reset({"d" * 40: item("完成的A", size=100 * 1024 ** 3),
+           "e" * 40: item("完成的B", size=100 * 1024 ** 3),
+           "f" * 40: item("还在下", size=100 * 1024 ** 3)})
+    brush._cfg["keep_hours"] = 999
+    qb = FakeQB([row("d" * 40, "完成的A", "/data/brush", 1.0, seeding=100,
+                     state="stalledUP", size=100 * 1024 ** 3),
+                 row("e" * 40, "完成的B", "/data/brush", 1.0, seeding=900,
+                     state="stalledUP", size=100 * 1024 ** 3),
+                 row("f" * 40, "还在下", "/data/brush", 0.3, size=100 * 1024 ** 3)])
+    brush._qb = qb
+    order = []
+    brush._drop = fake_drop(qb, order)
+    brush._disk_state = lambda progress=None: [
+        {"id": "d1", "root": "/data", "dir": "/data/brush",
+         "free": 1000 * 1024 ** 3, "quota": 100 * 1024 ** 3, "used": 300 * 1024 ** 3}]
+    brush.clean()
+    check([o[0] for o in order] == ["eeeee", "ddddd"],
+          "先删做种最久的 e、再删 d；正在下的 f 不碰", order)
+    check("f" * 40 in brush._state["items"], "还在下的记录保留")
+
+    print("\n[7] 死种：0 进度 + 无源 + 过宽限才删")
+    now = time.time()
+    base = {"added": now - 8 * 3600, "dl_mbps": 0, "dl_peak": 0}
+    check(brush._is_dead(dict(base), {"progress": 0.0, "availability": 0.0,
+                                      "state": "stalledDL"}, now),
+          "8 小时 0 进度 0 可用 → 死种")
+    check(not brush._is_dead(dict(base), {"progress": 0.0, "availability": 2.0,
+                                          "state": "stalledDL"}, now),
+          "有可用性（有源）→ 不算死种")
+    just = dict(base)
+    just["added"] = now - 600
+    check(not brush._is_dead(just, {"progress": 0.0, "availability": 0.0,
+                                    "state": "stalledDL"}, now),
+          "刚加 10 分钟 → 还在宽限期")
+
+    print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
+                  else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
+    for m in FAILED:
+        print("   ✗ " + m)
+    shutil.rmtree(TMP, ignore_errors=True)
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

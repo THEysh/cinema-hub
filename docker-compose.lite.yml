@@ -1,0 +1,82 @@
+# Cinema Hub 轻量接入模式（适合 NAS 上已有 qBittorrent 与 Jellyfin 的玩家）
+# 用法：
+#   cp .env.example .env
+#   # 编辑 .env 填入 D1_ROOT、QB_URL、QB_USER、QB_PASS、JELLYFIN_URL、JELLYFIN_API_KEY、TMDB_API_KEY 等
+#   docker compose -f docker-compose.lite.yml up -d
+
+services:
+  finder:
+    image: ghcr.io/theysh/cinema-hub:latest
+    container_name: cinema-hub
+    ports:
+      - "${BIND_PUBLIC:-0.0.0.0}:${FINDER_PORT:-44881}:8899"
+    volumes:
+      - type: bind
+        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=/volume1/media}
+        target: /data
+      - finder-state:/state
+    environment:
+      - QB_URL=${QB_URL:-http://host.docker.internal:8080}
+      - QB_USER=${QB_USER:-admin}
+      - QB_PASS=${QB_PASS:-}
+      - JELLYFIN_URL=${JELLYFIN_URL:-http://host.docker.internal:8096}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - PROWLARR_URL=${PROWLARR_URL:-}
+      - PROWLARR_API_KEY=${PROWLARR_API_KEY:-}
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+      - MTEAM_API_KEY=${MTEAM_API_KEY:-}
+      - FINDER_USER=${FINDER_USER:-}
+      - FINDER_PASS=${FINDER_PASS:-}
+      - HOST_PORT_JELLYFIN=${JELLYFIN_PORT:-8096}
+      - HOST_PORT_QB=${QB_WEBUI_PORT:-8080}
+      - HOST_PORT_STREAMER=${STREAMER_PORT:-8900}
+      - STREAM_VIA_FINDER=${STREAM_VIA_FINDER:-1}
+      - STREAM_INTERNAL=http://streamer:8900
+      - STATE_DIR=/state
+      - D1_HOST_ROOT=${D1_ROOT}
+      - TZ=${TZ:-Asia/Shanghai}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - streamer
+    restart: unless-stopped
+    mem_limit: 1536m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  streamer:
+    image: ghcr.io/theysh/cinema-hub-streamer:latest
+    container_name: cinema-hub-streamer
+    ports:
+      - "${BIND_STREAM:-127.0.0.1}:${STREAMER_PORT:-41092}:8900"
+    volumes:
+      - type: bind
+        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=/volume1/media}
+        target: /data
+        read_only: true
+      - streamer-subs:/subs
+    environment:
+      - QB_URL=${QB_URL:-http://host.docker.internal:8080}
+      - QB_USER=${QB_USER:-admin}
+      - QB_PASS=${QB_PASS:-}
+      - PORT=8900
+      - SUBDIR=/subs
+      - STREAM_HLS_MAX=${STREAM_HLS_MAX:-8}
+      - STREAM_HLS_EVICT_IDLE=${STREAM_HLS_EVICT_IDLE:-20}
+      - TZ=${TZ:-Asia/Shanghai}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  finder-state:
+  streamer-subs:

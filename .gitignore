@@ -1,0 +1,91 @@
+# ---------------------------------------------------------------- 密钥
+# .env 里有馒头 API 令牌 / 账号密码，**绝不入库**。模板见 .env.example
+.env
+*.key
+*token*.txt
+
+# ---------------------------------------------------------------- 容器运行时状态
+# 这三个目录是容器的 /config，动辄几百 MB，且含登录态、数据库、缓存。
+# 删掉不影响代码，容器重建会自动生成。需要备份时单独拷，不进版本库。
+jellyfin/config/
+qbittorrent/config/
+prowlarr/config/
+
+# 媒体库与下载区（真实数据在 H:/I: 外置盘，通过 HOST_DATA_DIR 挂载）
+# 本地这个 data/ 只是占位空目录，保留 .gitkeep
+data/*
+!data/.gitkeep
+
+# ---------------------------------------------------------------- 临时产物
+.tmp/
+*.db
+*.db-journal
+qb_prefs_before.json
+# 宿主机预热进程的日志与「qB 让路前原值」备份（运行时产物，不进库）
+tools/preheat.log
+# 临时 headless Chrome 的 profile（跑界面回归时才有，几百个小文件）
+.chrome-run/
+.chrome-tmp/
+tools/preheat.log.1
+.preheat_qb_orig.json
+*.log
+
+# ---------------------------------------------------------------- 探针工作区
+# .probe/ 是「专测隐藏 bug」用的临时探针（隔离实例、真文件端到端、浸泡脚本），
+# 每次修完就过期，留在版本库里只会让人误以为是正式回归。正式回归是 tools/tests/。
+.probe/
+# ---------------------------------------------------------------- Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---------------------------------------------------------------- 私人工作区（绝不入公开库）
+.workbuddy/
+HANDOVER.md
+MIGRATE.md
+TESTPLAN.md
+_patch_*.py
+docs/BUGFIX-LEDGER.md
+docs/INCIDENT-H-DRIVE.md
+docs/PLAN-RESOURCE-V2.md
+docs/RECOVERY.md
+docs/B4-EVALUATION.md
+docs/MIGRATE-TO-I.md
+docs/PROBE-MTEAM-SEEDING.md
+docs/STATUS-RESOURCE-V2.md
+tools/tests/manual/
+
+# ---------------------------------------------------------------- 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+net_watchdog.log
+
+# 改配置前的临时备份（含明文凭据，绝不能进库）
+*.bak-*
+.git-msg.tmp
+
+# 探针临时输出（.probe 抓下来的响应，别入库）
+items.json
+jobs.json
+page.html
+qbt.json
+rc.json
+rc2.json
+*.git-msg.tmp
+
+# ---------------------------------------------------------------- 磁盘抢救现场
+# _dr_backup/：坏盘扇区/引导扇区的原始备份、抢救清单（几百 KB 到几 MB）
+# _tools/：临时下载的第三方工具（testdisk 等），不进版本库
+_dr_backup/
+_tools/
+_state_backup/
+_state_backup2/
+state/
+docker-compose.disks.yml
+web/node_modules/
+web/.vite/
