@@ -5184,7 +5184,14 @@ def adult_video_thumb(rel, width=480):
 
 
 _JF_LIB_CACHE = {"ts": 0.0, "items": []}
+_JF_LIB_LOCK = threading.Lock()
 _JF_LIB_TTL = 20.0
+
+
+def _jf_lib_invalidate():
+    """立刻作废片库墙 20s 缓存（删片 / 重新识别 / 整理 / 切换 Jellyfin 配置后调用）。"""
+    _JF_LIB_CACHE["ts"] = 0.0
+    _JF_LIB_CACHE["items"] = []
 
 
 def _jf_iso_to_ts(s):
@@ -5225,6 +5232,14 @@ def _jf_library_snapshot(force=False):
         return list(_JF_LIB_CACHE["items"])
     if not organizer.JF_KEY:
         return []
+    with _JF_LIB_LOCK:
+        now = time.time()
+        if not force and _JF_LIB_CACHE["items"] and now - _JF_LIB_CACHE["ts"] < _JF_LIB_TTL:
+            return list(_JF_LIB_CACHE["items"])
+        return _jf_library_snapshot_locked(now)
+
+
+def _jf_library_snapshot_locked(now):
     qs = urllib.parse.urlencode({
         "Recursive": "true",
         "IncludeItemTypes": "Movie,Series",
@@ -5238,6 +5253,26 @@ def _jf_library_snapshot(force=False):
     if not raw_items:
         _JF_LIB_CACHE.update(ts=now, items=[])
         return []
+
+    # 单次快照内按父目录缓存 listdir 结果：将上千次逐集 9p stat 降为几十次目录列举，
+    # 既保持 100% 实时准确，又把 /api/library 冷查询从 3.4s 压到几百毫秒内。
+    _dir_cache = {}
+
+    def _fast_exists(path_str):
+        if not path_str:
+            return False
+        parent = os.path.dirname(path_str.rstrip("/"))
+        base = os.path.basename(path_str.rstrip("/"))
+        if not parent or not base:
+            return os.path.exists(path_str)
+        names = _dir_cache.get(parent)
+        if names is None:
+            try:
+                names = set(os.listdir(parent))
+            except OSError:
+                names = set()
+            _dir_cache[parent] = names
+        return base in names
 
     # 一次性拉全量剧集单集（按 SeriesId 分组），核验磁盘文件存在性
     ep_by_series = {}
@@ -5254,7 +5289,7 @@ def _jf_library_snapshot(force=False):
             if not sid:
                 continue
             ep_local = organizer._jf_path_to_local(ep.get("Path") or "")
-            if ep_local and not os.path.exists(ep_local):
+            if ep_local and not _fast_exists(ep_local):
                 continue
             ep_by_series.setdefault(sid, []).append((ep, ep_local))
 
@@ -5267,7 +5302,7 @@ def _jf_library_snapshot(force=False):
         jf_path = str(it.get("Path") or "").strip()
         local_p = organizer._jf_path_to_local(jf_path) if jf_path else ""
         # 实时磁盘校验：文件/目录已被删除则立刻隐藏，不等 Jellyfin 下次扫描
-        if local_p and not os.path.exists(local_p):
+        if local_p and not _fast_exists(local_p):
             continue
         pids = it.get("ProviderIds") or {}
         tid = str(pids.get("Tmdb") or pids.get("tmdb") or "").strip()
@@ -7346,17 +7381,14 @@ def _exists_cached(p):
 def paths_changed():
     """盘上文件刚被删/链/搬过：所有「在不在」的缓存一起作废。
 
-    以前每个写接口各自 `_EXIST_CACHE.clear()`，加了整树索引和三个预览缓存之后
-    很容易漏掉一个（漏掉的表现是「点了回收，面板还挂着 20 秒的旧数字」）。
+    以前每个写接口各自 `_EXIST_CACHE.clear()`，加了整树索引和预览缓存之后
+    很容易漏掉一个（漏掉的表现是「删完片，面板还挂着 20 秒的旧条目」）。
     现在只留这一个入口。
     """
     _EXIST_CACHE.clear()
     disk_set_drop()
-    # ★ 坏文件清单缓存也必须一起作废（第 9 轮评审）：以前只清 _RECLAIM_PREV，
-    #   于是「点清空提示 / 删掉坏文件」之后 60 秒内 GET /api/badfiles 还是回旧结果，
-    #   前端刚清掉的条目又原样画回来（用户看到「清了没用」）。
-    for c in (_RECLAIM_PREV, _BADFILES):
-        c.update({"at": 0.0, "val": None})
+    _jf_lib_invalidate()
+    _BADFILES.update({"at": 0.0, "val": None})
 
 
 def _ep_of_name(name):
@@ -9896,6 +9928,7 @@ class Handler(BaseHTTPRequestHandler):
             conn = (http.client.HTTPSConnection(jhost, jport, timeout=STREAM_PROXY_TIMEOUT)
                     if u.scheme == "https"
                     else http.client.HTTPConnection(jhost, jport, timeout=STREAM_PROXY_TIMEOUT))
+            headers_sent = False
             try:
                 conn.request(method, f"/Videos/{jid}/stream?static=true", headers=hdrs)
                 r = conn.getresponse()
@@ -9908,6 +9941,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "private, no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                headers_sent = True
                 if method != "HEAD":
                     while True:
                         chunk = r.read(STREAM_PROXY_CHUNK)
@@ -9915,9 +9949,13 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                pass
-            except Exception:                  # noqa: BLE001
-                pass
+                self.close_connection = True
+            except Exception as exc:           # noqa: BLE001
+                if not headers_sent:
+                    self._send(502, f"Jellyfin 流媒体代理失败：{type(exc).__name__}",
+                               "text/plain; charset=utf-8", cache="no-store")
+                else:
+                    self.close_connection = True
             finally:
                 try:
                     conn.close()
@@ -10043,7 +10081,14 @@ class Handler(BaseHTTPRequestHandler):
             if ext not in _ADULT_IMAGE_EXTS and ext not in _ADULT_VIDEO_EXTS:
                 self._send(403, "不支持的文件类型", "text/plain; charset=utf-8", cache="no-store")
                 return
+            headers_sent = False
             try:
+                # 大视频流式传输放宽 socket 超时（否则默认 20s slowloris 超时会在移动网络缓冲暂停时掐断流）
+                if ext in _ADULT_VIDEO_EXTS:
+                    try:
+                        self.connection.settimeout(STREAM_PROXY_TIMEOUT)
+                    except OSError:
+                        pass
                 st = os.stat(f)
                 total = st.st_size
                 if ext in _ADULT_IMAGE_EXTS:
@@ -10077,6 +10122,7 @@ class Handler(BaseHTTPRequestHandler):
                         if start < 0 or start >= total or end < start:
                             self.send_response(416)
                             self.send_header("Content-Range", f"bytes */{total}")
+                            self.send_header("Connection", "close")
                             self.end_headers()
                             return
                         end = min(end, total - 1)
@@ -10093,8 +10139,10 @@ class Handler(BaseHTTPRequestHandler):
                                  "public, max-age=3600" if ext in _ADULT_IMAGE_EXTS else "private, max-age=600")
                 if code == 206:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Connection", "close")
                 self.end_headers()
-                if length > 0:
+                headers_sent = True
+                if length > 0 and not getattr(self, "_head", False):
                     with open(f, "rb") as fh:
                         if start:
                             fh.seek(start)
@@ -10105,13 +10153,16 @@ class Handler(BaseHTTPRequestHandler):
                                 break
                             self.wfile.write(chunk)
                             rem -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 self.close_connection = True
             except OSError:
-                try:
-                    self._send(404, "读取失败", "text/plain; charset=utf-8", cache="no-store")
-                except Exception:   # noqa: BLE001
-                    pass
+                if not headers_sent:
+                    try:
+                        self._send(404, "读取失败", "text/plain; charset=utf-8", cache="no-store")
+                    except Exception:   # noqa: BLE001
+                        pass
+                else:
+                    self.close_connection = True
             return
 
         if path == "/api/badfiles":

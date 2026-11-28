@@ -430,6 +430,12 @@ def apply_to_runtime(
         if _has_override("jellyfin_api_key"):
             organizer_mod.JF_KEY = vals["jellyfin_api_key"]
             os.environ["JELLYFIN_API_KEY"] = vals["jellyfin_api_key"]
+        if (_has_override("jellyfin_url") or _has_override("jellyfin_api_key")) and server_mod is not None:
+            if hasattr(server_mod, "_jf_lib_invalidate"):
+                try:
+                    server_mod._jf_lib_invalidate()
+                except Exception:  # noqa: BLE001
+                    pass
         if _has_override("jf_media_root") and vals["jf_media_root"]:
             organizer_mod.JF_MEDIA_ROOT = vals["jf_media_root"]
 

@@ -15,7 +15,7 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # 合法的主状态（downloading 与 complete 均不计入异常 issues）
 STATUS_COMPLETE = "complete"
@@ -531,6 +531,16 @@ def deep_compare(row: Dict[str, Any], rec: Dict[str, Any],
                                        "qb_progress", "seed_state", "pt_seeding_ok",
                                        "copy_files")),
     }
+
+
+def _diff_count(val: Any) -> int:
+    """将差异快照字段统一折算为非负整数（兼容数字或列表/集合）。"""
+    if isinstance(val, (list, tuple, set, dict)):
+        return len(val)
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 class ResourceLedger:
