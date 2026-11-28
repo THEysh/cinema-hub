@@ -36,6 +36,11 @@ function suggestSafeDrivePath(raw: string): string | null {
   return `${m[1].toUpperCase()}:/cinema-hub`
 }
 
+function driveLetterOf(raw?: string): string {
+  const m = (raw || '').trim().match(/^([A-Za-z]):/)
+  return m ? m[1].toUpperCase() : ''
+}
+
 export function DiskRootsPanel({
   form,
   onChangeField,
@@ -110,6 +115,21 @@ export function DiskRootsPanel({
   const pendingRestart = Boolean(disksQ.data?.pending_restart)
   const applyCmd = disksQ.data?.apply_cmd || 'apply-disks.bat'
   const hostVolumes = (smartQ.data?.volumes || []).filter((v) => !v.is_system)
+
+  // 已占用的物理盘符（禁止重复添加同一块物理硬盘，避免双倍计容/跨挂载失效硬链接）
+  const usedDrives: Record<string, { id: string; path: string }> = {}
+  for (const d of disks) {
+    const p = d.pending_host_path || d.host_root || ''
+    const drv = driveLetterOf(p) || (d.drive || '').replace(/[:\\/]+$/, '').toUpperCase()
+    if (drv && !usedDrives[drv]) usedDrives[drv] = { id: d.id, path: p }
+  }
+  for (const pd of pendingDisks) {
+    const drv = driveLetterOf(pd.host_path)
+    if (drv && !usedDrives[drv]) usedDrives[drv] = { id: pd.id, path: pd.host_path }
+  }
+
+  const newPathDrive = driveLetterOf(newPath)
+  const duplicateDriveHit = newPathDrive ? usedDrives[newPathDrive] : undefined
 
   const bareDriveSuggestion = suggestSafeDrivePath(newPath)
   const editBareSuggestion = suggestSafeDrivePath(editPath)
@@ -228,6 +248,11 @@ export function DiskRootsPanel({
                       </button>
                     </div>
                   )}
+                  {d.online && (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200/95 leading-relaxed">
+                      ⚠️ <strong>改名安全提示：</strong>如果该盘已有下载或做种，更换目录（如 <code className="text-white">I:\lib</code> → <code className="text-white">I:\finder-lib</code>）前，请先停止容器并在宿主机直接把原文件夹重命名为新路径，再重启应用；切勿指向空文件夹，否则会导致已有做种报错和片库为空。
+                    </div>
+                  )}
                   <div className="flex justify-end gap-1.5">
                     <Button size="xs" variant="ghost" onClick={() => setEditingId(null)}>
                       取消
@@ -336,23 +361,32 @@ export function DiskRootsPanel({
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[10px] text-slate-500">检测到本机盘符：</span>
             {hostVolumes.map((v) => {
-              const letter = (v.letter || v.drive || '').replace(/[:\\/]+$/, '')
+              const letter = (v.letter || v.drive || '').replace(/[:\\/]+$/, '').toUpperCase()
               if (!letter) return null
+              const used = usedDrives[letter]
               const suggested = `${letter}:/cinema-hub`
               return (
                 <button
                   key={v.drive}
                   type="button"
+                  disabled={Boolean(used)}
+                  title={used ? `${letter}盘已被 ${used.id} 使用，无需重复添加` : `点击填入 ${suggested}`}
                   onClick={() => {
+                    if (used) return
                     setNewPath(suggested)
                     if (!newLabel) setNewLabel(`${letter}盘`)
                   }}
                   className={cn(
-                    'tnum inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300 hover:border-blue-400/50 hover:bg-blue-500/15 hover:text-white cursor-pointer',
+                    'tnum inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px]',
+                    used
+                      ? 'border-white/[0.05] bg-white/[0.02] text-slate-500 cursor-not-allowed'
+                      : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:border-blue-400/50 hover:bg-blue-500/15 hover:text-white cursor-pointer',
                   )}
                 >
-                  <span className="font-mono font-semibold text-amber-300">{letter}:</span>
-                  <span>余 {Math.round(v.free_gb)}GB</span>
+                  <span className={cn('font-mono font-semibold', used ? 'text-slate-500' : 'text-amber-300')}>
+                    {letter}:
+                  </span>
+                  <span>{used ? `已选 (${used.id})` : `余 ${Math.round(v.free_gb)}GB`}</span>
                 </button>
               )
             })}
@@ -364,7 +398,7 @@ export function DiskRootsPanel({
             <Input
               value={newPath}
               onChange={(e) => setNewPath(e.target.value)}
-              placeholder="输入硬盘根目录，如 H:/lib、F:/pt-finder 或 /mnt/disk2/media"
+              placeholder="输入新硬盘根目录，如 H:/lib、F:/pt-finder 或 /mnt/disk2/media"
               className="font-mono text-xs"
             />
           </div>
@@ -379,7 +413,7 @@ export function DiskRootsPanel({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={addMut.isPending || !newPath.trim()}
+              disabled={addMut.isPending || !newPath.trim() || Boolean(duplicateDriveHit)}
               onClick={() => addMut.mutate()}
               className="shrink-0"
             >
@@ -388,6 +422,12 @@ export function DiskRootsPanel({
             </Button>
           </div>
         </div>
+
+        {duplicateDriveHit && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
+            {newPathDrive}盘 已被 <code className="text-white">{duplicateDriveHit.id}</code>（{duplicateDriveHit.path}）占用，同一块物理硬盘不能重复添加；如需更改目录请点击上方「修改目录」。
+          </div>
+        )}
 
         {bareDriveSuggestion && (
           <div className="flex items-center justify-between rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">

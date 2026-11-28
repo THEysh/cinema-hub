@@ -328,6 +328,33 @@ def compute_diff(
     }
 
 
+def _assert_no_disk_conflict(
+    cfg_disks: List[Dict[str, Any]],
+    norm_hp: str,
+    ignore_id: str = "",
+) -> None:
+    """防止把同一块物理硬盘（同盘符）或嵌套路径重复添加成多块盘。"""
+    new_low = norm_hp.replace("\\", "/").rstrip("/").lower()
+    new_drv = drive_letter_of(norm_hp)
+    for existing in cfg_disks:
+        eid = str(existing.get("id") or "")
+        if ignore_id and eid == ignore_id:
+            continue
+        raw_ehp = str(existing.get("host_path") or "").strip()
+        ehp = raw_ehp.replace("\\", "/").rstrip("/").lower()
+        if not ehp:
+            continue
+        if ehp == new_low:
+            raise ValueError(f"宿主机路径 {norm_hp} 已被 {eid.upper()} 使用")
+        if new_drv and drive_letter_of(raw_ehp) == new_drv:
+            raise ValueError(
+                f"{new_drv}盘 已被 {eid.upper()}（{raw_ehp}）占用，同一块物理硬盘不能重复添加；"
+                f"如需更换目录请直接修改 {eid.upper()}"
+            )
+        if not new_drv and (new_low.startswith(ehp + "/") or ehp.startswith(new_low + "/")):
+            raise ValueError(f"宿主机路径 {norm_hp} 与 {eid.upper()}（{raw_ehp}）存在父子目录重叠")
+
+
 def add_disk(
     host_path: str,
     label: str = "",
@@ -341,10 +368,7 @@ def add_disk(
     m = "ro" if str(mode or "rw").strip().lower() == "ro" else "rw"
     with _LOCK:
         cfg = load_config(running_disks, host_roots, state_dir=state_dir, auto_init=True)
-        for existing in cfg["disks"]:
-            ehp = str(existing.get("host_path") or "").replace("\\", "/").rstrip("/").lower()
-            if ehp and ehp == norm_hp.lower():
-                raise ValueError(f"宿主机路径 {norm_hp} 已被 {existing['id'].upper()} 使用")
+        _assert_no_disk_conflict(cfg["disks"], norm_hp)
         slot = max(int(cfg.get("next_slot") or 2), 2)
         existing_ids = {x["id"] for x in cfg["disks"]}
         while f"d{slot}" in existing_ids:
@@ -409,12 +433,7 @@ def update_disk(
 
         if host_path is not None and str(host_path).strip():
             norm_hp = normalize_host_path(host_path)
-            for other in cfg["disks"]:
-                if other["id"] == did:
-                    continue
-                ohp = str(other.get("host_path") or "").replace("\\", "/").rstrip("/").lower()
-                if ohp and ohp == norm_hp.lower():
-                    raise ValueError(f"宿主机路径 {norm_hp} 已被 {other['id'].upper()} 使用")
+            _assert_no_disk_conflict(cfg["disks"], norm_hp, ignore_id=did)
             old_hp = str(target.get("host_path") or "").replace("\\", "/").rstrip("/").lower()
             if old_hp != norm_hp.lower():
                 target["host_path"] = norm_hp

@@ -56,9 +56,12 @@ class TestDiskManager(unittest.TestCase):
         self.assertEqual(d3["mount"], "/data3")
         self.assertEqual(d3["jf_mount"], "/media3")
 
-        # Duplicate path rejected
+        # Duplicate path or same physical drive letter rejected
         with self.assertRaises(ValueError):
             disk_manager.add_disk("j:\\lib", running_disks=self.running,
+                                  host_roots=self.hosts, state_dir=self.sd)
+        with self.assertRaises(ValueError):
+            disk_manager.add_disk("I:/cinema-hub", running_disks=self.running,
                                   host_roots=self.hosts, state_dir=self.sd)
 
         # Remove d2: d3 stays d3, next add gets d4!
