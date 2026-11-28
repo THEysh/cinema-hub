@@ -378,6 +378,9 @@ def apply_to_runtime(
         if _has_override("mteam_base") and vals["mteam_base"]:
             if hasattr(server_mod, "_mteam_host_list"):
                 hosts = server_mod._mteam_host_list(vals["mteam_base"]) or ["api2.m-team.cc"]
+                for _h in ("api2.m-team.cc", "api.m-team.io", "api.m-team.cc"):
+                    if _h not in hosts:
+                        hosts.append(_h)
                 server_mod.MTEAM_HOSTS = hosts
                 if hasattr(server_mod, "mteam_login"):
                     try:
@@ -709,37 +712,90 @@ def test_connection(
             if not key:
                 return {"ok": False, "target": t, "error": "请先填写 M-Team API Key"}
             base_raw = pick("mteam_base") or "api2.m-team.cc"
-            host = re.split(r"[\s,;]+", base_raw)[0].replace("https://", "").replace("http://", "").strip("/")
-            if not host or not re.match(r"^[a-zA-Z0-9._:-]+$", host):
-                return {"ok": False, "target": t, "error": f"M-Team 域名格式无效：{host}"}
+            hosts: List[str] = []
+            for piece in re.split(r"[\s,;]+", base_raw):
+                h = piece.strip().replace("https://", "").replace("http://", "").split("/", 1)[0]
+                if h and re.match(r"^[a-zA-Z0-9._:-]+$", h) and h not in hosts:
+                    hosts.append(h)
+            if not hosts:
+                return {"ok": False, "target": t, "error": f"M-Team 域名格式无效：{base_raw}"}
+            # 与 server.py _mteam_post 保持一致：主入口若遇地区 403/网络超时自动切备用入口
+            for fb in ("api2.m-team.cc", "api.m-team.io", "api.m-team.cc"):
+                if fb not in hosts:
+                    hosts.append(fb)
+
             op = _http_opener()
-            req = urllib.request.Request(
-                f"https://{host}/api/member/profile",
-                data=b"{}",
-                method="POST",
-                headers={
-                    "x-api-key": key,
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": "CinemaHub/2.0",
-                },
+            ua = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             )
-            with op.open(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-            code = str(data.get("code", ""))
-            if code != "0":
-                return {"ok": False, "target": t,
+            last_err = ""
+            tried: List[str] = []
+            for host in hosts:
+                tried.append(host)
+                req = urllib.request.Request(
+                    f"https://{host}/api/member/profile",
+                    data=b"{}",
+                    method="POST",
+                    headers={
+                        "x-api-key": key,
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "User-Agent": ua,
+                    },
+                )
+                try:
+                    with op.open(req, timeout=8) as resp:
+                        data = json.loads(resp.read().decode("utf-8", "replace"))
+                except urllib.error.HTTPError as he:
+                    # 403 且响应体为 HTML 通常是 Cloudflare/地区拦截，换下一个入口继续试
+                    raw_err = ""
+                    try:
+                        raw_err = he.read().decode("utf-8", "replace")[:200]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if he.code == 403 and ("<html" in raw_err.lower() or "forbidden" in raw_err.lower()):
+                        last_err = f"{host} 返回地区/WAF 403 拦截"
+                        continue
+                    if he.code == 401:
+                        return {
+                            "ok": False,
+                            "target": t,
+                            "error": f"M-Team API Key 无效（{host} 返回 HTTP 401）",
+                            "latency_ms": int((time.time() - t0) * 1000),
+                        }
+                    last_err = f"{host} 返回 HTTP {he.code}"
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"{host} {_friendly_net_err(exc)}"
+                    continue
+
+                code = str(data.get("code", ""))
+                if code != "0":
+                    return {
+                        "ok": False,
+                        "target": t,
                         "error": f"M-Team 校验未通过：{data.get('message') or 'code=' + code}",
-                        "latency_ms": int((time.time() - t0) * 1000)}
-            prof = data.get("data") if isinstance(data.get("data"), dict) else {}
-            uname = prof.get("username") or ""
-            ms = int((time.time() - t0) * 1000)
+                        "latency_ms": int((time.time() - t0) * 1000),
+                    }
+                prof = data.get("data") if isinstance(data.get("data"), dict) else {}
+                uname = prof.get("username") or ""
+                ms = int((time.time() - t0) * 1000)
+                via = f"入口 {host}" + ("" if host == hosts[0] else "（主入口受限已自动切换）")
+                return {
+                    "ok": True,
+                    "target": t,
+                    "username": uname,
+                    "host": host,
+                    "latency_ms": ms,
+                    "message": f"M-Team 连接成功！账号 {uname or '已验证'}（{via}，{ms}ms）",
+                }
+
             return {
-                "ok": True,
+                "ok": False,
                 "target": t,
-                "username": uname,
-                "latency_ms": ms,
-                "message": f"M-Team 连接成功！账号 {uname or '已验证'}（{ms}ms）",
+                "error": f"已尝试 {', '.join(tried)} 均未连通：{last_err}",
+                "latency_ms": int((time.time() - t0) * 1000),
             }
 
         if t == "prowlarr":

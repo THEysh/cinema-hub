@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   Download,
   Film,
-  FolderOpen,
   HardDrive,
   Loader2,
   Plug,
@@ -25,6 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { DirPickerModal } from '@/components/settings/DirPickerModal'
+import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
 
 interface SetupWizardModalProps {
   open: boolean
@@ -39,7 +39,7 @@ const STEPS = [
   { id: 1, label: 'qBittorrent', icon: Download },
   { id: 2, label: 'Jellyfin', icon: Film },
   { id: 3, label: '片源与刮削', icon: Sparkles },
-  { id: 4, label: '存储目录', icon: HardDrive },
+  { id: 4, label: '存储硬盘', icon: HardDrive },
 ] as const
 
 export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizardModalProps) {
@@ -505,7 +505,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   <Input
                     value={form.mteam_base || ''}
                     onChange={(e) => setVal('mteam_base', e.target.value)}
-                    placeholder="api2.m-team.cc"
+                    placeholder="api2.m-team.cc（受限时自动切换备用入口）"
                   />
                 </div>
                 {renderTestBadge('mteam')}
@@ -541,49 +541,23 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
           {step === 4 && (
             <div className="space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-white">5. 确认容器内存储目录</h3>
+                <h3 className="text-sm font-semibold text-white">5. 选择存储硬盘根目录</h3>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  下载目录与媒体库目录位于同一数据卷下即可实现 0 空间占用的极速硬链接入库。点击右侧文件夹图标可直接浏览选择。
+                  指定 1 块或多块存放影片的硬盘根目录，下载区与电影/剧集库默认自动建在盘根下（同盘 0 空间硬链接入库）。
                 </p>
               </div>
 
-              <div className="space-y-3">
-                {[
-                  { key: 'dl_dir', label: '下载目录 (DL_DIR)', placeholder: '/data/downloads' },
-                  { key: 'movie_dir', label: '电影库目录 (MOVIE_DIR)', placeholder: '/data/media/movies' },
-                  { key: 'tv_dir', label: '剧集/番剧库目录 (TV_DIR)', placeholder: '/data/media/tv' },
-                  { key: 'adult_dir', label: '成人区目录 (ADULT_DIR)', placeholder: '/data/media/adult' },
-                ].map((item) => (
-                  <div key={item.key}>
-                    <label className="mb-1 block text-[11px] text-slate-400">{item.label}</label>
-                    <div className="flex gap-2">
-                      <Input
-                        value={form[item.key] || ''}
-                        onChange={(e) => {
-                          setVal(item.key, e.target.value)
-                          if (item.key === 'dl_dir') setVal('save_path', e.target.value)
-                        }}
-                        placeholder={item.placeholder}
-                        className="font-mono text-xs"
-                      />
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setPickerField({ key: item.key, title: `选择 ${item.label}` })}
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        浏览
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <DiskRootsPanel
+                compact
+                form={form}
+                onChangeField={setVal}
+                onOpenDirPicker={(key, title) => setPickerField({ key, title })}
+              />
 
-              <div className="flex items-start gap-2.5 rounded-xl border border-blue-500/20 bg-blue-500/10 p-3 text-xs text-blue-200/90">
+              <div className="flex items-start gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-xs text-slate-300">
                 <Server className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />
                 <span>
-                  所有配置将保存到服务端的 <code className="text-white">settings.json</code>，后续无论从电脑 Web 还是手机 App 访问都会自动生效。
+                  所有配置将保存到服务端的 <code className="text-white">settings.json</code> 与 <code className="text-white">disks.json</code>，电脑 Web 与手机端自动同步。
                 </span>
               </div>
             </div>

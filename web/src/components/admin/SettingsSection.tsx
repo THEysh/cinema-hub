@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Download,
   Film,
-  FolderOpen,
   HardDrive,
   Loader2,
   Plug,
@@ -23,6 +22,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { DirPickerModal } from '@/components/settings/DirPickerModal'
+import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 
 type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
@@ -363,43 +363,19 @@ export function SettingsSection() {
           </div>
         </section>
 
-        {/* Card 4: Storage Paths & Admin Auth */}
+        {/* Card 4: Storage Disks & Admin Auth */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-4">
           <div className="flex items-center gap-2">
             <HardDrive className="h-4 w-4 text-amber-400" />
-            <h3 className="text-sm font-semibold text-white">存储目录与访问安全</h3>
+            <h3 className="text-sm font-semibold text-white">存储硬盘与访问安全</h3>
           </div>
 
-          <div className="space-y-2.5 border-b border-white/[0.06] pb-4">
-            {[
-              { key: 'dl_dir', label: '下载根目录 (DL_DIR)' },
-              { key: 'movie_dir', label: '电影库目录 (MOVIE_DIR)' },
-              { key: 'tv_dir', label: '剧集库目录 (TV_DIR)' },
-              { key: 'adult_dir', label: '成人区目录 (ADULT_DIR)' },
-            ].map((item) => (
-              <div key={item.key}>
-                <label className="mb-1 block text-[11px] text-slate-400">{item.label}</label>
-                <div className="flex gap-2">
-                  <Input
-                    value={form[item.key] || ''}
-                    onChange={(e) => {
-                      setVal(item.key, e.target.value)
-                      if (item.key === 'dl_dir') setVal('save_path', e.target.value)
-                    }}
-                    className="font-mono text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => setPickerField({ key: item.key, title: `选择 ${item.label}` })}
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    浏览
-                  </Button>
-                </div>
-              </div>
-            ))}
+          <div className="space-y-3 border-b border-white/[0.06] pb-4">
+            <DiskRootsPanel
+              form={form}
+              onChangeField={setVal}
+              onOpenDirPicker={(key, title) => setPickerField({ key, title })}
+            />
             <div>
               <label className="mb-1 block text-[11px] text-slate-400">边下边播内部地址 (STREAM_INTERNAL)</label>
               <Input value={form.streamer_url || ''} onChange={(e) => setVal('streamer_url', e.target.value)} placeholder="http://streamer:8900" className="font-mono text-xs" />
