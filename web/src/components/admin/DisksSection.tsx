@@ -74,10 +74,23 @@ export function DisksSection() {
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const editingDisk = editId ? (disksQ.data?.disks || []).find((d) => d.id === editId) : undefined
+  const editingPathLocked = Boolean(
+    editingDisk &&
+      editingDisk.online &&
+      editingDisk.host_root &&
+      !['./data', 'data'].includes(editingDisk.host_root.trim().replace(/\\/g, '/').replace(/\/+$/, '')) &&
+      !editingDisk.pending_action,
+  )
+
   const saveMut = useMutation({
     mutationFn: () =>
       editId
-        ? api.diskUpdate({ id: editId, host_path: hostPath.trim(), label: label.trim() })
+        ? api.diskUpdate(
+            editingPathLocked
+              ? { id: editId, label: label.trim() }
+              : { id: editId, host_path: hostPath.trim(), label: label.trim() },
+          )
         : api.diskAdd({ host_path: hostPath.trim(), label: label.trim() }),
     onSuccess: (r) => {
       if (!r.ok) return toast.error(r.error || '保存失败')
@@ -478,7 +491,7 @@ export function DisksSection() {
               </button>
             </div>
             <div className="space-y-4 p-5 overflow-y-auto">
-              {volumes.length > 0 && (
+              {volumes.length > 0 && !editingPathLocked && (
                 <div className="space-y-1.5">
                   <p className="text-xs text-slate-400">宿主机已检测到的磁盘（点选快速填入）</p>
                   <div className="flex flex-wrap gap-2">
@@ -514,8 +527,27 @@ export function DisksSection() {
               )}
 
               <div className="space-y-1.5">
-                <label className="text-xs text-slate-400">宿主机路径（如 J:/lib）</label>
-                <Input value={hostPath} onChange={(e) => setHostPath(e.target.value)} placeholder="J:/lib" />
+                <div className="flex items-center justify-between">
+                  <label className="text-xs text-slate-400">宿主机路径（如 J:/lib）</label>
+                  {editingPathLocked && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                      <Lock className="h-3 w-3" />
+                      已挂载锁定
+                    </span>
+                  )}
+                </div>
+                <Input
+                  value={hostPath}
+                  disabled={editingPathLocked}
+                  onChange={(e) => setHostPath(e.target.value)}
+                  placeholder="J:/lib"
+                  className={cn(editingPathLocked && 'opacity-60 cursor-not-allowed')}
+                />
+                {editingPathLocked && (
+                  <p className="text-[11px] text-slate-500">
+                    已正式挂载的硬盘路径不可直接修改（防止误改导致做种和片库找不到文件），此处仅可安全修改显示名称。
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs text-slate-400">显示名称（可选）</label>

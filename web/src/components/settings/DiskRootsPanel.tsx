@@ -10,6 +10,7 @@ import {
   FolderOpen,
   HardDrive,
   Loader2,
+  Lock,
   Plus,
   RotateCcw,
   Trash2,
@@ -39,6 +40,12 @@ function suggestSafeDrivePath(raw: string): string | null {
 function driveLetterOf(raw?: string): string {
   const m = (raw || '').trim().match(/^([A-Za-z]):/)
   return m ? m[1].toUpperCase() : ''
+}
+
+function isDiskPathLocked(d: DiskItem): boolean {
+  const hp = (d.host_root || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  // 已经正式挂载在线且非首次默认占位 ./data 的磁盘，锁定宿主机路径，防止误改导致做种和片库丢失
+  return Boolean(d.online && hp && hp !== './data' && hp !== 'data' && !d.pending_action)
 }
 
 export function DiskRootsPanel({
@@ -76,19 +83,19 @@ export function DiskRootsPanel({
   })
 
   const updateMut = useMutation({
-    mutationFn: () =>
-      api.diskUpdate({
-        id: editingId!,
-        host_path: editPath.trim(),
-        label: editLabel.trim(),
-      }),
+    mutationFn: ({ id, locked }: { id: string; locked: boolean }) =>
+      api.diskUpdate(
+        locked
+          ? { id, label: editLabel.trim() }
+          : { id, host_path: editPath.trim(), label: editLabel.trim() },
+      ),
     onSuccess: (r) => {
-      if (!r.ok) return toast.error(r.error || '保存硬盘路径失败')
-      toast.success(r.msg || '硬盘根目录已更新')
+      if (!r.ok) return toast.error(r.error || '保存失败')
+      toast.success(r.msg || '磁盘配置已更新')
       setEditingId(null)
       refresh()
     },
-    onError: (e: Error) => toast.error(e.message || '保存硬盘路径失败'),
+    onError: (e: Error) => toast.error(e.message || '保存失败'),
   })
 
   const removeMut = useMutation({
@@ -202,7 +209,8 @@ export function DiskRootsPanel({
       <div className="space-y-2">
         {disks.map((d) => {
           const isEditing = editingId === d.id
-          const displayPath = d.pending_host_path || d.host_root || '（未记录宿主机路径，点右侧编辑填写）'
+          const pathLocked = isDiskPathLocked(d)
+          const displayPath = d.pending_host_path || d.host_root || '（首次运行尚未指定宿主机目录，请点右侧「选择目录」）'
           return (
             <div
               key={d.id}
@@ -211,7 +219,9 @@ export function DiskRootsPanel({
               {isEditing ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-white">修改硬盘 {d.id} 根目录</span>
+                    <span className="font-semibold text-white">
+                      {pathLocked ? `重命名硬盘标签 (${d.id})` : `指定硬盘 ${d.id} 宿主机根目录`}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setEditingId(null)}
@@ -224,34 +234,37 @@ export function DiskRootsPanel({
                     <div className="sm:col-span-2">
                       <Input
                         value={editPath}
+                        disabled={pathLocked}
                         onChange={(e) => setEditPath(e.target.value)}
                         placeholder="如 H:/lib 或 F:/pt-finder 或 /volume1/media"
-                        className="font-mono text-xs"
+                        className={cn('font-mono text-xs', pathLocked && 'opacity-60 cursor-not-allowed')}
                       />
                     </div>
                     <Input
                       value={editLabel}
                       onChange={(e) => setEditLabel(e.target.value)}
-                      placeholder="别名（如 H盘）"
+                      placeholder="显示名称（如 I盘主库）"
                       className="text-xs"
                     />
                   </div>
-                  {editBareSuggestion && (
-                    <div className="flex items-center justify-between rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                      <span>Windows 请勿直接挂整盘根，建议使用子目录：{editBareSuggestion}</span>
-                      <button
-                        type="button"
-                        onClick={() => setEditPath(editBareSuggestion)}
-                        className="ml-2 shrink-0 underline hover:text-white cursor-pointer"
-                      >
-                        采用此路径
-                      </button>
+                  {pathLocked ? (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400">
+                      <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <span>已正式挂载的硬盘路径不可在此修改（防止误改导致已有做种和片库失效），此处仅可安全修改显示名称。</span>
                     </div>
-                  )}
-                  {d.online && (
-                    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200/95 leading-relaxed">
-                      ⚠️ <strong>改名安全提示：</strong>如果该盘已有下载或做种，更换目录（如 <code className="text-white">I:\lib</code> → <code className="text-white">I:\finder-lib</code>）前，请先停止容器并在宿主机直接把原文件夹重命名为新路径，再重启应用；切勿指向空文件夹，否则会导致已有做种报错和片库为空。
-                    </div>
+                  ) : (
+                    editBareSuggestion && (
+                      <div className="flex items-center justify-between rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        <span>Windows 请勿直接挂整盘根，建议使用子目录：{editBareSuggestion}</span>
+                        <button
+                          type="button"
+                          onClick={() => setEditPath(editBareSuggestion)}
+                          className="ml-2 shrink-0 underline hover:text-white cursor-pointer"
+                        >
+                          采用此路径
+                        </button>
+                      </div>
+                    )
                   )}
                   <div className="flex justify-end gap-1.5">
                     <Button size="xs" variant="ghost" onClick={() => setEditingId(null)}>
@@ -259,11 +272,11 @@ export function DiskRootsPanel({
                     </Button>
                     <Button
                       size="xs"
-                      disabled={updateMut.isPending || !editPath.trim()}
-                      onClick={() => updateMut.mutate()}
+                      disabled={updateMut.isPending || (!pathLocked && !editPath.trim()) || (pathLocked && !editLabel.trim())}
+                      onClick={() => updateMut.mutate({ id: d.id, locked: pathLocked })}
                     >
                       {updateMut.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-                      保存硬盘路径
+                      {pathLocked ? '保存名称' : '保存硬盘路径'}
                     </Button>
                   </div>
                 </div>
@@ -285,6 +298,15 @@ export function DiskRootsPanel({
                           未挂载
                         </Badge>
                       )}
+                      {pathLocked && (
+                        <span
+                          title="已挂载硬盘路径已锁定，防止误改导致做种和片库找不到文件"
+                          className="inline-flex items-center gap-0.5 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400"
+                        >
+                          <Lock className="h-2.5 w-2.5" />
+                          路径已锁定
+                        </span>
+                      )}
                       {d.pending_action && (
                         <Badge variant="warn" className="text-[10px]">
                           待生效
@@ -298,7 +320,7 @@ export function DiskRootsPanel({
                   <div className="flex shrink-0 items-center gap-1">
                     <Button size="xs" variant="secondary" onClick={() => startEdit(d)}>
                       <Edit3 className="h-3 w-3" />
-                      修改目录
+                      {pathLocked ? '改名称' : '选择目录'}
                     </Button>
                     {!d.primary && (
                       <Button
