@@ -1,0 +1,423 @@
+import { useEffect, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  CheckCircle2,
+  Download,
+  Film,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  Plug,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+  Wand2,
+  XCircle,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { api, type SettingsTestResp } from '@/lib/api'
+import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Badge } from '@/components/ui/badge'
+import { Skeleton } from '@/components/ui/skeleton'
+import { DirPickerModal } from '@/components/settings/DirPickerModal'
+import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
+
+type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
+
+function SourceTag({ source }: { source?: string }) {
+  if (source === 'file') return <Badge variant="primary">UI 已保存</Badge>
+  if (source === 'env') return <Badge variant="muted">.env 默认</Badge>
+  if (source === 'default') return <Badge variant="muted">内置默认</Badge>
+  return <Badge variant="warn">未配置</Badge>
+}
+
+export function SettingsSection() {
+  const qc = useQueryClient()
+  const settingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 30_000 })
+
+  const [form, setForm] = useState<Record<string, string>>({})
+  const [clearSecrets, setClearSecrets] = useState<string[]>([])
+  const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState<Record<string, boolean>>({})
+  const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
+  const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
+  const [wizardOpen, setWizardOpen] = useState(false)
+
+  useEffect(() => {
+    if (!settingsQ.data?.values) return
+    setForm({ ...settingsQ.data.values })
+    setClearSecrets([])
+    setDirty(false)
+  }, [settingsQ.data])
+
+  const setVal = (key: string, val: string) => {
+    setForm((prev) => ({ ...prev, [key]: val }))
+    if (clearSecrets.includes(key) && val) {
+      setClearSecrets((prev) => prev.filter((k) => k !== key))
+    }
+    setDirty(true)
+  }
+
+  const markClearSecret = (key: string) => {
+    setClearSecrets((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]))
+    setForm((prev) => ({ ...prev, [key]: '' }))
+    setDirty(true)
+  }
+
+  const runTest = async (target: TestTarget) => {
+    setTesting((p) => ({ ...p, [target]: true }))
+    try {
+      const r = await api.testSettings(target, form)
+      setTestRes((p) => ({ ...p, [target]: r }))
+      if (r.ok) toast.success(r.message || '连接测试通过')
+      else toast.error(r.error || '连接失败')
+    } catch (e) {
+      const msg = (e as Error).message || '测试请求失败'
+      setTestRes((p) => ({ ...p, [target]: { ok: false, target, error: msg } }))
+      toast.error(msg)
+    } finally {
+      setTesting((p) => ({ ...p, [target]: false }))
+    }
+  }
+
+  const saveAll = async () => {
+    setSaving(true)
+    try {
+      await api.saveSettings({
+        values: form,
+        clear_secrets: clearSecrets,
+        complete_setup: true,
+      })
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['settings'] }),
+        qc.invalidateQueries({ queryKey: ['ping'] }),
+        qc.invalidateQueries({ queryKey: ['portal'] }),
+        qc.invalidateQueries({ queryKey: ['sources'] }),
+      ])
+      setDirty(false)
+      setClearSecrets([])
+      toast.success('系统设置已保存并立即生效（无需重启容器）')
+    } catch (e) {
+      toast.error((e as Error).message || '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (settingsQ.isLoading) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-28 rounded-2xl" />
+        <Skeleton className="h-44 rounded-2xl" />
+        <Skeleton className="h-44 rounded-2xl" />
+      </div>
+    )
+  }
+
+  const sources = settingsQ.data?.sources || {}
+  const secrets = settingsQ.data?.secrets || {}
+
+  const renderSecretInput = (key: string, label: string, placeholder: string) => {
+    const meta = secrets[key]
+    const pendingClear = clearSecrets.includes(key)
+    return (
+      <div>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <label className="text-[11px] text-slate-400">{label}</label>
+          <div className="flex items-center gap-1.5">
+            {pendingClear ? (
+              <Badge variant="danger">保存后清空</Badge>
+            ) : (
+              <SourceTag source={meta?.source} />
+            )}
+            {meta?.is_set && (
+              <button
+                type="button"
+                onClick={() => markClearSecret(key)}
+                title={pendingClear ? '撤销清空' : '清空该密钥'}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-white/[0.08] hover:text-red-300 cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+                {pendingClear ? '撤销' : '清空'}
+              </button>
+            )}
+          </div>
+        </div>
+        <Input
+          type="password"
+          value={form[key] || ''}
+          onChange={(e) => setVal(key, e.target.value)}
+          placeholder={
+            pendingClear
+              ? '保存后将清空此项'
+              : meta?.is_set
+                ? `已配置 (${meta.masked})，留空保持不变`
+                : placeholder
+          }
+        />
+      </div>
+    )
+  }
+
+  const renderTestResult = (target: TestTarget) => {
+    const r = testRes[target]
+    if (!r) return null
+    return (
+      <div
+        className={cn(
+          'flex items-center gap-2 rounded-lg border px-3 py-2 text-xs',
+          r.ok
+            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+            : 'border-red-500/30 bg-red-500/10 text-red-200',
+        )}
+      >
+        {r.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <XCircle className="h-4 w-4 shrink-0 text-red-400" />}
+        <span className="break-all">{r.ok ? r.message : r.error}</span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Top Action Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#111520] p-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-white">服务端运行时配置（去 .env 化）</h2>
+            {dirty && <Badge variant="warn">有未保存更改</Badge>}
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            UI 保存的配置写入服务端 <code className="text-slate-200">settings.json</code>，优先级高于 <code className="text-slate-200">.env</code>，保存即刻热生效。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={() => setWizardOpen(true)}>
+            <Wand2 className="h-3.5 w-3.5" />
+            打开配置向导
+          </Button>
+          <Button size="sm" disabled={saving || !dirty} onClick={() => void saveAll()}>
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            保存全部更改
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Card 1: qBittorrent */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Download className="h-4 w-4 text-emerald-400" />
+              <h3 className="text-sm font-semibold text-white">qBittorrent 下载器</h3>
+            </div>
+            <Button size="sm" variant="secondary" disabled={testing.qb} onClick={() => void runTest('qb')}>
+              {testing.qb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+              测试连接
+            </Button>
+          </div>
+          <div className="space-y-3">
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-[11px] text-slate-400">服务地址 (QB_URL)</label>
+                <SourceTag source={sources.qb_url} />
+              </div>
+              <Input value={form.qb_url || ''} onChange={(e) => setVal('qb_url', e.target.value)} placeholder="http://qbittorrent:8080" />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">用户名</label>
+                <Input value={form.qb_user || ''} onChange={(e) => setVal('qb_user', e.target.value)} placeholder="admin" />
+              </div>
+              <div>{renderSecretInput('qb_pass', '密码', '输入 qB 密码')}</div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">外网面板地址（可选，留空外网隐藏）</label>
+              <Input value={form.qb_public_url || ''} onChange={(e) => setVal('qb_public_url', e.target.value)} placeholder="https://qb.example.com" />
+            </div>
+          </div>
+          {renderTestResult('qb')}
+        </section>
+
+        {/* Card 2: Jellyfin */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Film className="h-4 w-4 text-indigo-400" />
+              <h3 className="text-sm font-semibold text-white">Jellyfin 媒体服务器</h3>
+            </div>
+            <Button size="sm" variant="secondary" disabled={testing.jellyfin} onClick={() => void runTest('jellyfin')}>
+              {testing.jellyfin ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+              测试连接
+            </Button>
+          </div>
+          <div className="space-y-3">
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-[11px] text-slate-400">服务地址 (JELLYFIN_URL)</label>
+                <SourceTag source={sources.jellyfin_url} />
+              </div>
+              <Input value={form.jellyfin_url || ''} onChange={(e) => setVal('jellyfin_url', e.target.value)} placeholder="http://jellyfin:8096" />
+            </div>
+            {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">外网访问地址（可选）</label>
+                <Input value={form.jellyfin_public_url || ''} onChange={(e) => setVal('jellyfin_public_url', e.target.value)} placeholder="https://jellyfin.example.com" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">媒体库容器根</label>
+                <Input value={form.jf_media_root || ''} onChange={(e) => setVal('jf_media_root', e.target.value)} placeholder="/media" />
+              </div>
+            </div>
+          </div>
+          {renderTestResult('jellyfin')}
+        </section>
+
+        {/* Card 3: TMDB & M-Team & Prowlarr */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-sky-400" />
+            <h3 className="text-sm font-semibold text-white">片源索引与刮削 API</h3>
+          </div>
+
+          <div className="space-y-2.5 border-b border-white/[0.06] pb-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-200">TMDB 海报与榜单</span>
+              <Button size="sm" variant="ghost" disabled={testing.tmdb} onClick={() => void runTest('tmdb')}>
+                {testing.tmdb ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                测试 TMDB
+              </Button>
+            </div>
+            {renderSecretInput('tmdb_api_key', 'TMDB API Key（支持逗号多把轮换）', '填入 TMDB v3 API Key')}
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">TMDB 代理（可选）</label>
+              <Input value={form.tmdb_proxy || ''} onChange={(e) => setVal('tmdb_proxy', e.target.value)} placeholder="http://127.0.0.1:7890" />
+            </div>
+            {renderTestResult('tmdb')}
+          </div>
+
+          <div className="space-y-2.5 border-b border-white/[0.06] pb-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-200">M-Team 馒头 PT</span>
+              <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
+                {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                测试馒头
+              </Button>
+            </div>
+            {renderSecretInput('mteam_api_key', 'M-Team API Key', '粘贴馒头 x-api-key')}
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">API 域名</label>
+              <Input value={form.mteam_base || ''} onChange={(e) => setVal('mteam_base', e.target.value)} placeholder="api2.m-team.cc" />
+            </div>
+            {renderTestResult('mteam')}
+          </div>
+
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-200">Prowlarr 公开源（可选）</span>
+              <Button size="sm" variant="ghost" disabled={testing.prowlarr} onClick={() => void runTest('prowlarr')}>
+                {testing.prowlarr ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                测试 Prowlarr
+              </Button>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Prowlarr 地址</label>
+              <Input value={form.prowlarr_url || ''} onChange={(e) => setVal('prowlarr_url', e.target.value)} placeholder="http://prowlarr:9696" />
+            </div>
+            {renderSecretInput('prowlarr_api_key', 'Prowlarr API Key', '填入 Prowlarr API Key')}
+            {renderTestResult('prowlarr')}
+          </div>
+        </section>
+
+        {/* Card 4: Storage Paths & Admin Auth */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <HardDrive className="h-4 w-4 text-amber-400" />
+            <h3 className="text-sm font-semibold text-white">存储目录与访问安全</h3>
+          </div>
+
+          <div className="space-y-2.5 border-b border-white/[0.06] pb-4">
+            {[
+              { key: 'dl_dir', label: '下载根目录 (DL_DIR)' },
+              { key: 'movie_dir', label: '电影库目录 (MOVIE_DIR)' },
+              { key: 'tv_dir', label: '剧集库目录 (TV_DIR)' },
+              { key: 'adult_dir', label: '成人区目录 (ADULT_DIR)' },
+            ].map((item) => (
+              <div key={item.key}>
+                <label className="mb-1 block text-[11px] text-slate-400">{item.label}</label>
+                <div className="flex gap-2">
+                  <Input
+                    value={form[item.key] || ''}
+                    onChange={(e) => {
+                      setVal(item.key, e.target.value)
+                      if (item.key === 'dl_dir') setVal('save_path', e.target.value)
+                    }}
+                    className="font-mono text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setPickerField({ key: item.key, title: `选择 ${item.label}` })}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    浏览
+                  </Button>
+                </div>
+              </div>
+            ))}
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">边下边播内部地址 (STREAM_INTERNAL)</label>
+              <Input value={form.streamer_url || ''} onChange={(e) => setVal('streamer_url', e.target.value)} placeholder="http://streamer:8900" className="font-mono text-xs" />
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2">
+              <Shield className="h-4 w-4 text-blue-400" />
+              <span className="text-xs font-semibold text-white">管理员登录认证</span>
+              <Badge variant={settingsQ.data?.auth_mode === 'account' ? 'ok' : 'muted'}>
+                {settingsQ.data?.auth_mode === 'account' ? '已开启密码保护' : '免登录模式'}
+              </Badge>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">管理员用户名</label>
+                <Input value={form.finder_user || ''} onChange={(e) => setVal('finder_user', e.target.value)} placeholder="留空则关闭登录" />
+              </div>
+              <div>{renderSecretInput('finder_pass', '管理员密码', '设置登录密码')}</div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              账号和密码需同时填写或同时清空；修改后系统会自动续签当前浏览器登录态。
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <DirPickerModal
+        open={Boolean(pickerField)}
+        title={pickerField?.title}
+        initialPath={pickerField ? form[pickerField.key] : ''}
+        onOpenChange={(v) => {
+          if (!v) setPickerField(null)
+        }}
+        onSelect={(selected) => {
+          if (pickerField) {
+            setVal(pickerField.key, selected)
+            if (pickerField.key === 'dl_dir') setVal('save_path', selected)
+          }
+        }}
+      />
+
+      <SetupWizardModal
+        open={wizardOpen}
+        onOpenChange={setWizardOpen}
+        initialData={settingsQ.data}
+      />
+    </div>
+  )
+}

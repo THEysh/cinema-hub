@@ -1,14 +1,15 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Flame, HardDrive, ShieldCheck } from 'lucide-react'
+import { Flame, HardDrive, ShieldCheck, Sliders } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { DisksSection } from '@/components/admin/DisksSection'
 import { ResourcesSection } from '@/components/admin/ResourcesSection'
 import { BrushSection } from '@/components/admin/BrushSection'
+import { SettingsSection } from '@/components/admin/SettingsSection'
 
 export function AdminPage() {
-  const [tab, setTab] = useState<'disks' | 'resources' | 'brush'>('disks')
+  const [tab, setTab] = useState<'disks' | 'resources' | 'brush' | 'settings'>('disks')
   const smartQ = useQuery({ queryKey: ['smart'], queryFn: api.smart, staleTime: 60_000 })
   const resQ = useQuery({
     queryKey: ['resources', 'issues', 'all', ''],
@@ -70,12 +71,24 @@ export function AdminPage() {
             <Flame className="h-3.5 w-3.5" />
             刷流中心
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('settings')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              tab === 'settings' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            <Sliders className="h-3.5 w-3.5" />
+            系统设置
+          </button>
         </div>
       </div>
 
       {tab === 'disks' && <DisksSection />}
       {tab === 'resources' && <ResourcesSection />}
       {tab === 'brush' && <BrushSection />}
+      {tab === 'settings' && <SettingsSection />}
     </div>
   )
 }

@@ -843,6 +843,69 @@ export const api = {
     const qs = sp.toString()
     return apiFetch<AdultFsResp>(`/api/adult/fs${qs ? `?${qs}` : ''}`)
   },
+  settings: () => apiFetch<RuntimeSettingsResp>('/api/settings'),
+  saveSettings: (payload: {
+    values?: Record<string, string>
+    clear_secrets?: string[]
+    complete_setup?: boolean
+    skip_setup?: boolean
+  }) => apiPost<RuntimeSettingsResp>('/api/settings', payload),
+  testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr', config?: Record<string, string>) =>
+    apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
+  browseFs: (path = '') =>
+    apiFetch<FsBrowseResp>(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+}
+
+export interface SecretFieldMeta {
+  is_set: boolean
+  masked: string
+  source: 'file' | 'env' | 'default' | 'unset' | string
+}
+
+export interface RuntimeSettingsResp {
+  ok: boolean
+  needs_setup: boolean
+  setup_completed: boolean
+  updated_at: number
+  auth_mode?: '' | 'account' | 'broken' | string
+  auth_changed?: boolean
+  values: Record<string, string>
+  sources: Record<string, 'file' | 'env' | 'default' | 'unset' | string>
+  secrets: Record<string, SecretFieldMeta>
+  disks?: Array<{ id?: string; label?: string; root?: string }>
+  error?: string
+}
+
+export interface SettingsTestResp {
+  ok: boolean
+  target: string
+  message?: string
+  error?: string
+  latency_ms?: number
+  version?: string
+  server_name?: string
+  username?: string
+  indexer_count?: number
+  enabled_count?: number
+}
+
+export interface FsBrowseResp {
+  ok: boolean
+  error?: string
+  path: string
+  parent: string
+  roots: Array<{
+    path: string
+    name: string
+    free_bytes: number
+    total_bytes: number
+    writable: boolean
+  }>
+  dirs: Array<{
+    name: string
+    path: string
+    writable: boolean
+  }>
 }
 
 export interface AdultFsFolder {

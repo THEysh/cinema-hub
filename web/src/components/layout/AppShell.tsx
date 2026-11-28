@@ -18,6 +18,7 @@ import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
 import { DownloadDrawer } from '@/components/downloads/DownloadDrawer'
 import { ClientSettingsModal } from '@/components/shared/ClientSettingsModal'
+import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { Badge } from '@/components/ui/badge'
 
 const NAV_ITEMS = [
@@ -31,10 +32,20 @@ export function AppShell() {
   const navigate = useNavigate()
   const toggleDownloads = useAppStore((s) => s.toggleDownloads)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [wizardAutoDismissed, setWizardAutoDismissed] = useState(false)
 
   const pingQ = useQuery({ queryKey: ['ping'], queryFn: api.ping, staleTime: 60_000 })
   const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, staleTime: 300_000 })
+  const runtimeSettingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 300_000 })
   const smartQ = useQuery({ queryKey: ['smart'], queryFn: api.smart, staleTime: 60_000 })
+
+  // 首次空白部署自动弹出开机配置向导（老 .env 用户 needs_setup=false，绝不打扰）
+  useEffect(() => {
+    if (runtimeSettingsQ.data?.needs_setup && !wizardAutoDismissed) {
+      setWizardOpen(true)
+    }
+  }, [runtimeSettingsQ.data?.needs_setup, wizardAutoDismissed])
   const jobsQ = useQuery({
     queryKey: ['jobs'],
     queryFn: api.jobs,
@@ -289,6 +300,15 @@ export function AppShell() {
       <DownloadDrawer />
       {/* Client & External Player Settings Modal */}
       <ClientSettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
+      {/* First-run Setup Wizard Modal */}
+      <SetupWizardModal
+        open={wizardOpen}
+        onOpenChange={(v) => {
+          setWizardOpen(v)
+          if (!v) setWizardAutoDismissed(true)
+        }}
+        initialData={runtimeSettingsQ.data}
+      />
     </div>
   )
 }

@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""运行时配置持久化与连通性测试（去 .env 化核心模块）。
+
+职责：
+  1. 将 Web 首次开机向导 / 管理中心系统设置持久化到 `<STATE_DIR>/settings.json`；
+  2. 遵循「UI 保存项 > 环境变量默认值」的优先级，对老用户的 `.env` 零破坏；
+  3. 对敏感凭据（密码、API Key）实行读取打码、空提交保留原值、显式 clear_secrets 才清空；
+  4. 提供热重载 `apply_to_runtime()`，改完配置立刻生效，无需重启容器；
+  5. 提供一键连通性测试（qBittorrent / Jellyfin / TMDB / M-Team / Prowlarr）与
+     安全目录浏览（仅限已挂载数据根目录，防路径穿越）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+_LOCK = threading.RLock()
+
+# 配置字段元数据：(key, env_name, default_value, is_secret, kind)
+# kind: 'str' | 'url' | 'path'
+FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
+    # 1. 访问安全
+    ("finder_user", "FINDER_USER", "", False, "str"),
+    ("finder_pass", "FINDER_PASS", "", True, "str"),
+    # 2. qBittorrent
+    ("qb_url", "QB_URL", "http://qbittorrent:8080", False, "url"),
+    ("qb_user", "QB_USER", "admin", False, "str"),
+    ("qb_pass", "QB_PASS", "", True, "str"),
+    ("qb_public_url", "QB_PUBLIC_URL", "", False, "url"),
+    ("save_path", "SAVE_PATH", "/data/downloads", False, "path"),
+    # 3. Jellyfin
+    ("jellyfin_url", "JELLYFIN_URL", "http://jellyfin:8096", False, "url"),
+    ("jellyfin_api_key", "JELLYFIN_API_KEY", "", True, "str"),
+    ("jellyfin_public_url", "JELLYFIN_PUBLIC_URL", "", False, "url"),
+    ("jf_media_root", "JF_MEDIA_ROOT", "/media", False, "path"),
+    # 4. 片源与刮削
+    ("tmdb_api_key", "TMDB_API_KEY", "", True, "str"),
+    ("tmdb_proxy", "TMDB_PROXY", "", False, "url"),
+    ("mteam_api_key", "MTEAM_API_KEY", "", True, "str"),
+    ("mteam_base", "MTEAM_BASE", "api2.m-team.cc", False, "str"),
+    ("prowlarr_url", "PROWLARR_URL", "http://prowlarr:9696", False, "url"),
+    ("prowlarr_api_key", "PROWLARR_API_KEY", "", True, "str"),
+    # 5. 存储目录与边下边播
+    ("dl_dir", "DL_DIR", "/data/downloads", False, "path"),
+    ("movie_dir", "MOVIE_DIR", "/data/media/movies", False, "path"),
+    ("tv_dir", "TV_DIR", "/data/media/tv", False, "path"),
+    ("adult_dir", "ADULT_DIR", "/data/media/adult", False, "path"),
+    ("adult_default_sub", "ADULT_DEFAULT_SUB", "里番", False, "str"),
+    ("streamer_url", "STREAM_INTERNAL", "http://streamer:8900", False, "url"),
+]
+
+FIELD_MAP = {k: (env, default, secret, kind) for k, env, default, secret, kind in FIELD_SPECS}
+SECRET_KEYS = {k for k, _env, _default, secret, _kind in FIELD_SPECS if secret}
+
+# 记录进程启动时原始环境变量快照，避免热重载写 os.environ 后丢失原始 env 来源判断
+_BOOT_ENV: Dict[str, str] = {
+    env: (os.environ.get(env) or "").strip()
+    for _k, env, _d, _s, _kind in FIELD_SPECS
+}
+
+
+def state_dir(override: Optional[str] = None) -> str:
+    if override:
+        return override
+    return os.environ.get("STATE_DIR") or "/data/.finder"
+
+
+def settings_path(override_state_dir: Optional[str] = None) -> str:
+    return os.path.join(state_dir(override_state_dir), "settings.json")
+
+
+def _mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "••••"
+    if len(s) <= 8:
+        return s[:1] + "••••" + s[-1:]
+    return s[:3] + "••••" + s[-3:]
+
+
+def _validate_url(val: str, allow_empty: bool = True) -> str:
+    s = (val or "").strip().rstrip("/")
+    if not s:
+        if allow_empty:
+            return ""
+        raise ValueError("地址不能为空")
+    p = urllib.parse.urlparse(s)
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        raise ValueError(f"地址格式无效（需以 http:// 或 https:// 开头）：{s}")
+    return s
+
+
+def _validate_path(val: str, allow_empty: bool = True) -> str:
+    s = (val or "").strip().replace("\\", "/")
+    if not s:
+        if allow_empty:
+            return ""
+        raise ValueError("目录路径不能为空")
+    if "\x00" in s or ".." in [seg for seg in s.split("/") if seg]:
+        raise ValueError(f"目录路径包含非法字符：{s}")
+    return s.rstrip("/") or "/"
+
+
+def load_raw(override_state_dir: Optional[str] = None) -> Dict[str, Any]:
+    """读取 settings.json 原文（不存在或损坏时返回空结构）。"""
+    path = settings_path(override_state_dir)
+    with _LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {"values": {}, "setup_completed": False, "updated_at": 0}
+
+
+def _save_raw(data: Dict[str, Any], override_state_dir: Optional[str] = None) -> None:
+    path = settings_path(override_state_dir)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with _LOCK:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+
+def _env_val(env_name: str) -> str:
+    # 优先读取当前环境变量（测试可能动态改 os.environ），若被本模块写入则仍可正常工作
+    return (os.environ.get(env_name) or "").strip()
+
+
+def effective_values(override_state_dir: Optional[str] = None) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
+    """计算所有配置项的生效值与来源（file / env / default / unset）。"""
+    raw = load_raw(override_state_dir)
+    saved = raw.get("values") if isinstance(raw.get("values"), dict) else {}
+    vals: Dict[str, str] = {}
+    sources: Dict[str, str] = {}
+    for key, env_name, default, is_secret, kind in FIELD_SPECS:
+        if key in saved and saved[key] is not None:
+            v = str(saved[key]).strip()
+            if kind == "url":
+                v = v.rstrip("/")
+            vals[key] = v
+            sources[key] = "file" if v else "unset"
+            continue
+        ev = _env_val(env_name)
+        if ev:
+            vals[key] = ev.rstrip("/") if kind == "url" else ev
+            sources[key] = "env"
+        elif default:
+            vals[key] = default
+            sources[key] = "default"
+        else:
+            vals[key] = ""
+            sources[key] = "unset"
+    return vals, sources, raw
+
+
+def needs_setup(override_state_dir: Optional[str] = None) -> bool:
+    """是否需要自动弹出首次开机配置向导。
+
+    规则：
+      - 若用户已在向导中完成/跳过（setup_completed=True），不再自动弹出；
+      - 若宿主机 .env 已配置任意核心服务凭据（qB 密码 / Jellyfin Key / TMDB Key /
+        M-Team Key / Prowlarr Key），视为已配置老用户，不打扰；
+      - 全新空白部署返回 True，首次打开自动弹出引导向导。
+    """
+    vals, _sources, raw = effective_values(override_state_dir)
+    if raw.get("setup_completed"):
+        return False
+    core_keys = ("qb_pass", "jellyfin_api_key", "tmdb_api_key", "mteam_api_key", "prowlarr_api_key")
+    if any(bool(vals.get(k)) for k in core_keys):
+        return False
+    return True
+
+
+def public_snapshot(override_state_dir: Optional[str] = None) -> Dict[str, Any]:
+    """返回可安全下发给前端的配置视图（所有密钥字段均脱敏，绝不下发明文）。"""
+    vals, sources, raw = effective_values(override_state_dir)
+    out_vals: Dict[str, str] = {}
+    secrets_meta: Dict[str, Dict[str, Any]] = {}
+    for key, _env, _default, is_secret, _kind in FIELD_SPECS:
+        v = vals.get(key, "")
+        if is_secret:
+            out_vals[key] = ""
+            secrets_meta[key] = {
+                "is_set": bool(v),
+                "masked": _mask_secret(v),
+                "source": sources.get(key, "unset"),
+            }
+        else:
+            out_vals[key] = v
+    return {
+        "ok": True,
+        "needs_setup": needs_setup(override_state_dir),
+        "setup_completed": bool(raw.get("setup_completed")),
+        "updated_at": int(raw.get("updated_at") or 0),
+        "values": out_vals,
+        "sources": sources,
+        "secrets": secrets_meta,
+    }
+
+
+def update_settings(
+    payload: Dict[str, Any],
+    override_state_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """校验并保存配置，返回保存后的脱敏视图与是否涉及认证变更标志。"""
+    if not isinstance(payload, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+
+    vals_before, _src_before, raw = effective_values(override_state_dir)
+    saved: Dict[str, Any] = dict(raw.get("values") or {})
+
+    # 支持仅跳过向导
+    if payload.get("skip_setup"):
+        raw["setup_completed"] = True
+        raw["updated_at"] = int(time.time())
+        raw["values"] = saved
+        _save_raw(raw, override_state_dir)
+        snap = public_snapshot(override_state_dir)
+        snap["auth_changed"] = False
+        return snap
+
+    incoming = payload.get("values") if isinstance(payload.get("values"), dict) else payload
+    clear_secrets = set(payload.get("clear_secrets") or [])
+
+    for key, _env, _default, is_secret, kind in FIELD_SPECS:
+        if key in clear_secrets and is_secret:
+            saved[key] = ""
+            continue
+        if key not in incoming:
+            continue
+        raw_val = incoming.get(key)
+        if raw_val is None:
+            continue
+        s = str(raw_val).strip()
+        if is_secret and not s:
+            # 密钥框留空 = 保持原值（不覆盖）；要清空需通过 clear_secrets
+            continue
+        if kind == "url":
+            s = _validate_url(s, allow_empty=True)
+        elif kind == "path":
+            s = _validate_path(s, allow_empty=True)
+        elif key == "adult_default_sub":
+            s = s.strip("/")
+        saved[key] = s
+
+    # 校验管理员认证完整性：防止只填用户名或只填密码导致整个服务进入 503 broken 状态
+    eff_user = saved["finder_user"] if "finder_user" in saved else vals_before.get("finder_user", "")
+    eff_pass = saved["finder_pass"] if "finder_pass" in saved else vals_before.get("finder_pass", "")
+    if bool(eff_user) != bool(eff_pass):
+        raise ValueError("管理员账号和密码必须同时填写，或同时留空（留空表示不开启登录保护）")
+
+    auth_changed = (
+        eff_user != vals_before.get("finder_user", "")
+        or eff_pass != vals_before.get("finder_pass", "")
+    )
+
+    raw["values"] = saved
+    if payload.get("complete_setup", True):
+        raw["setup_completed"] = True
+    raw["updated_at"] = int(time.time())
+    _save_raw(raw, override_state_dir)
+
+    snap = public_snapshot(override_state_dir)
+    snap["auth_changed"] = auth_changed
+    return snap
+
+
+def apply_to_runtime(
+    server_mod: Any,
+    organizer_mod: Any,
+    override_state_dir: Optional[str] = None,
+) -> Dict[str, str]:
+    """将当前生效配置热加载到 server / organizer / brush / mteam_login 等运行模块。"""
+    vals, sources, _raw = effective_values(override_state_dir)
+
+    def _has_override(k: str) -> bool:
+        return sources.get(k) == "file"
+
+    # ---- server.py 全局变量 ----
+    if server_mod is not None:
+        qb_changed = False
+        if _has_override("qb_url") and vals["qb_url"]:
+            if getattr(server_mod, "QB_URL", "") != vals["qb_url"]:
+                qb_changed = True
+            server_mod.QB_URL = vals["qb_url"]
+        if _has_override("qb_user"):
+            if getattr(server_mod, "QB_USER", "") != vals["qb_user"]:
+                qb_changed = True
+            server_mod.QB_USER = vals["qb_user"]
+        if _has_override("qb_pass"):
+            if getattr(server_mod, "QB_PASS", "") != vals["qb_pass"]:
+                qb_changed = True
+            server_mod.QB_PASS = vals["qb_pass"]
+        if qb_changed and hasattr(server_mod, "QB_CLIENT"):
+            try:
+                server_mod.QB_CLIENT._drop_session()
+            except Exception:  # noqa: BLE001
+                pass
+        if _has_override("qb_public_url"):
+            server_mod.QB_PUBLIC_URL = vals["qb_public_url"]
+        if _has_override("save_path") and vals["save_path"]:
+            server_mod.SAVE_PATH = vals["save_path"]
+
+        if _has_override("finder_user") or _has_override("finder_pass"):
+            server_mod.FINDER_USER = vals["finder_user"]
+            server_mod.FINDER_PASS = vals["finder_pass"]
+
+        if _has_override("jellyfin_public_url"):
+            server_mod.JELLYFIN_PUBLIC_URL = vals["jellyfin_public_url"]
+
+        prowlarr_changed = False
+        if _has_override("prowlarr_url"):
+            if getattr(server_mod, "PROWLARR_URL", "") != vals["prowlarr_url"]:
+                prowlarr_changed = True
+            server_mod.PROWLARR_URL = vals["prowlarr_url"]
+        if _has_override("prowlarr_api_key"):
+            if getattr(server_mod, "PROWLARR_KEY", "") != vals["prowlarr_api_key"]:
+                prowlarr_changed = True
+            server_mod.PROWLARR_KEY = vals["prowlarr_api_key"]
+        if prowlarr_changed and hasattr(server_mod, "_drop_indexer_cache"):
+            try:
+                server_mod._drop_indexer_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if _has_override("streamer_url") and vals["streamer_url"]:
+            server_mod.STREAM_INTERNAL = vals["streamer_url"]
+
+        if _has_override("tmdb_proxy"):
+            server_mod.TMDB_PROXY = vals["tmdb_proxy"]
+
+        if _has_override("mteam_api_key"):
+            server_mod.MTEAM_API_KEY = vals["mteam_api_key"]
+            os.environ["MTEAM_API_KEY"] = vals["mteam_api_key"]
+            # 若运行时首次填入了 M-Team Key，顺便初始化刷流引擎（默认仍关闭，不自动拉种）
+            if vals["mteam_api_key"] and hasattr(server_mod, "brush"):
+                try:
+                    server_mod.brush.configure(
+                        server_mod.QB_CLIENT,
+                        server_mod.mteam_brush_search,
+                        server_mod.mteam_torrent,
+                        server_mod.mteam_throttle_state,
+                    )
+                    server_mod.brush.start()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if _has_override("mteam_base") and vals["mteam_base"]:
+            if hasattr(server_mod, "_mteam_host_list"):
+                hosts = server_mod._mteam_host_list(vals["mteam_base"]) or ["api2.m-team.cc"]
+                server_mod.MTEAM_HOSTS = hosts
+                if hasattr(server_mod, "mteam_login"):
+                    try:
+                        server_mod.mteam_login.configure(hosts)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    # ---- organizer.py 全局变量 ----
+    if organizer_mod is not None:
+        if _has_override("jellyfin_url") and vals["jellyfin_url"]:
+            organizer_mod.JF_URL = vals["jellyfin_url"]
+        if _has_override("jellyfin_api_key"):
+            organizer_mod.JF_KEY = vals["jellyfin_api_key"]
+            os.environ["JELLYFIN_API_KEY"] = vals["jellyfin_api_key"]
+        if _has_override("jf_media_root") and vals["jf_media_root"]:
+            organizer_mod.JF_MEDIA_ROOT = vals["jf_media_root"]
+
+        if _has_override("tmdb_api_key"):
+            keys = organizer_mod._parse_tmdb_keys(vals["tmdb_api_key"])
+            organizer_mod.TMDB_KEYS = keys
+            organizer_mod.TMDB_API_KEY = keys[0] if keys else ""
+            if hasattr(organizer_mod, "_TMDB_KEY_STATE"):
+                organizer_mod._TMDB_KEY_STATE.clear()
+        if _has_override("tmdb_proxy"):
+            organizer_mod.TMDB_PROXY = vals["tmdb_proxy"]
+
+        if _has_override("dl_dir") and vals["dl_dir"]:
+            organizer_mod.DL_DIR = vals["dl_dir"]
+        if _has_override("movie_dir") and vals["movie_dir"]:
+            organizer_mod.KIND_DIRS["movies"] = vals["movie_dir"]
+        if _has_override("tv_dir") and vals["tv_dir"]:
+            organizer_mod.KIND_DIRS["tv"] = vals["tv_dir"]
+        if _has_override("adult_dir") and vals["adult_dir"]:
+            organizer_mod.KIND_DIRS["adult"] = vals["adult_dir"]
+        if _has_override("adult_default_sub"):
+            organizer_mod.ADULT_DEFAULT_SUB = vals["adult_default_sub"].strip("/")
+
+    return vals
+
+
+# ---------------------------------------------------------------- 一键连通性测试
+def _http_opener(proxy: str = "") -> urllib.request.OpenerDirector:
+    handlers: List[Any] = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def _friendly_net_err(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (401, 403):
+            return f"鉴权失败（HTTP {exc.code}），请检查账号密码或 API Key"
+        return f"服务端返回错误（HTTP {exc.code}）"
+    if isinstance(exc, urllib.error.URLError):
+        reason = str(getattr(exc, "reason", exc))
+        low = reason.lower()
+        if "timed out" in low or "timeout" in low:
+            return "连接超时（请检查地址、端口、防火墙或代理）"
+        if "refused" in low or "10061" in low:
+            return "目标端口拒绝连接（请确认服务已启动且端口正确）"
+        if "name or service not known" in low or "getaddrinfo" in low or "nodename" in low:
+            return "域名或容器名无法解析（若是宿主机/NAS 服务请填局域网 IP）"
+        return f"无法连接：{reason[:120]}"
+    return f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def test_connection(
+    target: str,
+    draft: Optional[Dict[str, Any]] = None,
+    override_state_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """测试单个上游服务的连通性与凭据有效性（不落盘）。"""
+    t = (target or "").strip().lower()
+    draft = draft if isinstance(draft, dict) else {}
+    cur_vals, _src, _raw = effective_values(override_state_dir)
+
+    def pick(key: str) -> str:
+        if key in draft and draft[key] is not None:
+            v = str(draft[key]).strip()
+            if v or key not in SECRET_KEYS:
+                return v
+        return cur_vals.get(key, "")
+
+    t0 = time.time()
+    try:
+        if t == "qb":
+            url = _validate_url(pick("qb_url"), allow_empty=False)
+            user = pick("qb_user") or "admin"
+            pwd = pick("qb_pass")
+            op = _http_opener()
+            body = urllib.parse.urlencode({"username": user, "password": pwd}).encode("utf-8")
+            req = urllib.request.Request(
+                url + "/api/v2/auth/login",
+                data=body,
+                headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
+            )
+            with op.open(req, timeout=8) as resp:
+                txt = resp.read().decode("utf-8", "replace").strip()
+                cookies = resp.headers.get_all("Set-Cookie") or []
+            if txt.lower() != "ok." and not cookies:
+                return {"ok": False, "target": t, "error": "qBittorrent 账号或密码不正确（返回：" + txt[:40] + "）",
+                        "latency_ms": int((time.time() - t0) * 1000)}
+            cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
+            ver = ""
+            try:
+                vreq = urllib.request.Request(
+                    url + "/api/v2/app/version",
+                    headers={"Referer": url, "Cookie": cookie_hdr},
+                )
+                with op.open(vreq, timeout=6) as vresp:
+                    ver = vresp.read().decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            ms = int((time.time() - t0) * 1000)
+            return {
+                "ok": True,
+                "target": t,
+                "version": ver,
+                "latency_ms": ms,
+                "message": f"连接成功！qBittorrent {ver or 'WebUI'}（{ms}ms）",
+            }
+
+        if t == "jellyfin":
+            url = _validate_url(pick("jellyfin_url"), allow_empty=False)
+            key = pick("jellyfin_api_key")
+            if not key:
+                return {"ok": False, "target": t, "error": "请先填写 Jellyfin API Key"}
+            op = _http_opener()
+            req = urllib.request.Request(
+                url + "/System/Info",
+                headers={"X-Emby-Token": key, "Accept": "application/json"},
+            )
+            with op.open(req, timeout=8) as resp:
+                info = json.loads(resp.read().decode("utf-8", "replace"))
+            name = info.get("ServerName") or "Jellyfin"
+            ver = info.get("Version") or ""
+            ms = int((time.time() - t0) * 1000)
+            return {
+                "ok": True,
+                "target": t,
+                "server_name": name,
+                "version": ver,
+                "latency_ms": ms,
+                "message": f"连接成功！{name} v{ver}（{ms}ms）",
+            }
+
+        if t == "tmdb":
+            raw_keys = pick("tmdb_api_key")
+            keys = [k for k in re.split(r"[\s,;]+", raw_keys) if k]
+            if not keys:
+                return {"ok": False, "target": t, "error": "请先填写 TMDB API Key"}
+            proxy = _validate_url(pick("tmdb_proxy"), allow_empty=True)
+            op = _http_opener(proxy)
+            url = f"https://api.themoviedb.org/3/configuration?api_key={urllib.parse.quote(keys[0])}"
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "CinemaHub/2.0"})
+            with op.open(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            if "images" not in data:
+                return {"ok": False, "target": t, "error": "TMDB 响应异常（缺少 images 字段）"}
+            ms = int((time.time() - t0) * 1000)
+            return {
+                "ok": True,
+                "target": t,
+                "key_count": len(keys),
+                "latency_ms": ms,
+                "message": f"TMDB 验证通过（共 {len(keys)} 把 Key，{ms}ms）",
+            }
+
+        if t == "mteam":
+            key = pick("mteam_api_key")
+            if not key:
+                return {"ok": False, "target": t, "error": "请先填写 M-Team API Key"}
+            base_raw = pick("mteam_base") or "api2.m-team.cc"
+            host = re.split(r"[\s,;]+", base_raw)[0].replace("https://", "").replace("http://", "").strip("/")
+            if not host or not re.match(r"^[a-zA-Z0-9._:-]+$", host):
+                return {"ok": False, "target": t, "error": f"M-Team 域名格式无效：{host}"}
+            op = _http_opener()
+            req = urllib.request.Request(
+                f"https://{host}/api/member/profile",
+                data=b"{}",
+                method="POST",
+                headers={
+                    "x-api-key": key,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "CinemaHub/2.0",
+                },
+            )
+            with op.open(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            code = str(data.get("code", ""))
+            if code != "0":
+                return {"ok": False, "target": t,
+                        "error": f"M-Team 校验未通过：{data.get('message') or 'code=' + code}",
+                        "latency_ms": int((time.time() - t0) * 1000)}
+            prof = data.get("data") if isinstance(data.get("data"), dict) else {}
+            uname = prof.get("username") or ""
+            ms = int((time.time() - t0) * 1000)
+            return {
+                "ok": True,
+                "target": t,
+                "username": uname,
+                "latency_ms": ms,
+                "message": f"M-Team 连接成功！账号 {uname or '已验证'}（{ms}ms）",
+            }
+
+        if t == "prowlarr":
+            url = _validate_url(pick("prowlarr_url"), allow_empty=False)
+            key = pick("prowlarr_api_key")
+            if not key:
+                return {"ok": False, "target": t, "error": "请先填写 Prowlarr API Key"}
+            op = _http_opener()
+            req = urllib.request.Request(
+                url + "/api/v1/indexer",
+                headers={"X-Api-Key": key, "Accept": "application/json"},
+            )
+            with op.open(req, timeout=8) as resp:
+                arr = json.loads(resp.read().decode("utf-8", "replace"))
+            cnt = len(arr) if isinstance(arr, list) else 0
+            enabled = sum(1 for x in arr if isinstance(x, dict) and x.get("enable")) if isinstance(arr, list) else 0
+            ms = int((time.time() - t0) * 1000)
+            return {
+                "ok": True,
+                "target": t,
+                "indexer_count": cnt,
+                "enabled_count": enabled,
+                "latency_ms": ms,
+                "message": f"Prowlarr 连接成功！已配置 {cnt} 个索引器（启用 {enabled} 个，{ms}ms）",
+            }
+
+        return {"ok": False, "target": t, "error": f"不支持的测试目标：{t}"}
+    except ValueError as exc:
+        return {"ok": False, "target": t, "error": str(exc), "latency_ms": int((time.time() - t0) * 1000)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "target": t, "error": _friendly_net_err(exc), "latency_ms": int((time.time() - t0) * 1000)}
+
+
+# ---------------------------------------------------------------- 安全目录浏览
+def _allowed_browse_roots(organizer_mod: Any = None, extra_roots: Optional[List[str]] = None) -> List[str]:
+    cands: List[str] = []
+    if organizer_mod is not None:
+        for d in getattr(organizer_mod, "DISKS", []) or []:
+            r = str(d.get("root") or "").strip().rstrip("/")
+            if r:
+                cands.append(r)
+    for prefix in ("/data", "/media", "/mnt", "/vol", "/downloads"):
+        cands.append(prefix)
+    for i in range(2, 17):
+        cands.append(f"/data{i}")
+        cands.append(f"/media{i}")
+    for r in extra_roots or []:
+        if r:
+            cands.append(str(r).strip())
+
+    seen = set()
+    roots: List[str] = []
+    for c in cands:
+        try:
+            rp = os.path.realpath(c)
+        except OSError:
+            continue
+        if rp in seen or not os.path.isdir(rp):
+            continue
+        # 拒绝根目录或系统敏感目录
+        if rp in ("/", "/etc", "/proc", "/sys", "/root", "/var", "/state", "/app"):
+            continue
+        seen.add(rp)
+        roots.append(rp)
+    return roots
+
+
+def _is_within(path: str, roots: List[str]) -> bool:
+    rp = os.path.realpath(path)
+    for r in roots:
+        if rp == r or rp.startswith(r + os.sep):
+            return True
+    return False
+
+
+def browse_dirs(
+    req_path: str = "",
+    organizer_mod: Any = None,
+    extra_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """安全浏览容器已挂载的数据目录，供向导与系统设置点选路径。"""
+    roots = _allowed_browse_roots(organizer_mod, extra_roots=extra_roots)
+    root_items = []
+    for r in roots:
+        free_b, total_b = 0, 0
+        try:
+            u = shutil.disk_usage(r)
+            free_b, total_b = int(u.free), int(u.total)
+        except OSError:
+            pass
+        root_items.append({
+            "path": r.replace("\\", "/"),
+            "name": os.path.basename(r) or r,
+            "free_bytes": free_b,
+            "total_bytes": total_b,
+            "writable": os.access(r, os.W_OK),
+        })
+
+    if not roots:
+        return {"ok": True, "path": "", "parent": "", "roots": [], "dirs": []}
+
+    target = (req_path or "").strip()
+    if not target:
+        target = roots[0]
+    else:
+        if "\x00" in target:
+            raise ValueError("路径包含非法字符")
+        if not os.path.exists(target):
+            # 若目标尚不存在（例如 /data/media/movies 尚未创建），回退到最近存在的父目录
+            probe = target
+            while probe and probe != os.path.dirname(probe) and not os.path.exists(probe):
+                probe = os.path.dirname(probe)
+            target = probe if (probe and _is_within(probe, roots)) else roots[0]
+
+    rp = os.path.realpath(target)
+    if not _is_within(rp, roots):
+        raise PermissionError("仅允许浏览已挂载的数据目录")
+    if not os.path.isdir(rp):
+        rp = os.path.dirname(rp)
+
+    parent_rp = os.path.dirname(rp)
+    parent = parent_rp.replace("\\", "/") if (parent_rp != rp and _is_within(parent_rp, roots)) else ""
+
+    dirs: List[Dict[str, Any]] = []
+    try:
+        entries = sorted(os.listdir(rp), key=lambda x: x.lower())
+    except OSError as exc:
+        raise OSError(f"读取目录失败：{exc}") from exc
+
+    for name in entries:
+        if name.startswith("."):
+            continue
+        full = os.path.join(rp, name)
+        try:
+            if not os.path.isdir(full):
+                continue
+            dirs.append({
+                "name": name,
+                "path": full.replace("\\", "/"),
+                "writable": os.access(full, os.W_OK),
+            })
+        except OSError:
+            continue
+
+    return {
+        "ok": True,
+        "path": rp.replace("\\", "/"),
+        "parent": parent,
+        "roots": root_items,
+        "dirs": dirs[:200],
+    }

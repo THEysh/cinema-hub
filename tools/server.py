@@ -70,6 +70,7 @@ import resource_ledger
 import resource_sync
 import resumer
 import seedguard
+import settings_store
 import state_backup
 import storage_health
 import tracker_heal
@@ -9051,6 +9052,31 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"v": 0, "size": 0})
             return
 
+        if path == "/api/settings":
+            try:
+                snap = settings_store.public_snapshot(STATE_DIR)
+                snap["auth_mode"] = _auth_mode()
+                snap["disks"] = [
+                    {"id": d.get("id"), "label": d.get("label"), "root": d.get("root")}
+                    for d in (organizer.DISKS or [])
+                ]
+                self._json(snap)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if path == "/api/fs/browse":
+            try:
+                req_p = (qs.get("path") or [""])[0]
+                self._json(settings_store.browse_dirs(req_p, organizer_mod=organizer))
+            except PermissionError as exc:
+                self._json({"ok": False, "error": str(exc)}, 403)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/sources":
             items = [{"id": str(i["id"]), "name": i["name"], "private": False}
                      for i in indexer_list()]
@@ -10306,6 +10332,36 @@ class Handler(BaseHTTPRequestHandler):
             # 传 [] / null / "str" 时后面 payload.get() 会抛 AttributeError，
             # 同样是「无响应」。统一当成空对象，由各路由自己报缺参数。
             payload = {}
+
+        if parsed.path == "/api/settings":
+            try:
+                snap = settings_store.update_settings(payload, STATE_DIR)
+                settings_store.apply_to_runtime(sys.modules[__name__], organizer, STATE_DIR)
+                snap["auth_mode"] = _auth_mode()
+                extra = None
+                # 刚开启或修改了管理员账号密码时，立刻同步签发新 Cookie，避免用户中途被踢出向导
+                if snap.get("auth_changed"):
+                    if _auth_mode() == "account":
+                        extra = {"Set-Cookie": _cookie_header(_session_sig(), self)}
+                    elif _auth_mode() == "":
+                        extra = {"Set-Cookie": AUTH_COOKIE + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"}
+                self._send(200, json.dumps(snap, ensure_ascii=False),
+                           "application/json; charset=utf-8", cache="no-store", extra=extra)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/settings/test":
+            try:
+                target = str(payload.get("target") or "").strip().lower()
+                draft = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+                res = settings_store.test_connection(target, draft=draft, override_state_dir=STATE_DIR)
+                self._json(res, 200 if res.get("ok") else 200)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
 
         if parsed.path == "/api/library/scrub-files":
             # 清掉 files[] 里不属于库内文件的补登行（B39）：`to` 不在媒体库根下的行
@@ -13001,6 +13057,12 @@ def main():
             time.sleep(interval)
 
     threading.Thread(target=_vault_reconcile_loop, name="vault-reconcile", daemon=True).start()
+    # 先加载 Web UI 持久化的运行时配置（优先级高于 .env 默认值），再启动各后台线程
+    try:
+        settings_store.apply_to_runtime(sys.modules[__name__], organizer, STATE_DIR)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[find-helper] 加载 settings.json 异常（已回落环境变量）：{exc}", flush=True)
+
     # 盘上路径索引：一次 walk 换掉几千次 stat（9p 挂载上一次 3ms，见 disk_paths）
     organizer.set_disk_walker(disk_paths)
     _meta_cache_load()
