@@ -47,6 +47,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const [step, setStep] = useState(0)
   const [mode, setMode] = useState<'fullstack' | 'existing'>('fullstack')
   const [form, setForm] = useState<Record<string, string>>({})
+  const [touched, setTouched] = useState<Record<string, boolean>>({})
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<Record<string, boolean>>({})
   const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
@@ -56,6 +57,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     if (!open) return
     setStep(0)
     setTestRes({})
+    setTouched({})
     const v = initialData?.values || {}
     setForm({
       finder_user: v.finder_user || '',
@@ -83,25 +85,32 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   }, [open, initialData])
 
   const secrets = initialData?.secrets || {}
+  const sources = initialData?.sources || {}
 
-  const setVal = (k: string, v: string) => setForm((prev) => ({ ...prev, [k]: v }))
+  const setVal = (k: string, v: string) => {
+    setForm((prev) => ({ ...prev, [k]: v }))
+    setTouched((prev) => ({ ...prev, [k]: true }))
+  }
 
   const applyMode = (nextMode: 'fullstack' | 'existing') => {
     setMode(nextMode)
+    // 仅在首次未配置（或尚未手动修改）时预填默认模板，绝不覆盖老用户已配好的真实地址
+    const isFresh = Boolean(initialData?.needs_setup)
+    if (!isFresh) return
     if (nextMode === 'fullstack') {
-      setForm((prev) => ({
-        ...prev,
-        qb_url: 'http://qbittorrent:8080',
-        jellyfin_url: 'http://jellyfin:8096',
-        prowlarr_url: 'http://prowlarr:9696',
-      }))
+      setVal('qb_url', 'http://qbittorrent:8080')
+      setVal('jellyfin_url', 'http://jellyfin:8096')
+      setVal('prowlarr_url', 'http://prowlarr:9696')
     } else {
-      setForm((prev) => ({
-        ...prev,
-        qb_url: prev.qb_url === 'http://qbittorrent:8080' ? 'http://192.168.1.10:8080' : prev.qb_url,
-        jellyfin_url: prev.jellyfin_url === 'http://jellyfin:8096' ? 'http://192.168.1.10:8096' : prev.jellyfin_url,
-        prowlarr_url: prev.prowlarr_url === 'http://prowlarr:9696' ? '' : prev.prowlarr_url,
-      }))
+      if (sources.qb_url === 'default' || form.qb_url === 'http://qbittorrent:8080') {
+        setVal('qb_url', 'http://host.docker.internal:8080')
+      }
+      if (sources.jellyfin_url === 'default' || form.jellyfin_url === 'http://jellyfin:8096') {
+        setVal('jellyfin_url', 'http://host.docker.internal:8096')
+      }
+      if (sources.prowlarr_url === 'default' || form.prowlarr_url === 'http://prowlarr:9696') {
+        setVal('prowlarr_url', '')
+      }
     }
   }
 
@@ -125,6 +134,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const applySuggestedAndRetest = (target: TestTarget, field: string, suggestedUrl: string) => {
     const nextForm = { ...form, [field]: suggestedUrl }
     setForm(nextForm)
+    setTouched((prev) => ({ ...prev, [field]: true }))
     void runTest(target, nextForm)
   }
 
@@ -145,14 +155,19 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const finishWizard = async () => {
     setSaving(true)
     try {
-      await api.saveSettings({ values: form, complete_setup: true })
+      // 只提交用户实际修改过的字段，避免把未动的 .env 项固化进 settings.json 覆盖未来 .env 变更
+      const patch: Record<string, string> = {}
+      for (const [k, isTouched] of Object.entries(touched)) {
+        if (isTouched) patch[k] = form[k] ?? ''
+      }
+      await api.saveSettings({ values: patch, complete_setup: true })
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['settings'] }),
         qc.invalidateQueries({ queryKey: ['ping'] }),
         qc.invalidateQueries({ queryKey: ['portal'] }),
         qc.invalidateQueries({ queryKey: ['sources'] }),
       ])
-      toast.success('配置已保存并热加载生效，无需重启容器')
+      toast.success(Object.keys(patch).length > 0 ? '配置已保存并热加载生效，无需重启容器' : '已完成配置向导')
       onOpenChange(false)
     } catch (e) {
       toast.error((e as Error).message || '保存配置失败')

@@ -557,9 +557,14 @@ services:
       # 字幕缓存必须持久化：按段抽出来的 WebVTT（文本轨）与 PNG+事件清单（位图轨）
       # 存在这里，重建容器不用重抽。
       - streamer-subs:/subs
+      # 只读共享 finder 的 state 目录：Web 向导保存 qB 凭据后边下边播自动热重载，无需重启
+      - ./state:/state:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     working_dir: /app
     command: ["python3", "-u", "streamer.py"]
     environment:
+      - STATE_DIR=/state
       - QB_URL=${QB_URL:-http://qbittorrent:8080}
       - QB_USER=${QB_USER}
       - QB_PASS=${QB_PASS}

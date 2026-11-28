@@ -37,6 +37,11 @@ class QB:
         self.op = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.ok = False
+        self._url = QB_URL
+        self._user = QB_USER
+        self._pass = QB_PASS
+        self._cfg_mtime = -1.0
+        self._sync_settings()
         # 启动时 qbittorrent 可能还在初始化 WebUI，短重试几次避免一开机就打连接失败。
         for attempt in range(3):
             self.login()
@@ -45,11 +50,39 @@ class QB:
             if attempt < 2:
                 time.sleep(2.0)
 
+    def _sync_settings(self):
+        """从 finder 共享的 /state/settings.json 热加载 qB 凭据（免 .env 开机向导生效即同步）。"""
+        st_dir = (os.environ.get("STATE_DIR") or "/state").strip()
+        p = os.path.join(st_dir, "settings.json")
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            return False
+        if mt == self._cfg_mtime:
+            return False
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            vals = raw.get("values") if isinstance(raw, dict) and isinstance(raw.get("values"), dict) else {}
+        except (OSError, ValueError):
+            return False
+        self._cfg_mtime = mt
+        new_url = (str(vals.get("qb_url") or "").strip().rstrip("/") or QB_URL)
+        new_user = (str(vals.get("qb_user") or "").strip() or QB_USER)
+        new_pass = str(vals.get("qb_pass")) if "qb_pass" in vals and vals.get("qb_pass") is not None else QB_PASS
+        changed = (new_url != self._url or new_user != self._user or new_pass != self._pass)
+        if changed:
+            self._url, self._user, self._pass = new_url, new_user, new_pass
+            self.ok = False
+            log("检测到 settings.json 变更，已热重载 qB 连接配置（%s）" % self._url)
+        return changed
+
     def login(self):
-        body = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
+        self._sync_settings()
+        body = urllib.parse.urlencode({"username": self._user, "password": self._pass}).encode()
         try:
             r = self.op.open(urllib.request.Request(
-                QB_URL + "/api/v2/auth/login", data=body), timeout=8)
+                self._url + "/api/v2/auth/login", data=body), timeout=8)
             txt = r.read().decode("utf-8", "replace").strip()
             # qB 5.x 在「本机/白名单免登录」时回 204 空体；4.x 回 200 "Ok."。都不算失败。
             self.ok = r.status in (200, 204) and txt != "Fails."
@@ -58,15 +91,16 @@ class QB:
         except Exception as e:                              # noqa: BLE001
             log("登录 qB 失败：%s" % e)
             self.ok = False
-        log("qB 登录 %s（%s）" % ("成功" if self.ok else "失败", QB_URL))
+        log("qB 登录 %s（%s）" % ("成功" if self.ok else "失败", self._url))
 
     def _raw(self, path, data=None, timeout=8):
-        req = urllib.request.Request(QB_URL + path, data=data)
+        req = urllib.request.Request(self._url + path, data=data)
         return self.op.open(req, timeout=timeout).read()
 
     def api(self, path, data=None, timeout=8):
         """GET/POST 都走这里；未登录或 401/403 自动重登一次。"""
         with self.lock:
+            self._sync_settings()
             if not self.ok:
                 self.login()
             try:

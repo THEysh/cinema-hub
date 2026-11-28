@@ -105,6 +105,38 @@ def _validate_url(val: str, allow_empty: bool = True) -> str:
     return s
 
 
+def _in_docker() -> bool:
+    return os.path.exists("/.dockerenv")
+
+
+def _validate_service_url(key: str, val: str) -> str:
+    s = _validate_url(val, allow_empty=True)
+    if s and _in_docker() and key in ("qb_url", "jellyfin_url", "prowlarr_url", "streamer_url"):
+        if _is_loopback_url(s):
+            svc_map = {
+                "qb_url": "http://qbittorrent:8080",
+                "jellyfin_url": "http://jellyfin:8096",
+                "prowlarr_url": "http://prowlarr:9696",
+                "streamer_url": "http://streamer:8900",
+            }
+            host_hint = _replace_url_host(s, "host.docker.internal")
+            raise ValueError(
+                f"禁止在 Docker 容器内保存 localhost/127.0.0.1 地址（保存后会直接导致连接中断）。"
+                f"同套 Docker 请填 {svc_map[key]}，宿主机服务请填 {host_hint} 或局域网 IP。"
+            )
+    return s
+
+
+def _validate_data_subdir(key: str, val: str) -> str:
+    s = _validate_path(val, allow_empty=True)
+    if s and key in ("dl_dir", "save_path", "movie_dir", "tv_dir", "adult_dir"):
+        if not (s == "/data" or s.startswith("/data/")):
+            raise ValueError(
+                f"{key} 必须位于 /data 挂载卷下（当前：{s}），否则下载区与媒体库跨卷将导致硬链接失效和双倍空间占用"
+            )
+    return s
+
+
 def _validate_path(val: str, allow_empty: bool = True) -> str:
     s = (val or "").strip().replace("\\", "/")
     if not s:
@@ -266,9 +298,9 @@ def update_settings(
             # 密钥框留空 = 保持原值（不覆盖）；要清空需通过 clear_secrets
             continue
         if kind == "url":
-            s = _validate_url(s, allow_empty=True)
+            s = _validate_service_url(key, s)
         elif kind == "path":
-            s = _validate_path(s, allow_empty=True)
+            s = _validate_data_subdir(key, s)
         elif key == "adult_default_sub":
             s = s.strip("/")
         saved[key] = s
@@ -362,16 +394,19 @@ def apply_to_runtime(
         if _has_override("mteam_api_key"):
             server_mod.MTEAM_API_KEY = vals["mteam_api_key"]
             os.environ["MTEAM_API_KEY"] = vals["mteam_api_key"]
-            # 若运行时首次填入了 M-Team Key，顺便初始化刷流引擎（默认仍关闭，不自动拉种）
-            if vals["mteam_api_key"] and hasattr(server_mod, "brush"):
+            if hasattr(server_mod, "brush"):
                 try:
-                    server_mod.brush.configure(
-                        server_mod.QB_CLIENT,
-                        server_mod.mteam_brush_search,
-                        server_mod.mteam_torrent,
-                        server_mod.mteam_throttle_state,
-                    )
-                    server_mod.brush.start()
+                    if vals["mteam_api_key"]:
+                        server_mod.brush.configure(
+                            server_mod.QB_CLIENT,
+                            server_mod.mteam_brush_search,
+                            server_mod.mteam_torrent,
+                            server_mod.mteam_throttle_state,
+                        )
+                        server_mod.brush.start()
+                    else:
+                        # 清空 M-Team Key 时自动暂停刷流，避免后台持续请求报错
+                        server_mod.brush.update_config({"enabled": False})
                 except Exception:  # noqa: BLE001
                     pass
 

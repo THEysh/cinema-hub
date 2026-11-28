@@ -58,7 +58,9 @@ services:
         target: /data
         read_only: true
       - streamer-subs:/subs
+      - finder-state:/state:ro
     environment:
+      - STATE_DIR=/state
       - QB_URL=${QB_URL:-http://host.docker.internal:8080}
       - QB_USER=${QB_USER:-admin}
       - QB_PASS=${QB_PASS:-}

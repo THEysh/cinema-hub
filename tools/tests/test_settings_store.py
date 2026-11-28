@@ -149,6 +149,17 @@ class SettingsStoreTests(unittest.TestCase):
         # 禁止路径穿越
         with self.assertRaises(ValueError):
             ss.update_settings({"values": {"dl_dir": "/data/../../etc"}}, self.tmp)
+        # 禁止跨卷子目录（会破坏硬链接与做种）
+        with self.assertRaises(ValueError):
+            ss.update_settings({"values": {"movie_dir": "/tmp/movies"}}, self.tmp)
+        # 禁止 Docker 容器内保存 localhost 服务地址
+        old_in_docker = ss._in_docker
+        ss._in_docker = lambda: True
+        try:
+            with self.assertRaises(ValueError):
+                ss.update_settings({"values": {"jellyfin_url": "http://localhost:26296"}}, self.tmp)
+        finally:
+            ss._in_docker = old_in_docker
 
     def test_runtime_hot_reload(self):
         class DummyQB:

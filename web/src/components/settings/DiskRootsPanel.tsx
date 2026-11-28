@@ -122,6 +122,7 @@ export function DiskRootsPanel({
   const pendingRestart = Boolean(disksQ.data?.pending_restart)
   const applyCmd = disksQ.data?.apply_cmd || 'apply-disks.bat'
   const hostVolumes = (smartQ.data?.volumes || []).filter((v) => !v.is_system)
+  const hasLockedDisk = disks.some(isDiskPathLocked)
 
   // 已占用的物理盘符（禁止重复添加同一块物理硬盘，避免双倍计容/跨挂载失效硬链接）
   const usedDrives: Record<string, { id: string; path: string }> = {}
@@ -322,13 +323,13 @@ export function DiskRootsPanel({
                       <Edit3 className="h-3 w-3" />
                       {pathLocked ? '改名称' : '选择目录'}
                     </Button>
-                    {!d.primary && (
+                    {!d.primary && !d.online && (
                       <Button
                         size="xs"
                         variant="ghost"
                         disabled={removeMut.isPending}
                         onClick={() => removeMut.mutate(d.id)}
-                        title="移除此扩展盘"
+                        title="移除未挂载的扩展盘"
                         className="text-slate-400 hover:text-red-300"
                       >
                         <Trash2 className="h-3 w-3" />
@@ -479,6 +480,12 @@ export function DiskRootsPanel({
 
           {showAdvanced && (
             <div className={cn('mt-2.5 space-y-2.5 rounded-xl border border-white/[0.07] bg-[#0B0E15]/60 p-3', compact && 'p-2.5')}>
+              {hasLockedDisk && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400">
+                  <Lock className="h-3.5 w-3.5 shrink-0" />
+                  <span>主盘已正式挂载在线，容器子目录已锁定以防破坏同盘硬链接与做种路径。</span>
+                </div>
+              )}
               {[
                 { key: 'dl_dir', label: '下载根目录 (DL_DIR)', placeholder: '/data/downloads' },
                 { key: 'movie_dir', label: '电影库目录 (MOVIE_DIR)', placeholder: '/data/media/movies' },
@@ -490,14 +497,15 @@ export function DiskRootsPanel({
                   <div className="flex gap-2">
                     <Input
                       value={form[item.key] || ''}
+                      disabled={hasLockedDisk}
                       onChange={(e) => {
                         onChangeField(item.key, e.target.value)
                         if (item.key === 'dl_dir') onChangeField('save_path', e.target.value)
                       }}
                       placeholder={item.placeholder}
-                      className="font-mono text-xs"
+                      className={cn('font-mono text-xs', hasLockedDisk && 'opacity-60 cursor-not-allowed')}
                     />
-                    {onOpenDirPicker && (
+                    {onOpenDirPicker && !hasLockedDisk && (
                       <Button
                         type="button"
                         size="sm"

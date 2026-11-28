@@ -39,6 +39,7 @@ export function SettingsSection() {
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 30_000 })
 
   const [form, setForm] = useState<Record<string, string>>({})
+  const [touched, setTouched] = useState<Record<string, boolean>>({})
   const [clearSecrets, setClearSecrets] = useState<string[]>([])
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -50,12 +51,14 @@ export function SettingsSection() {
   useEffect(() => {
     if (!settingsQ.data?.values) return
     setForm({ ...settingsQ.data.values })
+    setTouched({})
     setClearSecrets([])
     setDirty(false)
   }, [settingsQ.data])
 
   const setVal = (key: string, val: string) => {
     setForm((prev) => ({ ...prev, [key]: val }))
+    setTouched((prev) => ({ ...prev, [key]: true }))
     if (clearSecrets.includes(key) && val) {
       setClearSecrets((prev) => prev.filter((k) => k !== key))
     }
@@ -88,6 +91,7 @@ export function SettingsSection() {
   const applySuggestedAndRetest = (target: TestTarget, field: string, suggestedUrl: string) => {
     const nextForm = { ...form, [field]: suggestedUrl }
     setForm(nextForm)
+    setTouched((prev) => ({ ...prev, [field]: true }))
     setDirty(true)
     void runTest(target, nextForm)
   }
@@ -95,8 +99,12 @@ export function SettingsSection() {
   const saveAll = async () => {
     setSaving(true)
     try {
+      const patch: Record<string, string> = {}
+      for (const [k, isTouched] of Object.entries(touched)) {
+        if (isTouched) patch[k] = form[k] ?? ''
+      }
       await api.saveSettings({
-        values: form,
+        values: patch,
         clear_secrets: clearSecrets,
         complete_setup: true,
       })
@@ -107,6 +115,7 @@ export function SettingsSection() {
         qc.invalidateQueries({ queryKey: ['sources'] }),
       ])
       setDirty(false)
+      setTouched({})
       setClearSecrets([])
       toast.success('系统设置已保存并立即生效（无需重启容器）')
     } catch (e) {

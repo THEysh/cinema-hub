@@ -402,6 +402,7 @@ def update_disk(
     running_disks: Optional[List[Dict[str, Any]]] = None,
     host_roots: Optional[List[str]] = None,
     state_dir: Optional[str] = None,
+    allow_live_rebind: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
     """修改磁盘标签、读写模式（立即生效）或宿主机路径（需重启生效）。返回 (entry, needs_restart)。"""
     did = str(disk_id or "").strip().lower()
@@ -436,6 +437,19 @@ def update_disk(
             _assert_no_disk_conflict(cfg["disks"], norm_hp, ignore_id=did)
             old_hp = str(target.get("host_path") or "").replace("\\", "/").rstrip("/").lower()
             if old_hp != norm_hp.lower():
+                # 后端防呆护栏：已正式挂载在线且非默认占位 ./data 的盘，禁止直接改宿主机路径，
+                # 防止误改导致 qB 做种 missingFiles 与 Jellyfin 片库清空。
+                if not allow_live_rebind and running_disks:
+                    live = {e["id"]: e for e in _running_entries(running_disks, host_roots or [])}
+                    lv = live.get(did)
+                    if lv is not None:
+                        lv_hp = str(lv.get("host_path") or "").strip().replace("\\", "/").rstrip("/")
+                        is_placeholder = lv_hp in ("", "./data", "data")
+                        if not is_placeholder and os.path.isdir(lv["mount"]):
+                            raise ValueError(
+                                f"磁盘 {did.upper()}（{lv_hp}）已正式挂载在线，禁止直接修改宿主机路径（防止做种和片库失效）；"
+                                f"如需改名请先停容器、在宿主机重命名文件夹后再改配置。"
+                            )
                 target["host_path"] = norm_hp
                 needs_restart = True
 
