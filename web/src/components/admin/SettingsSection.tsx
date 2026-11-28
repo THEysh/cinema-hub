@@ -27,10 +27,10 @@ import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 
 type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
 
-function SourceTag({ source }: { source?: string }) {
+function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
   if (source === 'file') return <Badge variant="primary">UI 已保存</Badge>
   if (source === 'env') return <Badge variant="muted">.env 默认</Badge>
-  if (source === 'default') return <Badge variant="muted">内置默认</Badge>
+  if (source === 'default') return <Badge variant="ok">{isTmdb ? '内置公共 Key' : '内置默认'}</Badge>
   return <Badge variant="warn">未配置</Badge>
 }
 
@@ -68,10 +68,11 @@ export function SettingsSection() {
     setDirty(true)
   }
 
-  const runTest = async (target: TestTarget) => {
+  const runTest = async (target: TestTarget, overrideForm?: Record<string, string>) => {
+    const payload = overrideForm || form
     setTesting((p) => ({ ...p, [target]: true }))
     try {
-      const r = await api.testSettings(target, form)
+      const r = await api.testSettings(target, payload)
       setTestRes((p) => ({ ...p, [target]: r }))
       if (r.ok) toast.success(r.message || '连接测试通过')
       else toast.error(r.error || '连接失败')
@@ -82,6 +83,13 @@ export function SettingsSection() {
     } finally {
       setTesting((p) => ({ ...p, [target]: false }))
     }
+  }
+
+  const applySuggestedAndRetest = (target: TestTarget, field: string, suggestedUrl: string) => {
+    const nextForm = { ...form, [field]: suggestedUrl }
+    setForm(nextForm)
+    setDirty(true)
+    void runTest(target, nextForm)
   }
 
   const saveAll = async () => {
@@ -132,9 +140,9 @@ export function SettingsSection() {
             {pendingClear ? (
               <Badge variant="danger">保存后清空</Badge>
             ) : (
-              <SourceTag source={meta?.source} />
+              <SourceTag source={meta?.source} isTmdb={key === 'tmdb_api_key'} />
             )}
-            {meta?.is_set && (
+            {meta?.is_set && meta?.source !== 'default' && (
               <button
                 type="button"
                 onClick={() => markClearSecret(key)}
@@ -154,9 +162,11 @@ export function SettingsSection() {
           placeholder={
             pendingClear
               ? '保存后将清空此项'
-              : meta?.is_set
-                ? `已配置 (${meta.masked})，留空保持不变`
-                : placeholder
+              : key === 'tmdb_api_key' && meta?.source === 'default'
+                ? '当前使用内置公共体验 Key，建议填入自己的免费 Key 避免限流'
+                : meta?.is_set
+                  ? `已配置 (${meta.masked})，留空保持不变`
+                  : placeholder
           }
         />
       </div>
@@ -169,14 +179,28 @@ export function SettingsSection() {
     return (
       <div
         className={cn(
-          'flex items-center gap-2 rounded-lg border px-3 py-2 text-xs',
+          'flex flex-col gap-2 rounded-lg border px-3 py-2 text-xs',
           r.ok
             ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
             : 'border-red-500/30 bg-red-500/10 text-red-200',
         )}
       >
-        {r.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <XCircle className="h-4 w-4 shrink-0 text-red-400" />}
-        <span className="break-all">{r.ok ? r.message : r.error}</span>
+        <div className="flex items-start gap-2">
+          {r.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" /> : <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />}
+          <span className="break-all leading-relaxed">{r.ok ? r.message : r.error}</span>
+        </div>
+        {!r.ok && r.suggested_url && r.suggested_field && (
+          <div className="flex items-center justify-end">
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={testing[target]}
+              onClick={() => applySuggestedAndRetest(target, r.suggested_field!, r.suggested_url!)}
+            >
+              一键改用 {r.suggested_url} 并重测
+            </Button>
+          </div>
+        )}
       </div>
     )
   }
@@ -226,6 +250,9 @@ export function SettingsSection() {
                 <SourceTag source={sources.qb_url} />
               </div>
               <Input value={form.qb_url || ''} onChange={(e) => setVal('qb_url', e.target.value)} placeholder="http://qbittorrent:8080" />
+              <p className="mt-1 text-[10px] text-slate-500">
+                Docker 内请填 <code className="text-slate-300">http://qbittorrent:8080</code> 或宿主机 <code className="text-slate-300">http://host.docker.internal:端口</code>，勿填 localhost。
+              </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -261,6 +288,9 @@ export function SettingsSection() {
                 <SourceTag source={sources.jellyfin_url} />
               </div>
               <Input value={form.jellyfin_url || ''} onChange={(e) => setVal('jellyfin_url', e.target.value)} placeholder="http://jellyfin:8096" />
+              <p className="mt-1 text-[10px] text-slate-500">
+                Docker 内请填服务名（如 <code className="text-slate-300">http://jellyfin:8096</code>）或宿主机地址（<code className="text-slate-300">http://host.docker.internal:端口</code> / 局域网 IP），勿填 localhost。
+              </p>
             </div>
             {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
             <div className="grid grid-cols-2 gap-3">

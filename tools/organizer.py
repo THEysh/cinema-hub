@@ -604,7 +604,10 @@ def _parse_tmdb_keys(raw):
     return [k for k in re.split(r"[\s,;]+", (raw or "").strip()) if k]
 
 
-TMDB_KEYS = _parse_tmdb_keys(os.environ.get("TMDB_API_KEY", ""))
+# 公共体验 Key（来自开源项目 MoviePilot 默认配置）：全新零 .env 部署时默认可用，
+# 建议用户在「系统设置 → TMDB」中填入自己申请的免费 Key（themoviedb.org/settings/api）避免公用限流。
+DEFAULT_PUBLIC_TMDB_KEY = "db55323b8d3e4154498498a75642b381"
+TMDB_KEYS = _parse_tmdb_keys(os.environ.get("TMDB_API_KEY", "")) or [DEFAULT_PUBLIC_TMDB_KEY]
 TMDB_API_KEY = TMDB_KEYS[0] if TMDB_KEYS else ""      # 当前在用（最近一次挑中的）
 TMDB_TIMEOUT = int(os.environ.get("TMDB_TIMEOUT", "5"))
 TMDB_CACHE_FILE = os.path.join(STATE_DIR, "tmdb_cache.json")

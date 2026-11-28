@@ -26,6 +26,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _LOCK = threading.RLock()
 
+# 公共体验 Key（来自开源项目 MoviePilot 默认配置）：零 .env 启动即可正常展示海报与热榜
+DEFAULT_PUBLIC_TMDB_KEY = "db55323b8d3e4154498498a75642b381"
+
 # 配置字段元数据：(key, env_name, default_value, is_secret, kind)
 # kind: 'str' | 'url' | 'path'
 FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
@@ -44,7 +47,7 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("jellyfin_public_url", "JELLYFIN_PUBLIC_URL", "", False, "url"),
     ("jf_media_root", "JF_MEDIA_ROOT", "/media", False, "path"),
     # 4. 片源与刮削
-    ("tmdb_api_key", "TMDB_API_KEY", "", True, "str"),
+    ("tmdb_api_key", "TMDB_API_KEY", DEFAULT_PUBLIC_TMDB_KEY, True, "str"),
     ("tmdb_proxy", "TMDB_PROXY", "", False, "url"),
     ("mteam_api_key", "MTEAM_API_KEY", "", True, "str"),
     ("mteam_base", "MTEAM_BASE", "api2.m-team.cc", False, "str"),
@@ -185,15 +188,15 @@ def needs_setup(override_state_dir: Optional[str] = None) -> bool:
 
     规则：
       - 若用户已在向导中完成/跳过（setup_completed=True），不再自动弹出；
-      - 若宿主机 .env 已配置任意核心服务凭据（qB 密码 / Jellyfin Key / TMDB Key /
-        M-Team Key / Prowlarr Key），视为已配置老用户，不打扰；
+      - 若宿主机 .env 或 UI 已显式配置任意核心服务凭据（source 为 env/file），视为已配置用户；
+        （注意：内置的公共默认 TMDB Key 来源是 default，不会阻止全新部署弹出向导！）
       - 全新空白部署返回 True，首次打开自动弹出引导向导。
     """
-    vals, _sources, raw = effective_values(override_state_dir)
+    vals, sources, raw = effective_values(override_state_dir)
     if raw.get("setup_completed"):
         return False
     core_keys = ("qb_pass", "jellyfin_api_key", "tmdb_api_key", "mteam_api_key", "prowlarr_api_key")
-    if any(bool(vals.get(k)) for k in core_keys):
+    if any(bool(vals.get(k)) and sources.get(k) in ("file", "env") for k in core_keys):
         return False
     return True
 
@@ -394,6 +397,8 @@ def apply_to_runtime(
 
         if _has_override("tmdb_api_key"):
             keys = organizer_mod._parse_tmdb_keys(vals["tmdb_api_key"])
+            if not keys:
+                keys = [DEFAULT_PUBLIC_TMDB_KEY]
             organizer_mod.TMDB_KEYS = keys
             organizer_mod.TMDB_API_KEY = keys[0] if keys else ""
             if hasattr(organizer_mod, "_TMDB_KEY_STATE"):
@@ -443,6 +448,196 @@ def _friendly_net_err(exc: Exception) -> str:
     return f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _replace_url_host(url: str, new_host: str) -> str:
+    p = urllib.parse.urlparse(url)
+    port_part = f":{p.port}" if p.port else ""
+    return urllib.parse.urlunparse((p.scheme, f"{new_host}{port_part}", p.path, "", "", "")).rstrip("/")
+
+
+def _docker_fallback_candidates(target: str, orig_url: str) -> List[str]:
+    """当用户在 Docker 容器内误填 localhost/127.0.0.1 时，生成智能探测候选地址。"""
+    cands: List[str] = []
+    if _is_loopback_url(orig_url):
+        cands.append(_replace_url_host(orig_url, "host.docker.internal"))
+    svc_defaults = {
+        "jellyfin": "http://jellyfin:8096",
+        "qb": "http://qbittorrent:8080",
+        "prowlarr": "http://prowlarr:9696",
+    }
+    if target in svc_defaults:
+        cands.append(svc_defaults[target])
+    seen = {orig_url.rstrip("/")}
+    out: List[str] = []
+    for c in cands:
+        cc = c.rstrip("/")
+        if cc and cc not in seen:
+            seen.add(cc)
+            out.append(cc)
+    return out
+
+
+def _probe_qb(url: str, user: str, pwd: str, timeout: float = 8.0) -> Dict[str, Any]:
+    t0 = time.time()
+    op = _http_opener()
+    body = urllib.parse.urlencode({"username": user, "password": pwd}).encode("utf-8")
+    req = urllib.request.Request(
+        url + "/api/v2/auth/login",
+        data=body,
+        headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with op.open(req, timeout=timeout) as resp:
+        txt = resp.read().decode("utf-8", "replace").strip()
+        cookies = resp.headers.get_all("Set-Cookie") or []
+    if txt.lower() != "ok." and not cookies:
+        return {
+            "ok": False,
+            "target": "qb",
+            "reachable": True,
+            "error": "qBittorrent 账号或密码不正确（返回：" + txt[:40] + "）",
+            "latency_ms": int((time.time() - t0) * 1000),
+        }
+    cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
+    ver = ""
+    try:
+        vreq = urllib.request.Request(
+            url + "/api/v2/app/version",
+            headers={"Referer": url, "Cookie": cookie_hdr},
+        )
+        with op.open(vreq, timeout=min(6.0, timeout)) as vresp:
+            ver = vresp.read().decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    ms = int((time.time() - t0) * 1000)
+    return {
+        "ok": True,
+        "target": "qb",
+        "version": ver,
+        "latency_ms": ms,
+        "message": f"连接成功！qBittorrent {ver or 'WebUI'}（{ms}ms）",
+    }
+
+
+def _probe_jellyfin(url: str, key: str, timeout: float = 8.0) -> Dict[str, Any]:
+    t0 = time.time()
+    op = _http_opener()
+    # Jellyfin 10.10+ / 12.x 统一要求 Authorization: MediaBrowser Token="..."（X-Emby-Token 已废弃返回 401）
+    req = urllib.request.Request(
+        url + "/System/Info",
+        headers={
+            "Authorization": f'MediaBrowser Token="{key}"',
+            "Accept": "application/json",
+        },
+    )
+    with op.open(req, timeout=timeout) as resp:
+        info = json.loads(resp.read().decode("utf-8", "replace"))
+    name = info.get("ServerName") or "Jellyfin"
+    ver = info.get("Version") or ""
+    ms = int((time.time() - t0) * 1000)
+    return {
+        "ok": True,
+        "target": "jellyfin",
+        "server_name": name,
+        "version": ver,
+        "latency_ms": ms,
+        "message": f"连接成功！{name} v{ver}（{ms}ms）",
+    }
+
+
+def _probe_prowlarr(url: str, key: str, timeout: float = 8.0) -> Dict[str, Any]:
+    t0 = time.time()
+    op = _http_opener()
+    req = urllib.request.Request(
+        url + "/api/v1/indexer",
+        headers={"X-Api-Key": key, "Accept": "application/json"},
+    )
+    with op.open(req, timeout=timeout) as resp:
+        arr = json.loads(resp.read().decode("utf-8", "replace"))
+    cnt = len(arr) if isinstance(arr, list) else 0
+    enabled = sum(1 for x in arr if isinstance(x, dict) and x.get("enable")) if isinstance(arr, list) else 0
+    ms = int((time.time() - t0) * 1000)
+    return {
+        "ok": True,
+        "target": "prowlarr",
+        "indexer_count": cnt,
+        "enabled_count": enabled,
+        "latency_ms": ms,
+        "message": f"Prowlarr 连接成功！已配置 {cnt} 个索引器（启用 {enabled} 个，{ms}ms）",
+    }
+
+
+def _try_docker_fallbacks(
+    target: str,
+    field_name: str,
+    orig_url: str,
+    probe_fn: Any,
+    orig_exc: Exception,
+    t0: float,
+) -> Dict[str, Any]:
+    """当原地址连接失败且为 localhost/127.0.0.1 时，自动探测 Docker 内网/宿主机地址。"""
+    base_err = _friendly_net_err(orig_exc)
+    if not _is_loopback_url(orig_url):
+        return {"ok": False, "target": target, "error": base_err, "latency_ms": int((time.time() - t0) * 1000)}
+
+    best_reachable = ""
+    for cand in _docker_fallback_candidates(target, orig_url):
+        try:
+            r = probe_fn(cand, 3.0)
+            if r.get("ok"):
+                return {
+                    "ok": False,
+                    "target": target,
+                    "suggested_url": cand,
+                    "suggested_field": field_name,
+                    "suggested_message": r.get("message") or "",
+                    "latency_ms": int((time.time() - t0) * 1000),
+                    "error": (
+                        f"容器内的 localhost 指向容器自身，无法访问宿主机端口。"
+                        f"已自动探测到可用地址：{cand}（{r.get('message') or '连接正常'}）"
+                    ),
+                }
+            if r.get("reachable") and not best_reachable:
+                best_reachable = cand
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403) and not best_reachable:
+                best_reachable = cand
+        except Exception:  # noqa: BLE001
+            continue
+
+    if best_reachable:
+        return {
+            "ok": False,
+            "target": target,
+            "suggested_url": best_reachable,
+            "suggested_field": field_name,
+            "latency_ms": int((time.time() - t0) * 1000),
+            "error": (
+                f"容器内无法通过 localhost 访问宿主机；已探测到 {best_reachable} 可达，但账号密码或 API Key 鉴权失败。"
+            ),
+        }
+
+    svc_hint = {"jellyfin": "http://jellyfin:8096", "qb": "http://qbittorrent:8080", "prowlarr": "http://prowlarr:9696"}.get(target, "")
+    host_hint = _replace_url_host(orig_url, "host.docker.internal")
+    return {
+        "ok": False,
+        "target": target,
+        "suggested_url": svc_hint or host_hint,
+        "suggested_field": field_name,
+        "latency_ms": int((time.time() - t0) * 1000),
+        "error": (
+            f"容器内的 localhost 指向容器自身（{base_err}）。"
+            f"同套 Docker 请填 {svc_hint or host_hint}，宿主机/NAS 服务请填 {host_hint} 或局域网 IP。"
+        ),
+    }
+
+
 def test_connection(
     target: str,
     draft: Optional[Dict[str, Any]] = None,
@@ -466,62 +661,24 @@ def test_connection(
             url = _validate_url(pick("qb_url"), allow_empty=False)
             user = pick("qb_user") or "admin"
             pwd = pick("qb_pass")
-            op = _http_opener()
-            body = urllib.parse.urlencode({"username": user, "password": pwd}).encode("utf-8")
-            req = urllib.request.Request(
-                url + "/api/v2/auth/login",
-                data=body,
-                headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
-            )
-            with op.open(req, timeout=8) as resp:
-                txt = resp.read().decode("utf-8", "replace").strip()
-                cookies = resp.headers.get_all("Set-Cookie") or []
-            if txt.lower() != "ok." and not cookies:
-                return {"ok": False, "target": t, "error": "qBittorrent 账号或密码不正确（返回：" + txt[:40] + "）",
-                        "latency_ms": int((time.time() - t0) * 1000)}
-            cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
-            ver = ""
             try:
-                vreq = urllib.request.Request(
-                    url + "/api/v2/app/version",
-                    headers={"Referer": url, "Cookie": cookie_hdr},
-                )
-                with op.open(vreq, timeout=6) as vresp:
-                    ver = vresp.read().decode("utf-8", "replace").strip()
-            except Exception:  # noqa: BLE001
-                pass
-            ms = int((time.time() - t0) * 1000)
-            return {
-                "ok": True,
-                "target": t,
-                "version": ver,
-                "latency_ms": ms,
-                "message": f"连接成功！qBittorrent {ver or 'WebUI'}（{ms}ms）",
-            }
+                return _probe_qb(url, user, pwd, 8.0)
+            except urllib.error.HTTPError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return _try_docker_fallbacks("qb", "qb_url", url, lambda u, tm: _probe_qb(u, user, pwd, tm), exc, t0)
 
         if t == "jellyfin":
             url = _validate_url(pick("jellyfin_url"), allow_empty=False)
             key = pick("jellyfin_api_key")
             if not key:
                 return {"ok": False, "target": t, "error": "请先填写 Jellyfin API Key"}
-            op = _http_opener()
-            req = urllib.request.Request(
-                url + "/System/Info",
-                headers={"X-Emby-Token": key, "Accept": "application/json"},
-            )
-            with op.open(req, timeout=8) as resp:
-                info = json.loads(resp.read().decode("utf-8", "replace"))
-            name = info.get("ServerName") or "Jellyfin"
-            ver = info.get("Version") or ""
-            ms = int((time.time() - t0) * 1000)
-            return {
-                "ok": True,
-                "target": t,
-                "server_name": name,
-                "version": ver,
-                "latency_ms": ms,
-                "message": f"连接成功！{name} v{ver}（{ms}ms）",
-            }
+            try:
+                return _probe_jellyfin(url, key, 8.0)
+            except urllib.error.HTTPError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return _try_docker_fallbacks("jellyfin", "jellyfin_url", url, lambda u, tm: _probe_jellyfin(u, key, tm), exc, t0)
 
         if t == "tmdb":
             raw_keys = pick("tmdb_api_key")
@@ -537,12 +694,14 @@ def test_connection(
             if "images" not in data:
                 return {"ok": False, "target": t, "error": "TMDB 响应异常（缺少 images 字段）"}
             ms = int((time.time() - t0) * 1000)
+            is_pub = len(keys) == 1 and keys[0] == DEFAULT_PUBLIC_TMDB_KEY
+            extra_tip = "（当前为内置公共体验 Key）" if is_pub else f"（共 {len(keys)} 把 Key）"
             return {
                 "ok": True,
                 "target": t,
                 "key_count": len(keys),
                 "latency_ms": ms,
-                "message": f"TMDB 验证通过（共 {len(keys)} 把 Key，{ms}ms）",
+                "message": f"TMDB 验证通过{extra_tip}，耗时 {ms}ms",
             }
 
         if t == "mteam":
@@ -588,24 +747,12 @@ def test_connection(
             key = pick("prowlarr_api_key")
             if not key:
                 return {"ok": False, "target": t, "error": "请先填写 Prowlarr API Key"}
-            op = _http_opener()
-            req = urllib.request.Request(
-                url + "/api/v1/indexer",
-                headers={"X-Api-Key": key, "Accept": "application/json"},
-            )
-            with op.open(req, timeout=8) as resp:
-                arr = json.loads(resp.read().decode("utf-8", "replace"))
-            cnt = len(arr) if isinstance(arr, list) else 0
-            enabled = sum(1 for x in arr if isinstance(x, dict) and x.get("enable")) if isinstance(arr, list) else 0
-            ms = int((time.time() - t0) * 1000)
-            return {
-                "ok": True,
-                "target": t,
-                "indexer_count": cnt,
-                "enabled_count": enabled,
-                "latency_ms": ms,
-                "message": f"Prowlarr 连接成功！已配置 {cnt} 个索引器（启用 {enabled} 个，{ms}ms）",
-            }
+            try:
+                return _probe_prowlarr(url, key, 8.0)
+            except urllib.error.HTTPError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return _try_docker_fallbacks("prowlarr", "prowlarr_url", url, lambda u, tm: _probe_prowlarr(u, key, tm), exc, t0)
 
         return {"ok": False, "target": t, "error": f"不支持的测试目标：{t}"}
     except ValueError as exc:

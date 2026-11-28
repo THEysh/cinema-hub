@@ -58,7 +58,7 @@ services:
       #   绑定挂载**必须用长语法**：短语法 "- H:/lib:/data" 里第一个冒号是字段
       #   分隔符，写成 "${D1_ROOT}:/media" 会被拆错位置（2026-11-09 改）。
       - type: bind
-        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=H:/lib}/media
+        source: ${D1_ROOT:-./data}/media
         target: /media
       # TMDB IP 同步：finder 每 6 小时探测一轮可用 IP（源是 CheckTMDB 每日
       # hosts + AWS ip-ranges 兜底 → 见 tools/tmdb_net.py），结果落成
@@ -124,7 +124,7 @@ services:
       # 整盘根挂成 /data（长语法，宿主侧来自 .env）。硬链接要求 downloads 与
       # media 同卷，所以挂整块盘的根，不是只挂 downloads。
       - type: bind
-        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=H:/lib}
+        source: ${D1_ROOT:-./data}
         target: /data
     environment:
       - PUID=${PUID:-0}
@@ -247,7 +247,7 @@ services:
       - ./state:/state
       # 整盘根（长语法，宿主侧来自 .env）：入库器要在这里下载 + 硬链接进 media
       - type: bind
-        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=H:/lib}
+        source: ${D1_ROOT:-./data}
         target: /data
       # 代理守卫（prowlarr_guard.py）要判断「无代理时这个站能不能直连」，
       # 就得知道它的域名。Prowlarr 的 API 里 baseUrl 一律返回 null（表示
@@ -257,12 +257,12 @@ services:
       # ★ 状态备份的「另一块盘」：/data 与 /data/d2 都在 I: 上，同一块盘坏了一起没。
       #   这里把宿主工作区盘（F:）挂成 /backup，备份与数据盘物理隔离（2026-11-26 事故教训）。
       - type: bind
-        source: ${STATE_BACKUP_HOST:?STATE_BACKUP_HOST is required in .env, e.g. F:/.../\_state_backup}
+        source: ${STATE_BACKUP_HOST:-./_state_backup}
         target: /backup
       # 第二份备份放到**另一块物理盘**（H:，2026-11-27 重新格式化后启用）。
       # 只有一份备份＝没有备份：2026-11-26 两块 USB 盘一起坏，同盘的 /data/d2 备份跟着没了。
       - type: bind
-        source: ${STATE_BACKUP_HOST2:?STATE_BACKUP_HOST2 is required in .env, e.g. H:/_finder_backup}
+        source: ${STATE_BACKUP_HOST2:-./_state_backup2}
         target: /backup2
     # finder 自己会用 tmdb_net.py 绕过 DNS 污染（进程内，能自动换 IP），
     # 这里写一份只是**冷启动兜底**：进程刚起来、IP 池还是空的那一刻，
@@ -270,6 +270,7 @@ services:
     # ★ Jellyfin 那边已经不用 extra_hosts 了（改由 tools/tmdb_hosts_sync.sh
     #   每 5 分钟同步 finder 的探测结果），见下面 jellyfin 段。
     extra_hosts:
+      - "host.docker.internal:host-gateway"
       # 冷启动兜底用的 TMDB 边缘 IP，可在 .env 里换（TMDB_HOST_API_IP / TMDB_HOST_IMG_IP）。
       # 留空会退回这两个历史可用值；解析不对也不影响运行，只是第一次刮削慢一点。
       - "api.themoviedb.org:${TMDB_HOST_API_IP:-3.170.103.4}"
@@ -335,7 +336,7 @@ services:
       # ★ 一般**不用填** —— 不给 HOST_DISK_ROOTS 时 server.py 会自动按
       #   D1_ROOT[/D2_ROOT] + FINDER_DISKS 的顺序拼（见 to_host_path）。
       #   只有「媒体目录不在盘根下」这种畸形布局才需要显式写（逗号分隔）。
-      - "D1_ROOT=${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=H:/lib}"
+      - "D1_ROOT=${D1_ROOT:-./data}"
       - "D2_ROOT=${D2_ROOT:-}"
       - "HOST_DISK_ROOTS=${HOST_DISK_ROOTS:-}"
       # 单盘时代的兜底：只在 HOST_DISK_ROOTS 与 D1_ROOT 都没给时才用得上。
@@ -550,7 +551,7 @@ services:
       - ./tools:/app:ro
       # 宿主侧来自 .env；只读挂载，写不进去（坏了最多播不了，不影响下载/入库）
       - type: bind
-        source: ${D1_ROOT:?D1_ROOT is required in .env, e.g. D1_ROOT=H:/lib}
+        source: ${D1_ROOT:-./data}
         target: /data
         read_only: true
       # 字幕缓存必须持久化：按段抽出来的 WebVTT（文本轨）与 PNG+事件清单（位图轨）

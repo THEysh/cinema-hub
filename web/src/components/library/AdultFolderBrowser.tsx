@@ -193,6 +193,29 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
     setImmersive((x) => !x)
   }
 
+  // Explicit iOS WebKit / AVFoundation teardown:
+  // Removing a <video> node without pause + removeAttribute('src') + load() leaks native
+  // AVPlayer/AudioQueue pipelines on iOS until hitting the ~16-context ceiling (all videos go silent).
+  const releaseVideo = () => {
+    const v = videoRef.current
+    if (!v) return
+    try {
+      v.pause()
+      v.removeAttribute('src')
+      v.load()
+    } catch {
+      // ignore
+    }
+  }
+
+  const closeVideoModal = () => {
+    // Tear down synchronously BEFORE React unmounts the <video> node so iOS releases AudioQueue immediately
+    releaseVideo()
+    setImmersive(false)
+    setRotation(0)
+    setActiveVideoIdx(null)
+  }
+
   // Reset rotation / immersive / playbackRate when closing or switching video
   useEffect(() => {
     setRotation(0)
@@ -201,6 +224,13 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
       setImmersive(false)
     }
   }, [activeVideoIdx])
+
+  // Cleanup on component unmount (e.g. route navigation while modal open)
+  useEffect(() => {
+    return () => {
+      releaseVideo()
+    }
+  }, [])
 
   const onSwipeStart = (e: React.TouchEvent) => {
     if (e.touches.length !== 1) return
@@ -237,6 +267,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
 
   // Reset pagination & viewers when changing directory
   useEffect(() => {
+    releaseVideo()
     setImgLimit(IMAGE_PAGE_SIZE)
     setActiveVideoIdx(null)
     setActiveImageIdx(null)
@@ -274,6 +305,48 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
   const activeVideo = activeVideoIdx !== null ? videos[activeVideoIdx] || null : null
   const activeImage = activeImageIdx !== null ? images[activeImageIdx] || null : null
   const visibleImages = images.slice(0, imgLimit)
+
+  // Reuse ONE <video> element across video switches (no key remount) and explicitly
+  // flush/reload audio pipeline on iOS WebKit so continuous watching never exhausts AVPlayer/AudioQueue.
+  useEffect(() => {
+    const v = videoRef.current
+    if (!v || !activeVideo?.playable_native) {
+      return
+    }
+    const targetSrc = apiUrl(activeVideo.file_url)
+    const onEndFs = () => {
+      try {
+        v.muted = false
+        v.volume = 1
+      } catch {
+        // ignore
+      }
+    }
+    v.addEventListener('webkitendfullscreen', onEndFs)
+
+    try {
+      v.pause()
+      v.muted = false
+      v.volume = 1
+      if (v.getAttribute('src') !== targetSrc) {
+        v.setAttribute('src', targetSrc)
+      }
+      v.load()
+      const p = v.play()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    } catch {
+      // ignore
+    }
+
+    return () => {
+      v.removeEventListener('webkitendfullscreen', onEndFs)
+      try {
+        v.pause()
+      } catch {
+        // ignore
+      }
+    }
+  }, [activeVideo?.file_url, activeVideo?.playable_native])
 
   return (
     <div className="space-y-5">
@@ -649,9 +722,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
         fullScreen={immersive}
         onOpenChange={(v) => {
           if (!v) {
-            setImmersive(false)
-            setRotation(0)
-            setActiveVideoIdx(null)
+            closeVideoModal()
           }
         }}
         maxWidthClass="md:max-w-4xl"
@@ -739,11 +810,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 <Button
                   size="xs"
                   variant="ghost"
-                  onClick={() => {
-                    setImmersive(false)
-                    setRotation(0)
-                    setActiveVideoIdx(null)
-                  }}
+                  onClick={closeVideoModal}
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -769,13 +836,15 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
               {activeVideo.playable_native ? (
                 <video
                   ref={videoRef}
-                  key={activeVideo.rel}
                   src={apiUrl(activeVideo.file_url)}
                   poster={apiUrl(activeVideo.cover_url)}
                   controls
                   autoPlay
                   playsInline
+                  preload="metadata"
                   onLoadedMetadata={(e) => {
+                    e.currentTarget.muted = false
+                    e.currentTarget.volume = 1
                     e.currentTarget.playbackRate = playbackRate
                   }}
                   style={

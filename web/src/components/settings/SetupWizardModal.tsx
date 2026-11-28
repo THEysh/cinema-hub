@@ -105,10 +105,11 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     }
   }
 
-  const runTest = async (target: TestTarget) => {
+  const runTest = async (target: TestTarget, overrideForm?: Record<string, string>) => {
+    const payload = overrideForm || form
     setTesting((p) => ({ ...p, [target]: true }))
     try {
-      const r = await api.testSettings(target, form)
+      const r = await api.testSettings(target, payload)
       setTestRes((p) => ({ ...p, [target]: r }))
       if (r.ok) toast.success(r.message || '连接测试通过')
       else toast.error(r.error || '连接失败')
@@ -119,6 +120,12 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     } finally {
       setTesting((p) => ({ ...p, [target]: false }))
     }
+  }
+
+  const applySuggestedAndRetest = (target: TestTarget, field: string, suggestedUrl: string) => {
+    const nextForm = { ...form, [field]: suggestedUrl }
+    setForm(nextForm)
+    void runTest(target, nextForm)
   }
 
   const skipWizard = async () => {
@@ -160,14 +167,28 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     return (
       <div
         className={cn(
-          'mt-2 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs',
+          'mt-2 flex flex-col gap-2 rounded-lg border px-3 py-2 text-xs',
           r.ok
             ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
             : 'border-red-500/30 bg-red-500/10 text-red-200',
         )}
       >
-        {r.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <XCircle className="h-4 w-4 shrink-0 text-red-400" />}
-        <span className="break-all">{r.ok ? r.message : r.error}</span>
+        <div className="flex items-start gap-2">
+          {r.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" /> : <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />}
+          <span className="break-all leading-relaxed">{r.ok ? r.message : r.error}</span>
+        </div>
+        {!r.ok && r.suggested_url && r.suggested_field && (
+          <div className="flex items-center justify-end">
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={testing[target]}
+              onClick={() => applySuggestedAndRetest(target, r.suggested_field!, r.suggested_url!)}
+            >
+              一键改用 {r.suggested_url} 并重测
+            </Button>
+          </div>
+        )}
       </div>
     )
   }
@@ -448,7 +469,13 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                     type="password"
                     value={form.tmdb_api_key || ''}
                     onChange={(e) => setVal('tmdb_api_key', e.target.value)}
-                    placeholder={secrets.tmdb_api_key?.is_set ? `已保存 (${secrets.tmdb_api_key.masked})，支持逗号多 Key` : 'TMDB v3 API Key（逗号分隔可多把）'}
+                    placeholder={
+                      secrets.tmdb_api_key?.source === 'default'
+                        ? '已内置公共体验 Key，可留空直接用，或填自己的 Key'
+                        : secrets.tmdb_api_key?.is_set
+                          ? `已保存 (${secrets.tmdb_api_key.masked})，支持逗号多 Key`
+                          : 'TMDB v3 API Key（逗号分隔可多把）'
+                    }
                   />
                   <Input
                     value={form.tmdb_proxy || ''}

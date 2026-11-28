@@ -46,7 +46,8 @@ class _MockServiceHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"v5.0.3")
             return
         if self.path == "/System/Info":
-            if self.headers.get("X-Emby-Token") == "jf-good-key":
+            auth = self.headers.get("Authorization") or ""
+            if 'Token="jf-good-key"' in auth or self.headers.get("X-Emby-Token") == "jf-good-key":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -88,8 +89,11 @@ class SettingsStoreTests(unittest.TestCase):
                 os.environ[k] = v
 
     def test_needs_setup_logic(self):
-        # 全新空白环境 -> 需要引导向导
+        # 全新空白环境（即使内置了公共默认 TMDB Key）-> 仍需弹出首次开机向导
         self.assertTrue(ss.needs_setup(self.tmp))
+        vals0, srcs0, _ = ss.effective_values(self.tmp)
+        self.assertEqual(vals0["tmdb_api_key"], ss.DEFAULT_PUBLIC_TMDB_KEY)
+        self.assertEqual(srcs0["tmdb_api_key"], "default")
 
         # 若 .env 已配任意核心密钥 -> 老用户不打扰
         os.environ["QB_PASS"] = "env-pass"
@@ -239,6 +243,18 @@ class SettingsStoreTests(unittest.TestCase):
             # 禁止非 http/https 协议
             r_ssrf = ss.test_connection("jellyfin", {"jellyfin_url": "file:///etc/passwd", "jellyfin_api_key": "x"}, self.tmp)
             self.assertFalse(r_ssrf["ok"])
+
+            # Docker 内 localhost 连接失败时，给出明确原因和 suggested_url
+            import socket as _sk
+            _s = _sk.socket()
+            _s.bind(("127.0.0.1", 0))
+            unused_port = _s.getsockname()[1]
+            _s.close()
+            r_loop = ss.test_connection("jellyfin", {"jellyfin_url": f"http://localhost:{unused_port}", "jellyfin_api_key": "jf-good-key"}, self.tmp)
+            self.assertFalse(r_loop["ok"])
+            self.assertIn("localhost", r_loop.get("error", ""))
+            self.assertTrue(r_loop.get("suggested_url"), r_loop)
+            self.assertEqual(r_loop.get("suggested_field"), "jellyfin_url")
         finally:
             srv.shutdown()
             srv.server_close()

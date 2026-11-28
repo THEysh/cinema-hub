@@ -737,6 +737,10 @@
   }
   setInterval(function(){ if(!v.paused) saveProgress(false) }, 5000);
   window.addEventListener('beforeunload', function(){ saveProgress(true) });
+  window.addEventListener('pagehide', function(){
+    saveProgress(true);
+    try{ v.pause(); v.removeAttribute('src'); v.load(); }catch(e){}
+  });
 
   function autoNext(){
     var cb=document.getElementById('autonext');

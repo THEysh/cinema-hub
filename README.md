@@ -51,9 +51,9 @@ flowchart LR
 
 ---
 
-## 快速开始（Docker Compose）
+## 快速开始（Docker Compose · 免 `.env` 开箱即用）
 
-提供两种部署模式，任选其一即可：
+无需提前手改 `.env`！支持两种部署模式，任选其一直接拉起，**首次打开网页自动弹出 5 步可视化配置向导**：
 
 ### 模式 A：新手全家桶（一键拉起全套服务）
 
@@ -62,22 +62,19 @@ flowchart LR
 ```bash
 git clone https://github.com/THEysh/cinema-hub.git
 cd cinema-hub
-cp .env.example .env
-# 编辑 .env 填入你的数据盘路径（D1_ROOT）、qB 密码与 API Key
 docker compose up -d
 ```
 
 ### 模式 B：轻量接入模式（已有 qBittorrent & Jellyfin 的 NAS 玩家）
 
-直接使用 GitHub Container Registry 预构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），只需下载 `docker-compose.lite.yml` 与 `.env.example`：
+直接使用 GitHub Container Registry 预构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），仅需一个 `docker-compose.lite.yml`：
 
 ```bash
-cp .env.example .env
-# 在 .env 中填入 D1_ROOT、QB_URL、QB_USER、QB_PASS、JELLYFIN_URL、JELLYFIN_API_KEY 等
+# 可选：D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 docker compose -f docker-compose.lite.yml up -d
 ```
 
-启动后访问：`http://<你的主机IP>:<FINDER_PORT>`（默认 `44881`）。
+启动后访问：`http://<你的主机IP>:44881`（全家桶默认 `8899`，可在 `.env` 中自定义 `FINDER_PORT` 与 `D1_ROOT`），按页面向导填入 qB / Jellyfin / 馒头 Key 并点「测试连接」即可立即生效（已内置公共 TMDB 体验 Key，开箱即可浏览热榜与海报）。
 
 ### 日常更新
 

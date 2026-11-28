@@ -887,6 +887,9 @@ export interface SettingsTestResp {
   username?: string
   indexer_count?: number
   enabled_count?: number
+  suggested_url?: string
+  suggested_field?: string
+  suggested_message?: string
 }
 
 export interface FsBrowseResp {

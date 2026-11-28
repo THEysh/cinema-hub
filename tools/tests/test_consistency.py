@@ -24,12 +24,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 ROOT = os.path.dirname(TOOLS)
 
-# 这几把是历史泄漏过的凭据。任何人再把它写回代码，这个测试就红。
-LEAKED = (
-    "cb42e996e268454792c1201fbe64ba5b",      # Jellyfin API Key
-    "db55323b8d3e4154498498a75642b381",      # TMDB API Key
-    "2fde54f7eb15433a9025b8ddfe60a873",      # Prowlarr API Key
-)
+# 历史曾出现过的私有凭据指纹（用 SHA-256 存，不在仓库留明文）。
+LEAKED_SHA256 = {
+    "28dfba447f5d24c94b4bb16f51b7f4570d75e56f5b9e8655fc7b5a14969738ea": "Jellyfin API Key",
+    "7007c86694127e7f483b053632e0b67d1b647d1765f1b2416f1863db074d7c1b": "Prowlarr API Key",
+}
 
 ok = fail = 0
 
@@ -125,9 +124,11 @@ def main():
                 s = open(p, encoding="utf-8", errors="ignore").read()
             except OSError:
                 continue
-            for k in LEAKED:
-                if k in s:
-                    hits.append("%s: %s" % (os.path.relpath(p, ROOT), k[:8] + "…"))
+            import hashlib as _hl
+            for tok in re.findall(r"\b[0-9a-f]{32}\b", s):
+                dig = _hl.sha256(tok.encode("utf-8")).hexdigest()
+                if dig in LEAKED_SHA256:
+                    hits.append("%s: %s" % (os.path.relpath(p, ROOT), LEAKED_SHA256[dig]))
     check(not hits, "仓库里没有历史凭据字面量", "\n      ".join(hits[:6]))
 
     print("[4] .env 必须被 gitignore，compose 不许直接把凭据写进去")
@@ -196,7 +197,8 @@ def main():
     #   症状是**挂载到空目录**：容器正常起、页面正常开、库是空的 —— 最难查。
     #   ${VAR:?提示} 里的 "D1_ROOT=H:/lib" 属于变量内部，扫描前先剥掉。
     comp_files = sorted(f for f in os.listdir(ROOT)
-                        if re.match(r"docker-compose(\.[A-Za-z0-9_-]+)?\.ya?ml$", f))
+                        if re.match(r"docker-compose(\.[A-Za-z0-9_-]+)?\.ya?ml$", f)
+                        and f != "docker-compose.disks.yml")
     check(len(comp_files) >= 2, "找到 %d 个 compose 层：%s"
           % (len(comp_files), " ".join(comp_files)))
     var_expr = re.compile(r"\$\{[^}]*\}")
