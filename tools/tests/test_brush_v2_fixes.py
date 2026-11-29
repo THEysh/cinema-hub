@@ -216,6 +216,13 @@ def main():
             nv_jp = B.netcheck(force=True)
             check(nv_jp["ok"] and nv_jp["loc"] == "JP" and nv_jp["proxy_suspect"] and nv_jp["guard_active"],
                   f"JP proxy triggers guard_active: {nv_jp}")
+            # Warm cache hit MUST NOT deadlock on _NET_LOCK!
+            nv_cached = B.netcheck(force=False)
+            check(nv_cached["ok"] and nv_cached["loc"] == "JP" and nv_cached["guard_active"],
+                  "netcheck(force=False) warm cache hit returns without deadlock")
+            st_jp = B.status()
+            check(st_jp["net"]["guard_active"] and st_jp["frozen"],
+                  "status() returns live netcheck guard_active without blocking")
             ok_blk, msg_blk = B.add("10002")
             check(not ok_blk and "代理出口" in msg_blk and "154.36.178.154" in msg_blk,
                   f"add() blocked while on proxy: {msg_blk}")

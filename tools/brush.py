@@ -1534,7 +1534,7 @@ def _keep_tick(alive=None):
 
 # ---------------------------------------------------------------- Tracker 出口合规检测（防 TUN/代理白刷）
 _NET_TTL = float(os.environ.get("BRUSH_NETCHECK_TTL", "180"))
-_NET_LOCK = threading.Lock()
+_NET_LOCK = threading.RLock()
 _NET_BUSY = False
 _NET_CACHE = {
     "ok": False,
@@ -1646,8 +1646,11 @@ def netcheck(force=False):
     """检测馒头 Tracker 实际看到的出口 IP / 国家地区。默认带 180 秒缓存。"""
     now = time.time()
     with _NET_LOCK:
-        if not force and _NET_CACHE["checked_at"] and now - _NET_CACHE["checked_at"] < _NET_TTL:
-            return _net_view()
+        cached_ok = bool(
+            not force and _NET_CACHE["checked_at"] and now - _NET_CACHE["checked_at"] < _NET_TTL
+        )
+    if cached_ok:
+        return _net_view()
     targets = _tracker_edge_ips() + ["tracker.m-team.cc"]
     last_err = ""
     hit = None
