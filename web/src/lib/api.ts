@@ -755,6 +755,7 @@ export interface BrushStatusResp {
 export interface BrushCandidate {
   tid: string
   name: string
+  small_descr?: string
   size: number
   size_gb: number
   seeders: number
@@ -764,6 +765,7 @@ export interface BrushCandidate {
   discount?: string
   mode?: string
   score: number
+  strict?: boolean
   why?: string
   fit?: boolean
   in_brush?: boolean
@@ -864,10 +866,15 @@ export const api = {
     apiPost<{ ok: boolean; cat?: string; kind?: string; message?: string; error?: string }>('/api/categories', { cat }),
   brushStatus: () => apiFetch<BrushStatusResp>('/api/brush/status'),
   brushNetcheck: () => apiPost<BrushNetCheck>('/api/brush/netcheck', {}),
-  brushCandidates: (force = false) =>
-    apiFetch<{ rows?: BrushCandidate[]; count?: number; error?: string; retry_after?: number }>(
-      `/api/brush/candidates${force ? '?force=1' : ''}`,
-    ),
+  brushCandidates: (force = false, includeAll = true) => {
+    const sp = new URLSearchParams()
+    if (force) sp.set('force', '1')
+    if (includeAll) sp.set('all', '1')
+    const qs = sp.toString()
+    return apiFetch<{ rows?: BrushCandidate[]; count?: number; strict_count?: number; error?: string; retry_after?: number }>(
+      `/api/brush/candidates${qs ? `?${qs}` : ''}`,
+    )
+  },
   brushConfig: (patch: Record<string, unknown>) =>
     apiPost<{ ok: boolean; changed?: string[]; config?: BrushStatusResp['config']; msg?: string; error?: string }>(
       '/api/brush/config',

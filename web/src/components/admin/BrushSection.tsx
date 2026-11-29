@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Film,
   Flame,
   FolderInput,
   Gauge,
@@ -18,25 +19,37 @@ import {
   HardDrive,
   Info,
   KeyRound,
+  Loader2,
   Pause,
   Play,
   Plus,
   RefreshCw,
   ScrollText,
+  Search,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, type BrushGcResp, type BrushItem } from '@/lib/api'
+import {
+  api,
+  posterUrl,
+  streamMetaBatch,
+  type BrushGcResp,
+  type BrushItem,
+  type MetaItem,
+  type TmdbItem,
+} from '@/lib/api'
 import { cn, fmtBytes, fmtSpeed, qbStateLabel } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { MediaDetailModal } from '@/components/media/MediaDetailModal'
 
 /**
  * Backend speed_hist entries are `[ts, dl_speed, up_speed]`:
@@ -172,11 +185,24 @@ export function BrushSection() {
   const [proxyGuard, setProxyGuard] = useState(true)
 
   // Candidate UI state
+  const [poolScope, setPoolScope] = useState<'all' | 'strict'>('all')
   const [modeFilter, setModeFilter] = useState<'all' | 'normal' | 'adult'>('all')
+  const [candSort, setCandSort] = useState<'score' | 'newest' | 'seeders' | 'size'>('score')
+  const [candSearch, setCandSearch] = useState('')
+  const [candLimit, setCandLimit] = useState(24)
   const [onlyFit, setOnlyFit] = useState(false)
   const [showInBrush, setShowInBrush] = useState(false)
   const [addingTid, setAddingTid] = useState<string | null>(null)
   const [optimisticTids, setOptimisticTids] = useState<Record<string, true>>({})
+
+  // TMDB recognition cache for both Active Brush items & Free Candidate Pool
+  const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
+  const [metaLoading, setMetaLoading] = useState(false)
+  const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
+  const metaFetchedRef = useRef<Set<string>>(new Set())
+  const metaInFlightRef = useRef(false)
+  const metaAbortRef = useRef<AbortController | null>(null)
+  const candSentinelRef = useRef<HTMLDivElement | null>(null)
 
   // Inline Keep (category picker) popover state
   const [keepTargetHash, setKeepTargetHash] = useState<string | null>(null)
@@ -210,7 +236,7 @@ export function BrushSection() {
 
   const candQ = useQuery({
     queryKey: ['brush-candidates'],
-    queryFn: () => api.brushCandidates(false),
+    queryFn: () => api.brushCandidates(false, true),
     staleTime: 60_000,
     retry: false,
   })
@@ -497,22 +523,130 @@ export function BrushSection() {
     return totalFreeBytes > 0 ? (totalFreeBytes * ratio) / 1024 ** 3 : 0
   }, [totalFreeBytes, quotaRatio])
 
-  // Filtered candidate rows
-  const { visibleRows, hiddenInBrushCount } = useMemo(() => {
+  // Filtered & sorted candidate rows
+  const { visibleRows, hiddenInBrushCount, strictCount } = useMemo(() => {
     let hidden = 0
+    let strictCnt = 0
+    const kw = candSearch.trim().toLowerCase()
     const out = []
     for (const c of rawRows) {
+      if (c.strict !== false) strictCnt++
       const already = Boolean(c.in_brush) || activeTidSet.has(String(c.tid))
       if (already) {
         hidden++
         if (!showInBrush) continue
       }
+      if (poolScope === 'strict' && c.strict === false) continue
       if (modeFilter !== 'all' && (c.mode || 'normal') !== modeFilter) continue
       if (onlyFit && c.fit === false) continue
+      if (kw) {
+        const hitName = (c.name || '').toLowerCase().includes(kw)
+        const hitDescr = (c.small_descr || '').toLowerCase().includes(kw)
+        const hitTmdb = (metaMap[c.name]?.title || '').toLowerCase().includes(kw)
+        if (!hitName && !hitDescr && !hitTmdb) continue
+      }
       out.push({ ...c, _inBrush: already })
     }
-    return { visibleRows: out, hiddenInBrushCount: hidden }
-  }, [rawRows, activeTidSet, showInBrush, modeFilter, onlyFit])
+    out.sort((a, b) => {
+      if (candSort === 'newest') return (a.age_h ?? 9999) - (b.age_h ?? 9999)
+      if (candSort === 'seeders') return (b.seeders || 0) - (a.seeders || 0)
+      if (candSort === 'size') return (b.size || 0) - (a.size || 0)
+      // Default: strict brush picks first, then highest score
+      const ds = (b.strict !== false ? 1 : 0) - (a.strict !== false ? 1 : 0)
+      if (ds !== 0) return ds
+      return (b.score || 0) - (a.score || 0) || (b.seeders || 0) - (a.seeders || 0)
+    })
+    return { visibleRows: out, hiddenInBrushCount: hidden, strictCount: strictCnt }
+  }, [rawRows, activeTidSet, showInBrush, poolScope, modeFilter, onlyFit, candSearch, candSort, metaMap])
+
+  // Reset pagination when filters/sort change
+  useEffect(() => {
+    setCandLimit(24)
+  }, [poolScope, modeFilter, onlyFit, candSort, candSearch])
+
+  const displayedCandidates = useMemo(() => visibleRows.slice(0, candLimit), [visibleRows, candLimit])
+
+  // Auto-load next 24 candidates on scroll
+  useEffect(() => {
+    const el = candSentinelRef.current
+    if (!el || candLimit >= visibleRows.length) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setCandLimit((n) => Math.min(visibleRows.length, n + 24))
+        }
+      },
+      { rootMargin: '300px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [candLimit, visibleRows.length])
+
+  // Stream TMDB recognition for non-adult active items + currently displayed candidates (batch 20)
+  const [metaTick, setMetaTick] = useState(0)
+  const openTmdbDetail = useCallback((meta: MetaItem) => {
+    if (!meta.tmdb_id) return
+    setDetailTmdb({
+      id: meta.tmdb_id,
+      kind: meta.kind || 'movie',
+      title: meta.title || '',
+      year: meta.year,
+      poster: meta.poster,
+      vote: meta.vote,
+      overview: meta.overview,
+      in_lib: meta.in_lib,
+    })
+  }, [])
+
+  useEffect(() => {
+    if (metaInFlightRef.current) return
+    const pending: string[] = []
+    const seen = new Set<string>()
+    const pushTitle = (name?: string, mode?: string) => {
+      if (!name || mode === 'adult') return
+      if (seen.has(name) || metaFetchedRef.current.has(name)) return
+      seen.add(name)
+      pending.push(name)
+    }
+    for (const it of items) {
+      pushTitle(it.name, it.mode)
+      if (pending.length >= 20) break
+    }
+    if (pending.length < 20) {
+      for (const c of displayedCandidates) {
+        pushTitle(c.name, c.mode)
+        if (pending.length >= 20) break
+      }
+    }
+    if (!pending.length) return
+    for (const t of pending) metaFetchedRef.current.add(t)
+
+    metaInFlightRef.current = true
+    setMetaLoading(true)
+    const ac = new AbortController()
+    metaAbortRef.current = ac
+    streamMetaBatch(
+      pending,
+      (title, meta) => {
+        setMetaMap((prev) => ({ ...prev, [title]: meta }))
+      },
+      ac.signal,
+    )
+      .catch(() => {})
+      .finally(() => {
+        metaInFlightRef.current = false
+        setMetaLoading(false)
+        // Trigger next batch if more displayed titles remain unfetched
+        setMetaTick((n) => n + 1)
+      })
+  }, [items, displayedCandidates, metaTick])
+
+  useEffect(
+    () => () => {
+      if (metaAbortRef.current) metaAbortRef.current.abort()
+    },
+    [],
+  )
 
   const applyLimits = () => {
     const dl = dlLim.trim() === '' ? 0 : Math.max(0, Number(dlLim) || 0)
@@ -1414,67 +1548,110 @@ export function BrushSection() {
               const pct = clampPct(it.progress)
               const pickingKeep = keepTargetHash === it.hash
               const freeLeft = it.free_left_h
+              const meta = it.mode !== 'adult' ? metaMap[it.name] : undefined
               return (
                 <div
                   key={it.hash}
                   className="rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4 space-y-2.5"
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {renderActiveBadge(it)}
-                        <Badge variant="muted">{it.mode === 'adult' ? '成人区' : '综合区'}</Badge>
-                        <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
-                        {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
-                        {freeLeft != null && (
-                          <span
-                            className={cn(
-                              'tnum text-[11px] font-medium',
-                              freeLeft <= 0 ? 'text-red-400' : freeLeft < 2 ? 'text-amber-300' : 'text-amber-200/80',
-                            )}
-                          >
-                            {freeLeft <= 0 ? '免费期已结束' : `免费剩 ${freeLeft.toFixed(1)}h`}
-                          </span>
-                        )}
-                      </div>
-
-                      <p className="text-sm font-medium text-slate-100 break-all">{it.name}</p>
-
-                      {/* Visual progress bar */}
-                      <div className="flex items-center gap-2.5">
-                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                          <div
-                            className={cn(
-                              'h-full rounded-full transition-all',
-                              it.hold === 'free_over'
-                                ? 'bg-red-400'
-                                : it.paused
-                                  ? 'bg-amber-400'
-                                  : pct >= 99.9
-                                    ? 'bg-emerald-400'
-                                    : 'bg-blue-400',
-                            )}
-                            style={{ width: `${pct}%` }}
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      {meta?.poster && (
+                        <button
+                          type="button"
+                          onClick={() => openTmdbDetail(meta)}
+                          className="h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0B0E16] shadow cursor-pointer"
+                          title="查看 TMDB 详情，判断是否值得保留入库"
+                        >
+                          <img
+                            src={posterUrl(meta.poster, 'w185')}
+                            alt={meta.title}
+                            className="h-full w-full object-cover"
                           />
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {renderActiveBadge(it)}
+                          <Badge variant="muted">{it.mode === 'adult' ? '成人区' : '综合区'}</Badge>
+                          <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
+                          {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
+                          {freeLeft != null && (
+                            <span
+                              className={cn(
+                                'tnum text-[11px] font-medium',
+                                freeLeft <= 0 ? 'text-red-400' : freeLeft < 2 ? 'text-amber-300' : 'text-amber-200/80',
+                              )}
+                            >
+                              {freeLeft <= 0 ? '免费期已结束' : `免费剩 ${freeLeft.toFixed(1)}h`}
+                            </span>
+                          )}
                         </div>
-                        <span className="tnum w-12 text-right text-xs font-semibold text-slate-200">
-                          {pct.toFixed(1)}%
-                        </span>
-                      </div>
 
-                      <div className="tnum flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-slate-400">
-                        <span>{fmtBytes(it.size)}</span>
-                        <span className="text-emerald-400">
-                          ↑ {fmtBytes(it.uploaded)}
-                          {it.upspeed ? ` (${fmtSpeed(it.upspeed)})` : ''}
-                        </span>
-                        <span>分享率 {Number(it.ratio || 0).toFixed(2)}</span>
-                        {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
-                        {pct >= 99.9 && (
-                          <span className="text-slate-400">
-                            已做种 {Number(it.seeding_h || 0).toFixed(1)}h / {it.keep_hours ?? 24}h
-                          </span>
+                        {meta?.title && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => openTmdbDetail(meta)}
+                              className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
+                            >
+                              <Film className="h-3 w-3 text-indigo-400" />
+                              <span className="font-medium">
+                                {meta.title}
+                                {meta.year ? ` (${meta.year})` : ''}
+                              </span>
+                            </button>
+                            {meta.vote ? (
+                              <span className="tnum inline-flex items-center gap-0.5 font-semibold text-amber-300">
+                                <Star className="h-3 w-3 fill-amber-400" />
+                                {Number(meta.vote).toFixed(1)}
+                              </span>
+                            ) : null}
+                            {meta.in_lib && <Badge variant="ok">已在片库</Badge>}
+                          </div>
                         )}
+
+                        <p className="text-sm font-medium text-slate-100 break-all">{it.name}</p>
+                        {meta?.overview && (
+                          <p className="line-clamp-1 text-xs text-slate-400">{meta.overview}</p>
+                        )}
+
+                        {/* Visual progress bar */}
+                        <div className="flex items-center gap-2.5">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
+                            <div
+                              className={cn(
+                                'h-full rounded-full transition-all',
+                                it.hold === 'free_over'
+                                  ? 'bg-red-400'
+                                  : it.paused
+                                    ? 'bg-amber-400'
+                                    : pct >= 99.9
+                                      ? 'bg-emerald-400'
+                                      : 'bg-blue-400',
+                              )}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="tnum w-12 text-right text-xs font-semibold text-slate-200">
+                            {pct.toFixed(1)}%
+                          </span>
+                        </div>
+
+                        <div className="tnum flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-slate-400">
+                          <span>{fmtBytes(it.size)}</span>
+                          <span className="text-emerald-400">
+                            ↑ {fmtBytes(it.uploaded)}
+                            {it.upspeed ? ` (${fmtSpeed(it.upspeed)})` : ''}
+                          </span>
+                          <span>分享率 {Number(it.ratio || 0).toFixed(2)}</span>
+                          {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
+                          {pct >= 99.9 && (
+                            <span className="text-slate-400">
+                              已做种 {Number(it.seeding_h || 0).toFixed(1)}h / {it.keep_hours ?? 24}h
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -1595,8 +1772,14 @@ export function BrushSection() {
       <section className="space-y-3">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold text-white">免费候选池 ({visibleRows.length})</h3>
+              {metaLoading && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-indigo-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  TMDB 识别中…
+                </span>
+              )}
               {hiddenInBrushCount > 0 && (
                 <button
                   type="button"
@@ -1608,14 +1791,38 @@ export function BrushSection() {
               )}
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              按「首发新鲜度 × 供需比 × 体积收益」排序；点击加入后会立即移入上方「正在刷流」
+              自动识别 TMDB 海报与评分（成人区跳过），优先展示高收益刷流种，同时也展示更多免费好片方便直接挑片观看
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* Scope toggle: All Free vs Strict High-Yield Brush */}
+            <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setPoolScope('all')}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                  poolScope === 'all' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200',
+                )}
+              >
+                全部免费 ({rawRows.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPoolScope('strict')}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                  poolScope === 'strict' ? 'bg-amber-500/80 text-white' : 'text-slate-400 hover:text-slate-200',
+                )}
+              >
+                刷流优选 ({strictCount})
+              </button>
+            </div>
+
             {(
               [
-                { id: 'all', label: '全部' },
+                { id: 'all', label: '全部分区' },
                 { id: 'normal', label: '综合' },
                 { id: 'adult', label: '成人' },
               ] as const
@@ -1634,6 +1841,7 @@ export function BrushSection() {
                 {f.label}
               </button>
             ))}
+
             <button
               type="button"
               onClick={() => setOnlyFit((v) => !v)}
@@ -1644,13 +1852,46 @@ export function BrushSection() {
                   : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
               )}
             >
-              仅看配额放得下
+              仅看放得下
             </button>
+
+            <select
+              value={candSort}
+              onChange={(e) => setCandSort(e.target.value as typeof candSort)}
+              className="h-7 rounded-lg border border-white/[0.08] bg-[#111520] px-2 text-xs text-slate-200 outline-none focus:border-blue-500/60"
+            >
+              <option value="score">刷流优选</option>
+              <option value="newest">最新发布</option>
+              <option value="seeders">做种最多</option>
+              <option value="size">体积最大</option>
+            </select>
+
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+              <Input
+                value={candSearch}
+                onChange={(e) => setCandSearch(e.target.value)}
+                placeholder="筛选免费片名…"
+                className="h-7 w-32 sm:w-40 pl-7 pr-6 text-xs rounded-lg"
+              />
+              {candSearch && (
+                <button
+                  type="button"
+                  onClick={() => setCandSearch('')}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
             <Button
               size="xs"
               variant="secondary"
               disabled={candQ.isFetching}
-              onClick={() => qc.fetchQuery({ queryKey: ['brush-candidates'], queryFn: () => api.brushCandidates(true) })}
+              onClick={() =>
+                qc.fetchQuery({ queryKey: ['brush-candidates'], queryFn: () => api.brushCandidates(true, true) })
+              }
             >
               <RefreshCw className={cn('h-3.5 w-3.5', candQ.isFetching && 'animate-spin')} />
               刷新候选
@@ -1669,14 +1910,15 @@ export function BrushSection() {
           </div>
         ) : visibleRows.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-white/[0.08] py-8 text-center text-xs text-slate-500">
-            {rawRows.length > 0 ? '符合当前筛选条件的候选已全部加入刷流' : '暂无符合策略条件的免费候选种'}
+            {rawRows.length > 0 ? '没有符合当前筛选条件的免费候选种' : '暂无符合策略条件的免费候选种'}
           </div>
         ) : (
           <div className="space-y-2">
-            {visibleRows.map((c) => {
+            {displayedCandidates.map((c) => {
               const isAdding = addingTid === c.tid
               const already = c._inBrush
               const noRoom = !already && c.fit === false
+              const meta = c.mode !== 'adult' ? metaMap[c.name] : undefined
               return (
                 <div
                   key={c.tid}
@@ -1689,30 +1931,81 @@ export function BrushSection() {
                         : 'border-white/[0.07] bg-[#111520]/85 hover:border-white/[0.14]',
                   )}
                 >
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant={c.score >= 2 ? 'ok' : c.score >= 1 ? 'primary' : 'muted'} className="tnum">
-                        评分 {c.score.toFixed(1)}
-                      </Badge>
-                      {c.discount && <Badge variant="warn">{c.discount}</Badge>}
-                      <Badge variant="muted">{c.mode === 'adult' ? '成人' : '综合'}</Badge>
-                      <Badge variant="muted" className="tnum">
-                        {c.size_gb.toFixed(1)} GB
-                      </Badge>
-                      <span className="tnum text-xs text-emerald-400">做种 {c.seeders}</span>
-                      <span className="tnum text-xs text-blue-300">下载 {c.leechers}</span>
-                      {c.age_h != null && <span className="tnum text-xs text-slate-400">发布 {c.age_h.toFixed(1)}h</span>}
-                      {c.free_left_h != null && (
-                        <span className="tnum text-xs text-amber-300">免费剩 {c.free_left_h.toFixed(1)}h</span>
-                      )}
-                      {c.why && c.why !== '常规' && <Badge variant="primary">{c.why}</Badge>}
-                    </div>
-                    <p className="text-sm font-medium text-slate-100 break-all">{c.name}</p>
-                    {noRoom && c.quota_left_gb != null && (
-                      <p className="tnum text-[11px] text-amber-300/90">
-                        配额不足：当前仅剩约 {c.quota_left_gb.toFixed(1)} GB（可在顶部「策略」调大配额占比，或先放弃旧种）
-                      </p>
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    {meta?.poster && (
+                      <button
+                        type="button"
+                        onClick={() => openTmdbDetail(meta)}
+                        className="h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0B0E16] shadow cursor-pointer"
+                        title="查看 TMDB 详情"
+                      >
+                        <img
+                          src={posterUrl(meta.poster, 'w185')}
+                          alt={meta.title}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
                     )}
+
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {c.strict !== false ? (
+                          <Badge variant={c.score >= 2 ? 'ok' : 'primary'} className="tnum">
+                            刷流优选 {c.score.toFixed(1)}
+                          </Badge>
+                        ) : (
+                          <Badge variant="muted" className="tnum">
+                            评分 {c.score.toFixed(1)}
+                          </Badge>
+                        )}
+                        {c.discount && <Badge variant="warn">{c.discount}</Badge>}
+                        <Badge variant="muted">{c.mode === 'adult' ? '成人' : '综合'}</Badge>
+                        <Badge variant="muted" className="tnum">
+                          {c.size_gb.toFixed(1)} GB
+                        </Badge>
+                        <span className="tnum text-xs text-emerald-400">做种 {c.seeders}</span>
+                        <span className="tnum text-xs text-blue-300">下载 {c.leechers}</span>
+                        {c.age_h != null && <span className="tnum text-xs text-slate-400">发布 {c.age_h.toFixed(1)}h</span>}
+                        {c.free_left_h != null && (
+                          <span className="tnum text-xs text-amber-300">免费剩 {c.free_left_h.toFixed(1)}h</span>
+                        )}
+                        {c.why && c.why !== '常规' && c.why !== '免费影视' && <Badge variant="primary">{c.why}</Badge>}
+                      </div>
+
+                      {meta?.title && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => openTmdbDetail(meta)}
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
+                          >
+                            <Film className="h-3 w-3 text-indigo-400" />
+                            <span className="font-medium">
+                              {meta.title}
+                              {meta.year ? ` (${meta.year})` : ''}
+                            </span>
+                          </button>
+                          {meta.vote ? (
+                            <span className="tnum inline-flex items-center gap-0.5 font-semibold text-amber-300">
+                              <Star className="h-3 w-3 fill-amber-400" />
+                              {Number(meta.vote).toFixed(1)}
+                            </span>
+                          ) : null}
+                          {meta.in_lib && <Badge variant="ok">已在片库</Badge>}
+                        </div>
+                      )}
+
+                      <p className="text-sm font-medium text-slate-100 break-all">{c.name}</p>
+                      {(meta?.overview || c.small_descr) && (
+                        <p className="line-clamp-1 text-xs text-slate-400">{meta?.overview || c.small_descr}</p>
+                      )}
+                      {noRoom && c.quota_left_gb != null && (
+                        <p className="tnum text-[11px] text-amber-300/90">
+                          配额不足：当前仅剩约 {c.quota_left_gb.toFixed(1)} GB（可在顶部「策略」调大配额占比，或先放弃旧种）
+                        </p>
+                      )}
+                    </div>
                   </div>
 
                   {already ? (
@@ -1747,6 +2040,19 @@ export function BrushSection() {
                 </div>
               )
             })}
+
+            {/* Scroll Sentinel + Fallback Load More */}
+            {candLimit < visibleRows.length && (
+              <div ref={candSentinelRef} className="flex items-center justify-center pt-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setCandLimit((n) => Math.min(visibleRows.length, n + 24))}
+                >
+                  展开更多免费候选（已显示 {displayedCandidates.length} / {visibleRows.length}）
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1774,6 +2080,8 @@ export function BrushSection() {
           )}
         </section>
       )}
+      {/* TMDB Detail Modal (same experience as SearchPage!) */}
+      <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
     </div>
   )
 }

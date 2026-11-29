@@ -100,9 +100,12 @@ export function SearchPage() {
   const [elapsed, setElapsed] = useState<number | null>(null)
   const [showCovGrid, setShowCovGrid] = useState(true)
 
-  // TMDB auto-recognition cache (title -> MetaItem)
+  // TMDB auto-recognition cache (title -> MetaItem) + infinite-scroll progressive quota
   const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
   const [metaLoading, setMetaLoading] = useState(false)
+  const [tmdbQuota, setTmdbQuota] = useState(20)
+  const [renderLimit, setRenderLimit] = useState(40)
+  const [metaTick, setMetaTick] = useState(0)
   const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
 
   // Filters, sort, grouping & multi-select
@@ -143,6 +146,9 @@ export function SearchPage() {
   const esRef = useRef<EventSource | null>(null)
   const metaAbortRef = useRef<AbortController | null>(null)
   const metaFetchedRef = useRef<Set<string>>(new Set())
+  const metaInFlightRef = useRef(false)
+  const metaSentinelRef = useRef<HTMLDivElement | null>(null)
+  const listSentinelRef = useRef<HTMLDivElement | null>(null)
 
   const sourcesQ = useQuery({
     queryKey: ['sources'],
@@ -165,10 +171,13 @@ export function SearchPage() {
       stopStream()
       if (metaAbortRef.current) metaAbortRef.current.abort()
       metaFetchedRef.current.clear()
+      metaInFlightRef.current = false
 
       setActiveQ(q)
       setRows([])
       setMetaMap({})
+      setTmdbQuota(20)
+      setRenderLimit(40)
       setSrcState({})
       setResolved(null)
       setWantRng(null)
@@ -389,15 +398,36 @@ export function SearchPage() {
     })
   }, [visibleRows, wantRng])
 
-  // Auto TMDB recognition for visible items & representative rows of each ShowGroup!
+  // Reset progressive quota & render window when filters or sort change
   useEffect(() => {
-    if (!renderUnits.length) return
+    setTmdbQuota(20)
+    setRenderLimit(40)
+  }, [fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
+
+  // Total recognizable (non-adult) units in current filtered list
+  const recognizableTotal = useMemo(() => {
+    let n = 0
+    for (const u of renderUnits) {
+      const rep = u.t === 'grp' ? u.rows[0] : u.r
+      if (rep && !rep.adult && rep.title) n++
+    }
+    return n
+  }, [renderUnits])
+
+  // Progressive TMDB recognition: recognizes up to `tmdbQuota` units in batches of 20.
+  // Scrolling past the boundary automatically increments `tmdbQuota` by +20!
+  useEffect(() => {
+    if (!renderUnits.length || metaInFlightRef.current) return
     const timer = window.setTimeout(() => {
+      if (metaInFlightRef.current) return
       const titles: string[] = []
       const seen = new Set<string>()
+      let scannedRecog = 0
       for (const u of renderUnits) {
         const rep = u.t === 'grp' ? u.rows[0] : u.r
         if (!rep || rep.adult || !rep.title) continue
+        scannedRecog++
+        if (scannedRecog > tmdbQuota) break
         if (!seen.has(rep.title) && !metaFetchedRef.current.has(rep.title)) {
           seen.add(rep.title)
           titles.push(rep.title)
@@ -407,6 +437,7 @@ export function SearchPage() {
       if (!titles.length) return
       for (const t of titles) metaFetchedRef.current.add(t)
 
+      metaInFlightRef.current = true
       const ac = new AbortController()
       metaAbortRef.current = ac
       setMetaLoading(true)
@@ -418,10 +449,46 @@ export function SearchPage() {
         ac.signal,
       )
         .catch(() => {})
-        .finally(() => setMetaLoading(false))
-    }, streaming ? 900 : 120)
+        .finally(() => {
+          metaInFlightRef.current = false
+          setMetaLoading(false)
+          setMetaTick((n) => n + 1)
+        })
+    }, streaming ? 700 : 100)
     return () => window.clearTimeout(timer)
-  }, [renderUnits, streaming])
+  }, [renderUnits, streaming, tmdbQuota, metaTick])
+
+  // IntersectionObserver #1: auto-advance TMDB recognition quota (+20) as user scrolls down
+  useEffect(() => {
+    const el = metaSentinelRef.current
+    if (!el || tmdbQuota >= recognizableTotal) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setTmdbQuota((q) => Math.min(recognizableTotal, q + 20))
+        }
+      },
+      { rootMargin: '420px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [tmdbQuota, recognizableTotal])
+
+  // IntersectionObserver #2: auto-expand rendered DOM window (+40) as user scrolls toward bottom
+  useEffect(() => {
+    const el = listSentinelRef.current
+    if (!el || renderLimit >= renderUnits.length) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderLimit((n) => Math.min(renderUnits.length, n + 40))
+        }
+      },
+      { rootMargin: '360px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [renderLimit, renderUnits.length])
 
   const toggleSource = (id: string) => {
     const allIds = (sourcesQ.data?.items || []).map((x) => x.id)
@@ -973,9 +1040,40 @@ export function SearchPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {renderUnits.slice(0, 150).map((unit, idx) => {
+          {renderUnits.slice(0, renderLimit).map((unit, idx) => {
+            const showMetaSentinel =
+              tmdbQuota < recognizableTotal && idx === Math.min(renderLimit - 1, Math.max(0, tmdbQuota - 3))
+            const sentinelNode = showMetaSentinel ? (
+              <div
+                ref={metaSentinelRef}
+                className="flex items-center justify-between gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2 text-xs text-indigo-200"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {metaLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                  )}
+                  已识别前 {Math.min(tmdbQuota, recognizableTotal)} / {recognizableTotal} 条 TMDB 封面与简介，向下滚动自动加载更多
+                </span>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={metaLoading}
+                  onClick={() => setTmdbQuota((q) => Math.min(recognizableTotal, q + 20))}
+                >
+                  立即加载下 20 条
+                </Button>
+              </div>
+            ) : null
+
             if (unit.t === 'one') {
-              return renderRowCard(unit.r, idx)
+              return (
+                <div key={`wrap-${unit.r.url || unit.r.title}-${idx}`} className="space-y-3">
+                  {renderRowCard(unit.r, idx)}
+                  {sentinelNode}
+                </div>
+              )
             }
             const g = unit
             const isOpen = !!openGroups[g.key]
@@ -993,8 +1091,8 @@ export function SearchPage() {
                 : g.rows
 
             return (
+              <div key={g.key} className="space-y-3">
               <div
-                key={g.key}
                 className="overflow-hidden rounded-2xl border border-white/[0.09] bg-[#111520]/90 transition-colors hover:border-white/[0.15]"
               >
                 {/* Show Group Header (with TMDB mini poster) */}
@@ -1146,8 +1244,23 @@ export function SearchPage() {
                   </div>
                 )}
               </div>
+              {sentinelNode}
+              </div>
             )
           })}
+
+          {/* Bottom scroll sentinel for progressive list expansion */}
+          {renderLimit < renderUnits.length && (
+            <div ref={listSentinelRef} className="flex items-center justify-center pt-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setRenderLimit((n) => Math.min(renderUnits.length, n + 40))}
+              >
+                展开更多搜索结果（已显示 {Math.min(renderLimit, renderUnits.length)} / {renderUnits.length}）
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

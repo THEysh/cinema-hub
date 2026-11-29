@@ -9567,20 +9567,19 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/brush/candidates":
             # 候选池：默认复用 brush 内部的 60 秒缓存（切页秒开），只有显式带 ?force=1
-            # （用户手动点「刷新」）才跳过打分缓存重算。
+            # （用户手动点「刷新」）才跳过打分缓存重算；带 ?all=1 时保留同批缓存里的全部免费种。
             try:
                 _force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                rows = brush.candidates(force=_force)
+                _all = (qs.get("all") or [""])[0] in ("1", "true", "yes")
+                rows = brush.candidates(force=_force, include_all=_all)
                 left, level = mteam_throttle_state()
-                # ★ brush.candidates 把限流吞在 _MODE_ERR 里（它不能因为一个模式失败就
-                #   不返回别的模式的行），所以这里要自己判断。判据是「限流中且一条都没有」：
-                #   有旧候选就照常给页面，没东西可给才回 429 让前端说「等一会儿」。
                 if left > 0 and not rows:
                     self._json({"rows": [], "error": "馒头限流中",
                                 "retry_after": int(round(left)),
                                 "level": level}, 429)
                     return
-                self._json({"rows": rows, "count": len(rows)})
+                strict_cnt = sum(1 for r in rows if r.get("strict", True))
+                self._json({"rows": rows, "count": len(rows), "strict_count": strict_cnt})
             except MteamThrottled as exc:
                 left, level = mteam_throttle_state()
                 self._json({"rows": [], "error": str(exc),

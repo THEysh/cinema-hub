@@ -111,6 +111,7 @@ def main():
                 {
                     "id": "10001",
                     "name": "Alpha.Movie",
+                    "smallDescr": "阿尔法电影 4K 中字",
                     "size": str(20 * 1024 ** 3),
                     "createdDate": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 1800)),
                     "status": {
@@ -123,6 +124,7 @@ def main():
                 {
                     "id": "10002",
                     "name": "Beta.Movie",
+                    "smallDescr": "贝塔电影 2x免费",
                     "size": str(25 * 1024 ** 3),
                     "createdDate": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 1200)),
                     "status": {
@@ -132,6 +134,19 @@ def main():
                         "discountEndTime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now + 24 * 3600)),
                     },
                 },
+                {
+                    "id": "10003",
+                    "name": "Small.Great.Free.Movie.2025.1080p",
+                    "smallDescr": "高分免费电影 1080p",
+                    "size": str(5 * 1024 ** 3),
+                    "createdDate": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 30 * 3600)),
+                    "status": {
+                        "seeders": "45",
+                        "leechers": "6",
+                        "discount": "FREE",
+                        "discountEndTime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now + 48 * 3600)),
+                    },
+                },
             ]
 
         def fake_torrent(tid):
@@ -139,9 +154,14 @@ def main():
 
         B.configure(fqb, fake_search, fake_torrent, throttle=lambda: (42.0, 2))
 
-        print("[1] candidates() in_brush annotation + cache-hit refresh")
+        print("[1] candidates() strict vs include_all + in_brush annotation + cache-hit refresh")
         cands = B.candidates(force=True)
-        check(len(cands) == 2, f"got 2 candidates ({len(cands)})")
+        check(len(cands) == 2, f"strict mode returns 2 high-yield candidates ({len(cands)})")
+        cands_all = B.candidates(force=False, include_all=True)
+        check(len(cands_all) == 3, f"include_all mode includes 5GB free movie too ({len(cands_all)})")
+        by_all = {c["tid"]: c for c in cands_all}
+        check(by_all["10003"].get("strict") is False and by_all["10003"].get("small_descr") == "高分免费电影 1080p",
+              "relaxed free item has strict=False and small_descr")
         check(all(c.get("in_brush") is False for c in cands), "none in_brush initially")
 
         B._state["items"][h1] = {
@@ -202,6 +222,11 @@ def main():
         check("api.brushKeep(hash, cat)" in tsx, "keep sends chosen category")
         check("api.brushGc(true)" in tsx and "api.brushGc(false)" in tsx, "gc supports preview + confirm cleanup")
         check("api.brushNetcheck" in tsx and "v2rayN" in tsx, "UI integrates netcheck and v2rayN split-tunnel guide")
+        check("streamMetaBatch" in tsx and "MediaDetailModal" in tsx and "poolScope" in tsx,
+              "BrushSection integrates TMDB recognition, MediaDetailModal, and all/strict pool scope")
+        search_tsx = open(os.path.join(ROOT, "web", "src", "pages", "SearchPage.tsx"), encoding="utf-8").read()
+        check("tmdbQuota" in search_tsx and "metaSentinelRef" in search_tsx and "IntersectionObserver" in search_tsx,
+              "SearchPage supports scroll-driven infinite TMDB recognition")
 
         print("[5] Proxy egress guard (netcheck + auto-pause/block + recovery)")
         orig_probe = B._probe_cf_trace

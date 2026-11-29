@@ -552,6 +552,7 @@ def _score(row, now):
     return {
         "tid": str(row.get("id") or ""),
         "name": (row.get("name") or "").strip(),
+        "small_descr": str(row.get("smallDescr") or row.get("small_descr") or "").strip(),
         "size": size,
         "size_gb": round(size_gb, 1),
         "seeders": seeders,
@@ -561,12 +562,60 @@ def _score(row, now):
         "discount": discount,
         "mode": row.get("_mode") or "normal",
         "score": round(fresh * supply * vf * multi, 2),
+        "strict": True,
         "why": ("首发窗口" if age_h < 2 and seeders < 10 else
                 "供需失衡" if supply > 1.5 else "常规"),
     }
 
 
+def _score_relaxed(row, now):
+    """宽松评分：把站方返回的免费种（即便体积小/发布较久/等种少）都保留给用户挑片观看。
+
+    不改变自动刷流引擎 `_auto_fill()` 的严格门槛（`_score`），只用于候选池「全部免费种」浏览模式，
+    且直接复用 `_MODE_CACHE`，零额外站方请求。
+    """
+    st = row.get("status") or {}
+    try:
+        size = int(row.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 200 * 1024 * 1024:
+        return None
+    size_gb = size / 1024.0 ** 3
+    seeders = int(st.get("seeders") or 0)
+    leechers = int(st.get("leechers") or 0)
+    if seeders <= 0:
+        return None
+    created = _parse_dt(row.get("createdDate") or st.get("createdDate"))
+    age_h = max(0.0, (now - created).total_seconds() / 3600.0) if created else 0.0
+    end = _parse_dt(st.get("discountEndTime"))
+    left_h = (end - now).total_seconds() / 3600.0 if end else 999.0
+    if left_h < 0.5:
+        return None
+    discount = str(st.get("discount") or "FREE")
+    fresh = math.exp(-age_h / 24.0)
+    supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
+    multi = 1.5 if "2X" in discount else 1.0
+    return {
+        "tid": str(row.get("id") or ""),
+        "name": (row.get("name") or "").strip(),
+        "small_descr": str(row.get("smallDescr") or row.get("small_descr") or "").strip(),
+        "size": size,
+        "size_gb": round(size_gb, 1),
+        "seeders": seeders,
+        "leechers": leechers,
+        "age_h": round(age_h, 1),
+        "free_left_h": round(left_h, 1) if left_h < 900 else None,
+        "discount": discount,
+        "mode": row.get("_mode") or "normal",
+        "score": round(fresh * supply * multi, 2),
+        "strict": False,
+        "why": ("2×免费" if "2X" in discount else "免费影视"),
+    }
+
+
 _LAST_CAND = {"ts": 0.0, "rows": []}
+_LAST_CAND_ALL = {"ts": 0.0, "rows": []}
 # 按模式缓存：馒头对同一 IP 有频率限制（实测触发后本地要静默 120 秒，
 # 而且会连带影响「搜索」页），所以**每个模式的一次真实请求必须按 api_gap_sec
 # 摊开**。前端 60~90 秒轮一次页面、每次都会打这个函数，如果每次都转成
@@ -697,15 +746,20 @@ def _decorate_candidates(rows):
     return out
 
 
-def candidates(force=False):
+def candidates(force=False, include_all=False):
     """拉最新免费种并打分排序（综合/成人两个分区**轮流**真查）。
 
     force 只绕过「打分结果」的 60 秒缓存，**不绕过按模式的请求缓存** ——
     手动刷新按钮连点几下不该把站方限速打出来。
+
+    include_all=False（默认）：仅返回通过严格刷流策略的高收益种（供 `_auto_fill` 使用）。
+    include_all=True：额外保留同一批缓存里的全部活跃免费种（`strict=False`），方便用户挑免费好片观看，
+    零额外站方请求。
     """
     now = time.time()
-    if not force and _LAST_CAND["rows"] and now - _LAST_CAND["ts"] < 60:
-        return _decorate_candidates(_LAST_CAND["rows"])
+    cache_slot = _LAST_CAND_ALL if include_all else _LAST_CAND
+    if not force and cache_slot["rows"] and now - cache_slot["ts"] < 60:
+        return _decorate_candidates(cache_slot["rows"])
     if not _search:
         return []
     ttl = max(60, int(_cfg["api_gap_sec"]))
@@ -726,26 +780,37 @@ def candidates(force=False):
                 r["_mode"] = mode
                 rows.append(r)
     ts = datetime.now()
-    seen, out = set(), []
+    seen_strict, strict_out = set(), []
+    seen_all, all_out = set(), []
     for r in rows:
         s = _score(r, ts)
-        if not s or not s["tid"] or not s["name"]:
-            continue
-        if s["tid"] in seen:
-            continue
-        seen.add(s["tid"])
-        out.append(s)
-    out = _decorate_candidates(out)
+        if s and s["tid"] and s["name"]:
+            if s["tid"] not in seen_strict:
+                seen_strict.add(s["tid"])
+                strict_out.append(s)
+            if s["tid"] not in seen_all:
+                seen_all.add(s["tid"])
+                all_out.append(s)
+        elif include_all or True:
+            sr = _score_relaxed(r, ts)
+            if sr and sr["tid"] and sr["name"] and sr["tid"] not in seen_all:
+                seen_all.add(sr["tid"])
+                all_out.append(sr)
 
-    out.sort(key=lambda x: -x["score"])
+    strict_out = _decorate_candidates(strict_out)
+    strict_out.sort(key=lambda x: -x["score"])
+    all_out = _decorate_candidates(all_out)
+    all_out.sort(key=lambda x: (not x.get("strict"), -x["score"], -x.get("seeders", 0)))
+
     # ★ 别把「qB 没响应」这种跨轮的错抹掉：以前这里无条件写分模式错误文本，
     #   而它通常是空串 —— 于是 clean() 刚写上的「qB 没响应」被同一轮的
     #   候选刷新抹成 ""，页面上又只剩「活跃 0」，看不出是 qB 挂了。
     #   分模式错误由 status() 自己按 mode_err 展示，这里只在没有 qB 故障时落盘。
     if (_state.get("error") or "") != _QB_DOWN_MSG:
         _state["error"] = "；".join(_mode_err_texts())
-    _LAST_CAND.update({"ts": now, "rows": out})
-    return out
+    _LAST_CAND.update({"ts": now, "rows": strict_out})
+    _LAST_CAND_ALL.update({"ts": now, "rows": all_out})
+    return all_out if include_all else strict_out
 
 
 # ---------------------------------------------------------------- 加种
@@ -775,7 +840,7 @@ def add(tid, by="manual", disk=None, subdir=""):
         # 只会以为程序坏了。这里给它一句能动手的话。
         return False, "馒头接口没配置（.env 里的 MTEAM_API_KEY），取不到种子"
     meta = None
-    for c in _LAST_CAND["rows"]:
+    for c in (_LAST_CAND["rows"] or []) + (_LAST_CAND_ALL["rows"] or []):
         if c["tid"] == tid:
             meta = c
             break
