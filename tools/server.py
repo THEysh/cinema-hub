@@ -5274,13 +5274,13 @@ def _jf_library_snapshot_locked(now):
             _dir_cache[parent] = names
         return base in names
 
-    # 一次性拉全量剧集单集（按 SeriesId 分组），核验磁盘文件存在性
+    # 一次性拉全量剧集单集（按 SeriesId 分组），核验磁盘文件存在性并保留分季信息
     ep_by_series = {}
     if any(it.get("Type") == "Series" for it in raw_items):
         eqs = urllib.parse.urlencode({
             "Recursive": "true",
             "IncludeItemTypes": "Episode",
-            "Fields": "Path,SeriesId",
+            "Fields": "Path,SeriesId,ParentIndexNumber,IndexNumber",
             "Limit": "20000",
         })
         ed = _jf_api_get("/Items?" + eqs, timeout=8)
@@ -5293,6 +5293,7 @@ def _jf_library_snapshot_locked(now):
                 continue
             ep_by_series.setdefault(sid, []).append((ep, ep_local))
 
+    _se_path_re = re.compile(r"(?i)S(\d{1,2})\s*[._-]?\s*E(?:P)?(\d{1,4})")
     out = []
     for it in raw_items:
         itype = it.get("Type")
@@ -5310,14 +5311,25 @@ def _jf_library_snapshot_locked(now):
         kind = "tv" if itype == "Series" else "movies"
         disks = []
         eps_set = set()
+        seasons_map = {}
         file_cnt = 1
         if itype == "Series":
             ep_rows = ep_by_series.get(jf_id) or []
             file_cnt = len(ep_rows)
             for ep, ep_local in ep_rows:
                 idx = ep.get("IndexNumber")
+                snum = ep.get("ParentIndexNumber")
+                if (not isinstance(snum, int) or not isinstance(idx, int)) and ep_local:
+                    m_se = _se_path_re.search(os.path.basename(ep_local))
+                    if m_se:
+                        if not isinstance(snum, int):
+                            snum = int(m_se.group(1))
+                        if not isinstance(idx, int):
+                            idx = int(m_se.group(2))
                 if isinstance(idx, int) and idx > 0:
                     eps_set.add(idx)
+                    s_key = snum if (isinstance(snum, int) and 0 <= snum <= 100) else 1
+                    seasons_map.setdefault(s_key, set()).add(idx)
                 dk = _disk_id_for_local(ep_local or local_p)
                 if dk not in disks:
                     disks.append(dk)
@@ -5335,6 +5347,12 @@ def _jf_library_snapshot_locked(now):
         else:
             if local_p:
                 disks.append(_disk_id_for_local(local_p))
+        # 正片季（S01..Sn）在前，特别篇（S00）在后
+        seasons_list = [
+            {"season": s, "eps": sorted(es), "count": len(es)}
+            for s, es in sorted(seasons_map.items(), key=lambda kv: (kv[0] == 0, kv[0]))
+        ]
+        n_eps_total = sum(x["count"] for x in seasons_list) if seasons_list else len(eps_set)
         ts = _jf_iso_to_ts(it.get("DateCreated"))
         if not ts and local_p:
             try:
@@ -5355,6 +5373,9 @@ def _jf_library_snapshot_locked(now):
             "local_path": local_p,
             "host_path": to_host_path(local_p) if local_p else "",
             "eps": sorted(eps_set),
+            "n_eps": n_eps_total,
+            "seasons": seasons_list,
+            "n_seasons": len(seasons_list),
             "files": file_cnt,
             "disks": sorted(disks) if disks else ["d1"],
             "ts": ts,
@@ -5509,6 +5530,8 @@ def library_payload(include_adult=True):
             poster = "/api/jf/poster?id=%s" % urllib.parse.quote(ji["jf_id"])
             card_key = "jf:%s" % ji["jf_id"]
 
+        seasons = ji.get("seasons") or []
+        n_eps_val = int(ji.get("n_eps") or 0) or len(eps)
         out.append({
             "key": card_key,
             "kind": ji["kind"],
@@ -5523,7 +5546,9 @@ def library_payload(include_adult=True):
             "poster": poster,
             "cover": "",
             "eps": sorted(eps),
-            "n_eps": len(eps),
+            "n_eps": n_eps_val,
+            "seasons": seasons,
+            "n_seasons": len(seasons),
             "files": ji["files"] or len(matched_items),
             "count": len(matched_items),
             "ts": ts,

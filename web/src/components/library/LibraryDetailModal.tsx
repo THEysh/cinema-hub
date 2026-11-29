@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
@@ -75,8 +76,35 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       : ''
 
   const eps = group?.eps || []
+  const seasons = group?.seasons || []
+  const totalEps = group?.n_eps || (seasons.length > 0 ? seasons.reduce((s, x) => s + x.count, 0) : eps.length)
   const items = group?.items || []
   const det = detailQ.data
+
+  const [activeSeason, setActiveSeason] = useState<number | null>(null)
+  useEffect(() => {
+    setActiveSeason(seasons.length > 0 ? seasons[0].season : null)
+  }, [group?.key, seasons.length])
+
+  const currentSeasonObj = useMemo(() => {
+    if (seasons.length === 0) return null
+    return seasons.find((s) => s.season === activeSeason) || seasons[0]
+  }, [seasons, activeSeason])
+
+  const missingInSeason = useMemo(() => {
+    if (!currentSeasonObj || currentSeasonObj.eps.length < 2) return []
+    const lo = currentSeasonObj.eps[0]
+    const hi = currentSeasonObj.eps[currentSeasonObj.eps.length - 1]
+    if (hi - lo > 600) return []
+    const have = new Set(currentSeasonObj.eps)
+    const miss: number[] = []
+    for (let e = lo; e <= hi; e++) {
+      if (!have.has(e)) miss.push(e)
+    }
+    return miss
+  }, [currentSeasonObj])
+
+  const seasonLabel = (s: number) => (s === 0 ? '特别篇 S00' : `第 ${s} 季`)
 
   const copyPath = async (p: string) => {
     try {
@@ -146,12 +174,19 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                   <span>共 {group?.files || 0} 个媒体文件</span>
                   <span>·</span>
                   <span>{group?.count || items.length} 条入库源</span>
-                  {eps.length > 0 && (
+                  {seasons.length > 0 ? (
+                    <>
+                      <span>·</span>
+                      <span className="text-blue-300">
+                        共 {seasons.length} 季 · 已收录 {totalEps} 集
+                      </span>
+                    </>
+                  ) : eps.length > 0 ? (
                     <>
                       <span>·</span>
                       <span className="text-blue-300">已收录 {eps.length} 集（E{eps[0]}–E{eps[eps.length - 1]}）</span>
                     </>
-                  )}
+                  ) : null}
                 </div>
 
                 {(det?.overview || group?.overview) && (
@@ -224,8 +259,57 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
               </div>
             </div>
 
-            {/* Episode Pills Preview */}
-            {eps.length > 0 && (
+            {/* Season & Episode Pills Preview */}
+            {seasons.length > 0 && currentSeasonObj ? (
+              <div className="space-y-3 border-t border-white/[0.07] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    分季剧集清单（共 {seasons.length} 季 · {totalEps} 集）
+                  </h3>
+                  {missingInSeason.length > 0 && (
+                    <span className="tnum rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+                      本季缺 {missingInSeason.length} 集：
+                      {missingInSeason
+                        .slice(0, 6)
+                        .map((e) => `E${String(e).padStart(2, '0')}`)
+                        .join('、')}
+                      {missingInSeason.length > 6 ? '…' : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {seasons.map((s) => {
+                    const active = s.season === currentSeasonObj.season
+                    return (
+                      <button
+                        key={s.season}
+                        type="button"
+                        onClick={() => setActiveSeason(s.season)}
+                        className={`tnum rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'border-blue-400/50 bg-blue-500/20 text-blue-200'
+                            : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200'
+                        }`}
+                      >
+                        {seasonLabel(s.season)} <span className="opacity-75">({s.count})</span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                  {currentSeasonObj.eps.map((e) => (
+                    <span
+                      key={`${currentSeasonObj.season}-${e}`}
+                      className="tnum rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-300"
+                    >
+                      S{String(currentSeasonObj.season).padStart(2, '0')}E{String(e).padStart(2, '0')}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : eps.length > 0 ? (
               <div className="space-y-2 border-t border-white/[0.07] pt-4">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                   已入库集号 ({eps.length})
@@ -241,7 +325,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                   ))}
                 </div>
               </div>
-            )}
+            ) : null}
 
             {/* Underlying Entries */}
             <div className="space-y-2.5 border-t border-white/[0.07] pt-4">

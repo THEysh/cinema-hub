@@ -269,7 +269,7 @@ export function LibraryPage() {
                     </span>
                     {(g.n_eps || 0) > 0 ? (
                       <span className="tnum rounded bg-blue-500/80 px-1.5 py-0.5 font-semibold text-white">
-                        {g.n_eps} 集
+                        {(g.n_seasons || 0) > 1 ? `${g.n_seasons}季 · ${g.n_eps}集` : `${g.n_eps} 集`}
                       </span>
                     ) : (g.files || 0) > 1 ? (
                       <span className="tnum rounded bg-black/60 px-1.5 py-0.5 text-slate-200">

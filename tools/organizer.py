@@ -1283,18 +1283,23 @@ def _per_file_targets(show, vids, files, season_guess, dest_root, tmdb_id=None):
     for p in vids:
         pe = parse_episode(os.path.basename(p))
         a, b = pe.get("ep_start"), pe.get("ep_end")
-        s = pe.get("season") or season_guess
+        s = pe.get("season")
+        if s is None:
+            s = season_guess
         if a is None or b is None or a != b or s is None:
             continue
         try:
             s_i, e_i = int(s), int(a)
         except (TypeError, ValueError):
             continue
-        if not (1 <= s_i <= 100 and 1 <= e_i <= 9999):
+        # ★ 0 也是合法季号（Season 00 = 特别篇 / OVA / SP）。
+        #   以前用 `pe.get("season") or season_guess` 把 0 当假值，再加 `1 <= s_i` 拒收，
+        #   导致 S00E01 全部漏过逐集命名并保留原始子目录（如 `斗破苍穹S00/`）。
+        if not (0 <= s_i <= 100 and 1 <= e_i <= 9999):
             continue
-        # 季/集归一：绝对集号换算成季内号，本来就用绝对号编号的季原样保留。
-        # 单集路径（organize_entry）调的是同一个 _norm_se，两条路径不会各判一套。
-        s_i, e_i = _norm_se(tmdb_id, s_i, e_i)
+        # 季/集归一：仅正片季（s_i >= 1）做绝对集号换算，Season 00 特别篇原样保留。
+        if s_i >= 1:
+            s_i, e_i = _norm_se(tmdb_id, s_i, e_i)
         name = f"{show} S{s_i:02d}E{e_i:02d}{os.path.splitext(p)[1]}"
         dst = os.path.join(dest_root, f"Season {s_i:02d}", name)
         if dst.lower() in used:
@@ -5785,15 +5790,28 @@ def _topup_entry(path, prev, only=None, allow_busy=False):
 
     meta = prev.get("meta") or {}
     target0 = prev.get("target") or ""
-    season_dir = os.path.dirname(target0) or prev.get("dest") or ""
+    dest0 = (prev.get("dest") or "").rstrip("/\\")
+    season_dir = os.path.dirname(target0) or dest0 or ""
     if not season_dir:
         return None
-    # 剧名根目录：target 形如 `<库>/海贼王/Season 21/海贼王 S21E23.mkv`，
-    # 从 Season 目录往上一层就是剧名目录；新集若跨季（1089+ → Season 22）
-    # 由 _per_file_targets 自己建对应 Season 子目录。
+    # ★ 剧名根目录：优先用记录里的 prev["dest"]（当它是剧名目录而非裸 media/tv 库根时）。
+    #   以前只从 target0 往上剥一层 `Season NN`；当首次入库落进非标准子目录（如 `斗破苍穹/斗破苍穹S00/xxx.mp4`）
+    #   时，`os.path.dirname(target0)` 会停在 `斗破苍穹/斗破苍穹S00`，后续补集就会在里面套娃建出
+    #   `斗破苍穹/斗破苍穹S00/Season 01..04`，而真正的 `斗破苍穹/Season 01..04` 变成空目录。
     root = season_dir
     if re.match(r"(?i)^season\s*\d+$", os.path.basename(season_dir)):
         root = os.path.dirname(season_dir)
+    if dest0:
+        d_cand = dest0
+        if re.match(r"(?i)^season\s*\d+$", os.path.basename(d_cand)):
+            d_cand = os.path.dirname(d_cand)
+        disk_id = path_disk(path)["id"]
+        tv_lib_root = disk_media_root(disk_id, "tv").rstrip("/\\")
+        dn = d_cand.replace("\\", "/").rstrip("/")
+        tn = target0.replace("\\", "/")
+        # dest0 是 media/tv 下的具体剧名目录，且是 target0 的祖先 → 权威剧名根
+        if dn != tv_lib_root.replace("\\", "/") and (not tn or tn.startswith(dn + "/")):
+            root = d_cand
     show = (meta.get("title") or _safe_name(os.path.basename(root)) or "").strip()
     if not show:
         return None
@@ -6149,7 +6167,7 @@ def _organize_entry_impl(path, cat, infer_kind=False):
             if ep2.get("show") or ep2.get("ep_start") is not None:
                 ep = {
                     "show": ep.get("show") or ep2.get("show"),
-                    "season": ep.get("season") or ep2.get("season"),
+                    "season": ep.get("season") if ep.get("season") is not None else ep2.get("season"),
                     "ep_start": ep.get("ep_start") if ep.get("ep_start") is not None
                     else ep2.get("ep_start"),
                     "ep_end": ep.get("ep_end") if ep.get("ep_start") is not None
@@ -6184,7 +6202,7 @@ def _organize_entry_impl(path, cat, infer_kind=False):
                                 meta[k] = v
                     else:
                         meta = fill
-        season = (meta.get("season") if meta else None) or ep.get("season")
+        season = (meta.get("season") if (meta and meta.get("season") is not None) else ep.get("season"))
         # 英文剧名 → TMDB 反查中文名 + tmdb_id：目录直接用中文，不必等 Jellyfin 刮削
         if show and not (meta and meta.get("tmdb_id")):
             info = tmdb_show(show)

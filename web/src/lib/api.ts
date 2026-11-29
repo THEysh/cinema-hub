@@ -442,6 +442,12 @@ export interface LibraryEntry {
   manual?: boolean
 }
 
+export interface LibrarySeason {
+  season: number
+  eps: number[]
+  count: number
+}
+
 export interface LibraryGroup {
   key: string
   kind: string
@@ -457,6 +463,8 @@ export interface LibraryGroup {
   cover?: string
   eps?: number[]
   n_eps?: number
+  seasons?: LibrarySeason[]
+  n_seasons?: number
   files?: number
   count?: number
   ts?: number
