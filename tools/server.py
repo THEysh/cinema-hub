@@ -9492,6 +9492,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(out)
             return
 
+        if path == "/api/brush/netcheck":
+            try:
+                _force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(brush.netcheck(force=_force))
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/brush/status":
             try:
                 st = brush.status()
@@ -10497,6 +10505,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:          # noqa: BLE001
                 self._json({"ok": False,
                             "error": f"{type(exc).__name__}: {exc}"}, 502)
+            return
+
+        if parsed.path == "/api/brush/netcheck":
+            try:
+                self._json(brush.netcheck(force=True))
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
             return
 
         if parsed.path == "/api/brush/config":

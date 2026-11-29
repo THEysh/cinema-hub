@@ -10,9 +10,11 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Flame,
   FolderInput,
   Gauge,
+  Globe,
   HardDrive,
   Info,
   KeyRound,
@@ -22,6 +24,7 @@ import {
   RefreshCw,
   ScrollText,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -154,6 +157,7 @@ export function BrushSection() {
   // Collapsible panels
   const [showCfg, setShowCfg] = useState(false)
   const [showLog, setShowLog] = useState(false)
+  const [showSplitGuide, setShowSplitGuide] = useState(false)
 
   // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
   const [cfgDirty, setCfgDirty] = useState(false)
@@ -165,6 +169,7 @@ export function BrushSection() {
   const [keepHours, setKeepHours] = useState('24')
   const [brushDlLim, setBrushDlLim] = useState('0')
   const [defaultDisk, setDefaultDisk] = useState('auto')
+  const [proxyGuard, setProxyGuard] = useState(true)
 
   // Candidate UI state
   const [modeFilter, setModeFilter] = useState<'all' | 'normal' | 'adult'>('all')
@@ -251,6 +256,7 @@ export function BrushSection() {
     setKeepHours(String(c.keep_hours ?? 24))
     setBrushDlLim(String(c.dl_limit_mbps ?? 0))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
+    setProxyGuard(c.proxy_guard !== false)
   }, [stQ.data?.config, cfgDirty])
 
   const refreshAll = () => {
@@ -300,12 +306,39 @@ export function BrushSection() {
         keep_hours: kh,
         dl_limit_mbps: dl,
         default_disk: defaultDisk || 'auto',
+        proxy_guard: proxyGuard,
       })
     },
     onSuccess: () => {
       toast.success('刷流策略已保存并生效')
       setCfgDirty(false)
       setShowCfg(false)
+      refreshAll()
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const netcheckMut = useMutation({
+    mutationFn: api.brushNetcheck,
+    onSuccess: (r) => {
+      refreshAll()
+      if (!r.ok) {
+        toast.error(`出口探测失败：${r.error || '无法连接 Cloudflare 边缘'}`)
+        return
+      }
+      if (r.proxy_suspect) {
+        toast.warning(`仍检测到代理出口：${r.ip} (${r.loc}${r.colo ? ` / ${r.colo}` : ''})`)
+      } else {
+        toast.success(`验证通过！当前馒头 Tracker 已直连家宽（${r.loc} · ${r.ip}）`)
+      }
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const toggleGuardMut = useMutation({
+    mutationFn: (next: boolean) => api.brushConfig({ proxy_guard: next }),
+    onSuccess: (_r, next) => {
+      toast.success(next ? '已开启代理出口自动保护' : '已关闭代理出口保护（请自行确保不走机场节点）')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
@@ -510,8 +543,225 @@ export function BrushSection() {
     return <Badge variant="primary">{qbStateLabel(it.state)}</Badge>
   }
 
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.success(`已复制：${label}`)
+    } catch {
+      toast.error('复制失败，请手动选中复制')
+    }
+  }
+
+  const net = st?.net
+  const edgeCidrs = (net?.edge_ips && net.edge_ips.length > 0 ? net.edge_ips : ['188.114.97.1', '104.21.48.1']).map(
+    (ip) => (ip.includes('/') ? ip : `${ip}/32`),
+  )
+  const v2rayDomainRule = 'tracker.m-team.cc,domain:m-team.cc,domain:m-team.io'
+  const v2rayIpRule = edgeCidrs.join(',')
+  const v2rayJsonRules = JSON.stringify(
+    [
+      {
+        remarks: 'PT-BitTorrent-直连(不耗机场流量)',
+        outboundTag: 'direct',
+        protocol: ['bittorrent'],
+        enabled: true,
+      },
+      {
+        remarks: 'M-Team-Tracker-直连(计上传防风控)',
+        outboundTag: 'direct',
+        domain: ['tracker.m-team.cc', 'domain:m-team.cc', 'domain:m-team.io'],
+        ip: edgeCidrs,
+        enabled: true,
+      },
+    ],
+    null,
+    2,
+  )
+
   return (
     <div className="space-y-5">
+      {/* PT Tracker Egress Compliance Bar (v2rayN TUN / Proxy Guard) */}
+      {net?.proxy_suspect ? (
+        <div className="rounded-2xl border border-red-500/40 bg-red-500/[0.09] p-4 text-xs text-red-100 space-y-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+              <div className="space-y-1">
+                <p className="font-semibold text-red-100">
+                  检测到馒头 Tracker 正在走代理出口（{net.ip} · {net.loc}
+                  {net.colo ? ` / ${net.colo}` : ''}）
+                </p>
+                <p className="leading-relaxed text-red-200/85">
+                  开启 v2rayN TUN 后未放行直连时，上传量将不计入馒头账号且存在机场共享 IP 风控风险。
+                  {net.guard_active
+                    ? '已自动触发保护暂停自动刷流与新加种，恢复家宽直连后将自动继续。'
+                    : '当前代理自动保护已关闭，请注意避免白刷。'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={netcheckMut.isPending}
+                onClick={() => netcheckMut.mutate()}
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', netcheckMut.isPending && 'animate-spin')} />
+                {netcheckMut.isPending ? '检测中…' : '立即重测'}
+              </Button>
+              <Button
+                size="xs"
+                variant={showSplitGuide ? 'default' : 'secondary'}
+                onClick={() => setShowSplitGuide((v) => !v)}
+              >
+                v2rayN 分流配置
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={toggleGuardMut.isPending}
+                onClick={() => toggleGuardMut.mutate(!net.proxy_guard)}
+              >
+                {net.proxy_guard ? '临时关闭保护' : '开启保护'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.07] bg-[#111520]/80 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Globe className={cn('h-3.5 w-3.5', net?.ok ? 'text-emerald-400' : 'text-slate-400')} />
+            {net?.ok ? (
+              <>
+                <Badge variant="ok">馒头出口直连正常</Badge>
+                <span className="tnum text-slate-300">
+                  {net.loc} · {net.ip}
+                  {net.colo ? ` (${net.colo})` : ''}
+                </span>
+                {net.qb_conn && (
+                  <span className="text-[11px] text-slate-500">
+                    · qB 网络：
+                    {net.qb_conn === 'connected'
+                      ? '公网可连'
+                      : net.qb_conn === 'firewalled'
+                        ? '受防火墙限制'
+                        : net.qb_conn}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-slate-400">
+                馒头 Tracker 出口：{net?.error ? `上次检测失败（${net.error}）` : '尚未检测'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={netcheckMut.isPending}
+              onClick={() => netcheckMut.mutate()}
+            >
+              <RefreshCw className={cn('h-3 w-3', netcheckMut.isPending && 'animate-spin')} />
+              重测出口
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => setShowSplitGuide((v) => !v)}>
+              v2rayN TUN 分流指南
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* v2rayN TUN Split-Tunnel Rule Drawer */}
+      {showSplitGuide && (
+        <div className="rounded-2xl border border-blue-500/30 bg-[#0F1524]/95 p-4 text-xs space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-semibold text-blue-200">开启 v2rayN 时如何让馒头正常计上传（两种方式任选其一）</div>
+            <button
+              type="button"
+              onClick={() => setShowSplitGuide(false)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-1.5">
+              <div className="font-semibold text-emerald-300">方式一（最省心，推荐）：关闭 TUN，仅开系统代理</div>
+              <p className="leading-relaxed text-slate-400">
+                在 v2rayN 底部把「开启 TUN」关掉，只勾选「自动配置系统代理」。浏览器和桌面软件照常科学上网，而 Docker
+                容器里的 qBittorrent 完全不吃系统代理，自动 100% 走家宽直连 + 公网 IPv6。
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-1.5">
+              <div className="font-semibold text-blue-300">方式二（保持 TUN 开启）：在 v2rayN 添加 2 条直连规则</div>
+              <p className="leading-relaxed text-slate-400">
+                打开 v2rayN → 设置 → 路由设置 → 编辑当前规则集 → 新增两条 <code className="text-emerald-300">direct</code>{' '}
+                规则（必须同时放行 <strong className="text-slate-200">BT 协议</strong> 与{' '}
+                <strong className="text-slate-200">馒头 Tracker</strong>，否则上传数据仍会偷跑机场流量）。
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-white/[0.07] bg-[#0B0E16]/90 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-slate-200">规则 1（BT 传输直连）：协议 protocol 填</span>
+              <div className="flex items-center gap-1.5">
+                <code className="rounded bg-white/[0.06] px-2 py-0.5 text-emerald-300">bittorrent</code>
+                <Button size="xs" variant="ghost" onClick={() => copyText('bittorrent', 'BT 协议规则')}>
+                  <Copy className="h-3 w-3" />
+                  复制
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+              <span className="font-medium text-slate-200">规则 2（馒头域名直连）：domain 填</span>
+              <div className="flex items-center gap-1.5">
+                <code className="rounded bg-white/[0.06] px-2 py-0.5 text-blue-300 break-all">{v2rayDomainRule}</code>
+                <Button size="xs" variant="ghost" onClick={() => copyText(v2rayDomainRule, '馒头直连域名')}>
+                  <Copy className="h-3 w-3" />
+                  复制
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+              <span className="font-medium text-slate-200">规则 2（本机钉死 Tracker IP）：ip 填</span>
+              <div className="flex items-center gap-1.5">
+                <code className="tnum rounded bg-white/[0.06] px-2 py-0.5 text-amber-300">{v2rayIpRule}</code>
+                <Button size="xs" variant="ghost" onClick={() => copyText(v2rayIpRule, 'Tracker 钉死 IP')}>
+                  <Copy className="h-3 w-3" />
+                  复制
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
+              <span className="text-[11px] text-slate-400">
+                也可直接复制完整 JSON 规则导入 v2rayN，配完并重载 v2rayN 后点右侧验证：
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button size="xs" variant="secondary" onClick={() => copyText(v2rayJsonRules, 'v2rayN JSON 分流规则')}>
+                  <Copy className="h-3.5 w-3.5" />
+                  复制 JSON 规则
+                </Button>
+                <Button
+                  size="xs"
+                  disabled={netcheckMut.isPending}
+                  onClick={() => netcheckMut.mutate()}
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', netcheckMut.isPending && 'animate-spin')} />
+                  配好了，立即验证
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Contextual Alert Banners (only shown when actionable) */}
       {st && st.qb_ok === false && (
         <div className="flex items-start gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-200">
@@ -922,6 +1172,24 @@ export function BrushSection() {
                 </label>
               </div>
             </div>
+
+            <label className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs cursor-pointer">
+              <div>
+                <div className="font-medium text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  检测到馒头 Tracker 走了非国内代理 IP 时自动暂停刷流防白刷/防共享 IP 风控，恢复直连后自动继续（海外主机可关闭）
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={proxyGuard}
+                onChange={(e) => {
+                  setCfgDirty(true)
+                  setProxyGuard(e.target.checked)
+                }}
+                className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+              />
+            </label>
 
             <div className="flex justify-end gap-2 pt-1">
               <Button

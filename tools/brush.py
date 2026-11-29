@@ -43,6 +43,8 @@ import math
 import os
 import re
 import shutil
+import socket
+import ssl
 import threading
 import time
 from datetime import datetime
@@ -88,6 +90,11 @@ DEFAULTS = {
     "assume_dl_mbps": 0,
     "loop_sec": 60,            # 清理轮询
     "dl_limit_mbps": 0,        # 0 = 不限速
+    # ★ 代理出口保护：探测 tracker.m-team.cc/cdn-cgi/trace（纯 CF 边缘，0 消耗馒头额度）。
+    #   若开着 v2rayN TUN 且未给馒头配直连分流，loc 会变成 JP/US 等代理地区 →
+    #   自动暂停未下完刷流任务并拦截补种，防白刷不计上传/共享 IP 风控；恢复直连自动继续。
+    "proxy_guard": True,
+    "expect_loc": "CN",        # 期望直连国家码（海外原生用户可将 proxy_guard 设为 False）
 }
 
 _lock = threading.RLock()   # RLock：读侧也要加锁（见 _disk_state），
@@ -752,6 +759,13 @@ def add(tid, by="manual", disk=None, subdir=""):
     # 看着像程序坏了；这里先挡一道，给一句能照着做的话。
     if not tid.isdigit():
         return False, "种子号必须是数字（在馒头种子页的地址里，形如 1293945）"
+    if _proxy_blocked():
+        nv = _net_view()
+        return False, (
+            f"检测到馒头 Tracker 正在走代理出口（{nv['ip']} · {nv['loc']}），"
+            "已触发防白刷保护拦截。请关闭 v2rayN TUN 或配好直连分流后点「立即重测」，"
+            "或在策略中关闭「代理出口保护」"
+        )
     for it in _state["items"].values():
         if str(it.get("tid")) == tid:
             return False, "已经在刷了"
@@ -1122,6 +1136,7 @@ def _qb_allstats(max_age=4.0):
         "up_limit": int(ss.get("up_rate_limit") or 0),
         "dl_limit": int(ss.get("dl_rate_limit") or 0),
         "conns": int(ss.get("total_peer_connections") or 0),
+        "conn_status": str(ss.get("connection_status") or ""),
         "total": len(torrents),
         "ts": int(now),
     }
@@ -1517,6 +1532,189 @@ def _keep_tick(alive=None):
     return acted
 
 
+# ---------------------------------------------------------------- Tracker 出口合规检测（防 TUN/代理白刷）
+_NET_TTL = float(os.environ.get("BRUSH_NETCHECK_TTL", "180"))
+_NET_LOCK = threading.Lock()
+_NET_BUSY = False
+_NET_CACHE = {
+    "ok": False,
+    "checked_at": 0.0,
+    "ip": "",
+    "loc": "",
+    "colo": "",
+    "target": "",
+    "error": "",
+}
+
+
+def _tracker_edge_ips():
+    """读取本机钉死的馒头 Tracker 边缘 IP 列表（来自 TRACKER_EDGE_IPS / MTEAM_TRACKER_IP*）。"""
+    raw = (os.environ.get("TRACKER_EDGE_IPS") or "").strip()
+    ips = []
+    for part in raw.replace(";", ",").split(","):
+        p = part.strip()
+        if p and p not in ips:
+            ips.append(p)
+    for k in ("MTEAM_TRACKER_IP1", "MTEAM_TRACKER_IP2"):
+        v = (os.environ.get(k) or "").strip()
+        if v and v not in ips:
+            ips.append(v)
+    return ips
+
+
+def _probe_cf_trace(host_or_ip, sni="tracker.m-team.cc", timeout=5.0):
+    """直连目标 IP/域名请求 Cloudflare /cdn-cgi/trace，返回解析后的键值 dict。
+
+    纯 CF 边缘应答，不碰 M-Team 后端，不耗任何 API 额度。
+    """
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw_sock = None
+    sock = None
+    try:
+        raw_sock = socket.create_connection((host_or_ip, 443), timeout=timeout)
+        raw_sock.settimeout(timeout)
+        sock = ctx.wrap_socket(raw_sock, server_hostname=sni)
+        req = (
+            f"GET /cdn-cgi/trace HTTP/1.1\r\n"
+            f"Host: {sni}\r\n"
+            f"User-Agent: CinemaHub-NetCheck/1.0\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        chunks = []
+        total = 0
+        while total < 16384:
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+        text = b"".join(chunks).decode("utf-8", "replace")
+    finally:
+        for s in (sock, raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:      # noqa: BLE001
+                    pass
+    body = text.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in text else text
+    out = {}
+    for line in body.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    if not out.get("ip") or not out.get("loc"):
+        raise RuntimeError("trace 响应缺少 ip/loc")
+    return out
+
+
+def _net_view(qb_conn=""):
+    """基于当前缓存拼出给前端/守护用的视图（不触发网络请求）。"""
+    edge_ips = _tracker_edge_ips()
+    expect = str(_cfg.get("expect_loc") or "CN").strip().upper()
+    with _NET_LOCK:
+        c = dict(_NET_CACHE)
+    loc = str(c.get("loc") or "").strip().upper()
+    ok = bool(c.get("ok"))
+    suspect = bool(ok and expect and loc and loc != expect)
+    guard_on = bool(_cfg.get("proxy_guard", True))
+    return {
+        "ok": ok,
+        "checked_at": int(c.get("checked_at") or 0),
+        "ip": str(c.get("ip") or ""),
+        "loc": loc,
+        "colo": str(c.get("colo") or ""),
+        "target": str(c.get("target") or ""),
+        "edge_ips": edge_ips,
+        "expect_loc": expect,
+        "proxy_guard": guard_on,
+        "proxy_suspect": suspect,
+        "guard_active": bool(suspect and guard_on),
+        "qb_conn": str(qb_conn or ""),
+        "error": str(c.get("error") or ""),
+    }
+
+
+def _proxy_blocked():
+    """是否正处于「检测到代理出口且开启了代理保护」的拦截态。"""
+    return bool(_net_view().get("guard_active"))
+
+
+def netcheck(force=False):
+    """检测馒头 Tracker 实际看到的出口 IP / 国家地区。默认带 180 秒缓存。"""
+    now = time.time()
+    with _NET_LOCK:
+        if not force and _NET_CACHE["checked_at"] and now - _NET_CACHE["checked_at"] < _NET_TTL:
+            return _net_view()
+    targets = _tracker_edge_ips() + ["tracker.m-team.cc"]
+    last_err = ""
+    hit = None
+    hit_target = ""
+    for tgt in targets:
+        try:
+            hit = _probe_cf_trace(tgt)
+            hit_target = tgt
+            break
+        except Exception as exc:      # noqa: BLE001
+            last_err = f"{tgt}: {type(exc).__name__}: {exc}"
+    prev_guard = _proxy_blocked()
+    with _NET_LOCK:
+        if hit:
+            _NET_CACHE.update({
+                "ok": True,
+                "checked_at": time.time(),
+                "ip": hit.get("ip", ""),
+                "loc": str(hit.get("loc") or "").upper(),
+                "colo": hit.get("colo", ""),
+                "target": hit_target,
+                "error": "",
+            })
+        else:
+            _NET_CACHE.update({
+                "ok": False,
+                "checked_at": time.time(),
+                "error": last_err or "探测失败",
+            })
+    view = _net_view()
+    cur_guard = bool(view.get("guard_active"))
+    if cur_guard != prev_guard:
+        if cur_guard:
+            _log(f"代理出口警告：馒头 Tracker 出口变为 {view['loc']} ({view['ip']})，已触发自动保护")
+        elif view["ok"]:
+            _log(f"出口恢复直连：馒头 Tracker 出口已恢复为 {view['loc']} ({view['ip']})")
+        try:
+            _apply_engine_switch()
+        except Exception:      # noqa: BLE001
+            pass
+    return view
+
+
+def _netcheck_bg():
+    """非阻塞后台刷新（避免 /api/brush/status 卡在网络探测上）。"""
+    global _NET_BUSY
+    now = time.time()
+    with _NET_LOCK:
+        if _NET_BUSY:
+            return
+        if _NET_CACHE["checked_at"] and now - _NET_CACHE["checked_at"] < _NET_TTL:
+            return
+        _NET_BUSY = True
+
+    def _run():
+        global _NET_BUSY
+        try:
+            netcheck(force=True)
+        except Exception:      # noqa: BLE001
+            pass
+        finally:
+            with _NET_LOCK:
+                _NET_BUSY = False
+
+    threading.Thread(target=_run, name="brush-netcheck", daemon=True).start()
+
+
 def _apply_engine_switch(alive=None):
     """把 qB 里刷流种的「跑 / 停」收敛到当前开关状态。
 
@@ -1539,7 +1737,8 @@ def _apply_engine_switch(alive=None):
         alive, ok = _qb_brush_map()
         if not ok:
             return {"paused": 0, "resumed": 0, "held": 0}
-    on = bool(_cfg.get("enabled"))
+    proxy_blk = _proxy_blocked()
+    on = bool(_cfg.get("enabled")) and not proxy_blk
     now = time.time()
     can_pause, can_resume, held = [], [], []
     for h, info in alive.items():
@@ -1699,7 +1898,7 @@ def clean():
         _state["error"] = ""            # qB 回来了，把上一轮的原因清掉
     _sync_records(alive)
     now = time.time()
-    frozen = not _cfg.get("enabled")
+    frozen = (not _cfg.get("enabled")) or _proxy_blocked()
     keep_sec = float(_cfg["keep_hours"]) * 3600
     acted = 0
     for h, it in list(_state["items"].items()):
@@ -1923,6 +2122,13 @@ def _active_count():
 
 def _auto_fill():
     """有空槽就补种。搜馒头有最小间隔，避免触发「請求過於頻繁」。"""
+    if _proxy_blocked():
+        nv = _net_view()
+        _state["idle_why"] = (
+            f"检测到馒头 Tracker 正在走代理出口（{nv['ip']} · {nv['loc']}），"
+            "已触发自动保护暂停补种，恢复家宽直连后自动继续"
+        )
+        return 0
     now = time.time()
     if now - float(_state["last_api"]) < float(_cfg["api_gap_sec"]):
         return 0
@@ -1972,6 +2178,12 @@ def _loop():
     while True:
         try:
             _state["last_round"] = time.time()
+            # 定期检测 Tracker 出口是否被 TUN/代理劫持（180s 缓存，纯 CF 边缘，0 消耗馒头额度）
+            try:
+                netcheck(force=False)
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 出口合规检测失败：{type(exc).__name__}: {exc}",
+                      flush=True)
             # 每轮先把「跑 / 停」收敛到开关状态：qB 里被手动动过、上次 pause
             # 请求超时、进程刚重启 —— 都靠这一步纠回来（幂等，不会反复停/开）。
             try:
@@ -1979,12 +2191,11 @@ def _loop():
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 收敛开关状态失败：{type(exc).__name__}: {exc}",
                       flush=True)
-            if _cfg.get("enabled"):
+            if _cfg.get("enabled") and not _proxy_blocked():
                 clean()
                 _auto_fill()
             else:
-                # 关着也要对账：已加进去的种不能因为关了开关就无人管理。
-                # clean() 内部按 frozen 只同步记录、不删任何东西。
+                # 关着或代理保护触发时只对账、不删任何东西。
                 clean()
             # 保留（下完转正入库）：开关关着也照跑 —— 用户要的是「这部片我要」，
             # 与「刷流跑不跑」是两件事。
@@ -2100,11 +2311,9 @@ def set_config(patch):
     if changed:
         _save()
         _log("策略更新：" + "、".join(changed))
-    if "enabled" in changed:
-        # 立刻收敛，不等下一轮 _loop（最长 loop_sec 秒）：用户按下「停止刷流」，
-        # 下载应该当场停，而不是一分钟后才停。qB 正常时这里只多花一次 info +
-        # 一次 stop，百毫秒级；qB 不可达也只是让这次 POST 慢一点，状态最终仍由
-        # 下一轮 _loop 收敛。
+    if "enabled" in changed or "proxy_guard" in changed or "expect_loc" in changed:
+        # 立刻收敛，不等下一轮 _loop（最长 loop_sec 秒）：用户按下「停止刷流」或开关代理保护，
+        # 下载应该当场收敛，而不是一分钟后才生效。
         try:
             _apply_engine_switch()
         except Exception as exc:      # noqa: BLE001
@@ -2231,11 +2440,15 @@ def status():
             "in_qb": bool(info),
         })
     keep_rows.sort(key=lambda x: -(x["at"] or 0))
+    if _started:
+        _netcheck_bg()
+    qb_ov = _qb_allstats()
+    net_info = _net_view(qb_conn=(qb_ov or {}).get("conn_status") or "")
     return {
         "enabled": bool(_cfg["enabled"]),
-        # frozen = 引擎停机：未下完的种已暂停、clean() 一条都不删。
-        # 前端据此把「停止刷流」的真实含义写清楚，别让用户以为只是不加新种。
-        "frozen": not bool(_cfg["enabled"]),
+        # frozen = 引擎停机（关开关或代理保护触发）：未下完的种已暂停、clean() 一条都不删。
+        "frozen": (not bool(_cfg["enabled"])) or bool(net_info.get("guard_active")),
+        "net": net_info,
         "paused_count": sum(1 for x in items if x.get("paused")),
         "holds": sum(1 for x in items if x.get("hold")),
         # 保留（下完自动转正入库）：名单 + 各状态计数
@@ -2253,7 +2466,7 @@ def status():
         # 刷流专项累计（只算 tag=brush）—— 副行里用来和「全部种子」对照
         "uploaded_total": up_total,
         # 本机全量：生涯累计 + 所有种子的做种数 + 实时带宽。页面主指标读这里。
-        "qb": _qb_allstats(),
+        "qb": qb_ov,
         # 带宽曲线：[ts, 下载, 上传]，页面直接画折线。放状态里而不是前端自己攒，
         # 是为了「切到别的页再回来 / 手机重开」曲线不用从空白重新长。
         "speed_hist": [list(x) for x in _SPEED_HIST],

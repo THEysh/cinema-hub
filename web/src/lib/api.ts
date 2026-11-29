@@ -650,10 +650,27 @@ export interface MteamAccountResp {
   error?: string
 }
 
+export interface BrushNetCheck {
+  ok: boolean
+  checked_at?: number
+  ip?: string
+  loc?: string
+  colo?: string
+  target?: string
+  edge_ips?: string[]
+  expect_loc?: string
+  proxy_guard?: boolean
+  proxy_suspect?: boolean
+  guard_active?: boolean
+  qb_conn?: string
+  error?: string
+}
+
 export interface BrushStatusResp {
   enabled?: boolean
   frozen?: boolean
   qb_ok?: boolean
+  net?: BrushNetCheck
   active?: number
   paused_count?: number
   holds?: number
@@ -679,6 +696,8 @@ export interface BrushStatusResp {
     dl_limit_mbps?: number
     default_disk?: string
     min_score?: number
+    proxy_guard?: boolean
+    expect_loc?: string
   }
   disks?: Array<{ id: string; free: number; quota: number; used: number }>
   items?: BrushItem[]
@@ -836,6 +855,7 @@ export const api = {
   createCategory: (cat: string) =>
     apiPost<{ ok: boolean; cat?: string; kind?: string; message?: string; error?: string }>('/api/categories', { cat }),
   brushStatus: () => apiFetch<BrushStatusResp>('/api/brush/status'),
+  brushNetcheck: () => apiPost<BrushNetCheck>('/api/brush/netcheck', {}),
   brushCandidates: (force = false) =>
     apiFetch<{ rows?: BrushCandidate[]; count?: number; error?: string; retry_after?: number }>(
       `/api/brush/candidates${force ? '?force=1' : ''}`,

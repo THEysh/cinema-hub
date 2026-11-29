@@ -201,6 +201,40 @@ def main():
         check("obj.error || obj.msg" in api_ts, "apiFetch surfaces backend msg when error missing")
         check("api.brushKeep(hash, cat)" in tsx, "keep sends chosen category")
         check("api.brushGc(true)" in tsx and "api.brushGc(false)" in tsx, "gc supports preview + confirm cleanup")
+        check("api.brushNetcheck" in tsx and "v2rayN" in tsx, "UI integrates netcheck and v2rayN split-tunnel guide")
+
+        print("[5] Proxy egress guard (netcheck + auto-pause/block + recovery)")
+        orig_probe = B._probe_cf_trace
+        try:
+            B._NET_CACHE.update({"ok": False, "checked_at": 0.0, "ip": "", "loc": "", "colo": "", "target": "", "error": ""})
+            B._cfg["proxy_guard"] = True
+            B._cfg["expect_loc"] = "CN"
+            # Simulate JP proxy egress
+            B._probe_cf_trace = lambda host, sni="tracker.m-team.cc", timeout=5.0: {
+                "ip": "154.36.178.154", "loc": "JP", "colo": "NRT"
+            }
+            nv_jp = B.netcheck(force=True)
+            check(nv_jp["ok"] and nv_jp["loc"] == "JP" and nv_jp["proxy_suspect"] and nv_jp["guard_active"],
+                  f"JP proxy triggers guard_active: {nv_jp}")
+            ok_blk, msg_blk = B.add("10002")
+            check(not ok_blk and "代理出口" in msg_blk and "154.36.178.154" in msg_blk,
+                  f"add() blocked while on proxy: {msg_blk}")
+            # Turning off proxy_guard allows bypass
+            B.set_config({"proxy_guard": False})
+            check(not B._proxy_blocked(), "proxy_guard=False disables blocking")
+            B.set_config({"proxy_guard": True})
+            check(B._proxy_blocked(), "proxy_guard=True re-enables blocking")
+            # Simulate recovery to CN home broadband
+            B._probe_cf_trace = lambda host, sni="tracker.m-team.cc", timeout=5.0: {
+                "ip": "117.136.1.2", "loc": "CN", "colo": "HKG"
+            }
+            nv_cn = B.netcheck(force=True)
+            check(nv_cn["ok"] and nv_cn["loc"] == "CN" and not nv_cn["proxy_suspect"] and not nv_cn["guard_active"],
+                  f"CN direct clears guard_active: {nv_cn}")
+            check(not B._proxy_blocked(), "CN direct unblocks brush")
+        finally:
+            B._probe_cf_trace = orig_probe
+            B._NET_CACHE.update({"ok": False, "checked_at": 0.0, "ip": "", "loc": "", "colo": "", "target": "", "error": ""})
     finally:
         organizer.DISKS[:] = orig_disks
         B.STATE_FILE = orig_state_file
