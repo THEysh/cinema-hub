@@ -54,6 +54,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       if (res.ok === false) return toast.error(res.error || '重新识别失败')
       toast.success(res.msg || '已重新识别并更新元数据')
       qc.invalidateQueries({ queryKey: ['library'] })
+      qc.invalidateQueries({ queryKey: ['lib-detail'] })
     },
     onError: (err: Error) => toast.error(err.message || '重新识别失败'),
   })
@@ -64,7 +65,9 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       if (res.ok === false) return toast.error(res.error || '删除失败')
       toast.success(res.msg || '已删除入库项')
       qc.invalidateQueries({ queryKey: ['library'] })
-      onClose()
+      if ((group?.items?.length || 0) <= 1) {
+        onClose()
+      }
     },
     onError: (err: Error) => toast.error(err.message || '删除失败'),
   })

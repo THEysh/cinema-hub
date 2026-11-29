@@ -1011,30 +1011,35 @@ def _ok_show(s):
     return True
 
 
-_CJK_HEAD_RE = re.compile(r"^([\u4e00-\u9fff][\u4e00-\u9fff0-9０-９：:·、\u3000 ]*?)\s+[A-Za-z]")
+_CJK_HEAD_RE = re.compile(r"^([\u4e00-\u9fff][\u4e00-\u9fff0-9０-９：:·、\u3000 ]*?)\s+([A-Za-z0-9].+)$")
+_CJK_TAIL_SUFFIX_RE = re.compile(r"(?:年番|特别篇|特別篇|剧场版|劇場版|第[零〇一二三四五六七八九十百\d]+季)$")
 
 
-def _cjk_head(s):
-    """从「中文标题 + 英文全名」里截出中文部分。
+def _cjk_en_split(s):
+    """把「中文标题 + 英文全名」拆成 (清洗后的中文部分, 英文部分)。
 
-    种子名常见形态是 `凡人修仙传.A.Record.of.Mortal's.Journey.to.Immortality.S01...`，
-    点换空格后正则会把整段当剧名。这条链上有个连锁反应：
-      ① 整段拿去查 TMDB → 搜不到（返回 None）
-      ② 但它含中文，_has_cjk 为真、_ok_show 也为真
-      ③ 于是「剧名已是中文、不必再查外部服务」→ 直接拿这个垃圾名建目录
-    结果 Jellyfin 里多出一部不存在的剧，还把本来正确的条目从原目录挤走。
-
-    只在英文部分 ≥4 个词时才截：`A Record of Mortal s Journey tommortality` 是
-    发布名残留；而 `三体 3 Body Problem` 这种 1~2 个词的可能是正式副标题，不能动。
+    PT 站常见形态：
+      `海贼王 One Piece`（2 词）
+      `斗破苍穹年番 Fights Break Sphere`（3 词 + 中文年番后缀）
+      `凡人修仙传 A Record of Mortal's Journey to Immortality`（7 词）
+    要求英文部分至少 2 个有效词且含字母（避免误拆 `三体 2` / `EVA 01`）。
     """
     t = (s or "").strip()
     m = _CJK_HEAD_RE.match(t)
     if not m:
-        return ""
+        return "", ""
     head = m.group(1).strip()
-    tail = t[m.end(1):].strip()
-    if len(head) < 2 or len(tail.split()) < 4:
-        return ""
+    tail = m.group(2).strip()
+    words = [w for w in tail.split() if re.search(r"[A-Za-z]", w)]
+    if len(head) < 2 or len(words) < 2:
+        return "", ""
+    head_clean = _CJK_TAIL_SUFFIX_RE.sub("", head).strip()
+    return (head_clean if len(head_clean) >= 2 else head), tail
+
+
+def _cjk_head(s):
+    """兼容旧调用：从「中文标题 + 英文全名」里截出中文部分。"""
+    head, _tail = _cjk_en_split(s)
     return head
 
 
@@ -6188,20 +6193,23 @@ def _organize_entry_impl(path, cat, infer_kind=False):
         # 外部识别，最后拿发布名建目录（Jellyfin 里多一部不存在的剧）。
         # meta 里已有用户确认的片名时不动它。
         if show and not (meta and meta.get("title")):
-            head = _cjk_head(show)
+            head, en_tail = _cjk_en_split(show)
+            info_head = None
             if head:
                 info_head = tmdb_show(head)
-                if info_head and info_head.get("title"):
-                    show = _safe_name(info_head["title"])
-                    fill = {"title": show, "year": info_head.get("year") or "",
-                            "original": info_head.get("original") or "",
-                            "tmdb_id": info_head.get("tmdb_id") or "", "kind": "tv"}
-                    if meta:
-                        for k, v in fill.items():
-                            if not meta.get(k):
-                                meta[k] = v
-                    else:
-                        meta = fill
+            if (not info_head or not info_head.get("title")) and en_tail:
+                info_head = tmdb_show(en_tail)
+            if info_head and info_head.get("title"):
+                show = _safe_name(info_head["title"])
+                fill = {"title": show, "year": info_head.get("year") or "",
+                        "original": info_head.get("original") or "",
+                        "tmdb_id": info_head.get("tmdb_id") or "", "kind": "tv"}
+                if meta:
+                    for k, v in fill.items():
+                        if not meta.get(k):
+                            meta[k] = v
+                else:
+                    meta = fill
         season = (meta.get("season") if (meta and meta.get("season") is not None) else ep.get("season"))
         # 英文剧名 → TMDB 反查中文名 + tmdb_id：目录直接用中文，不必等 Jellyfin 刮削
         if show and not (meta and meta.get("tmdb_id")):

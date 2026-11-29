@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { Film, Lock, RefreshCw, Search, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiUrl, resolvePortalUrls, type LibraryGroup } from '@/lib/api'
+import { api, apiUrl, resolvePortalUrls } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -30,7 +30,7 @@ export function LibraryPage() {
   const [kind, setKind] = useState<string>('all')
   const [q, setQ] = useState(searchParams.get('q') || '')
   const [sortBy, setSortBy] = useState<'recent' | 'title' | 'year' | 'eps'>('recent')
-  const [selected, setSelected] = useState<LibraryGroup | null>(null)
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
 
   const libQ = useQuery({
     queryKey: ['library'],
@@ -54,6 +54,10 @@ export function LibraryPage() {
 
   const groups = libQ.data?.groups || []
   const mediaGroups = useMemo(() => groups.filter((g) => g.kind !== 'adult'), [groups])
+  const selected = useMemo(
+    () => (selectedKey ? mediaGroups.find((g) => g.key === selectedKey) ?? null : null),
+    [mediaGroups, selectedKey],
+  )
 
   const mediaCounts = useMemo(() => {
     const m: Record<string, number> = { all: mediaGroups.length }
@@ -238,7 +242,7 @@ export function LibraryPage() {
               <button
                 key={g.key}
                 type="button"
-                onClick={() => setSelected(g)}
+                onClick={() => setSelectedKey(g.key)}
                 className="group flex flex-col text-left focus:outline-none cursor-pointer"
               >
                 <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300 group-hover:-translate-y-1 group-hover:border-blue-400/40">
@@ -295,7 +299,7 @@ export function LibraryPage() {
       <LibraryDetailModal
         group={selected}
         jellyfinUrl={portalUrls.jellyfin}
-        onClose={() => setSelected(null)}
+        onClose={() => setSelectedKey(null)}
       />
     </div>
   )

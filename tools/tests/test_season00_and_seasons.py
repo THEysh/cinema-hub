@@ -86,13 +86,26 @@ def main():
     finally:
         O.DISKS[:] = orig_disks
 
-    print("[3] Frontend LibraryDetailModal renders per-season tabs & missing episode notice")
+    print("[3] _cjk_en_split extracts CJK head & English tail for 2-3 word PT titles")
+    check(O._cjk_en_split("海贼王 One Piece") == ("海贼王", "One Piece"),
+          f"2-word English split: {O._cjk_en_split('海贼王 One Piece')}")
+    check(O._cjk_en_split("斗破苍穹年番 Fights Break Sphere") == ("斗破苍穹", "Fights Break Sphere"),
+          f"3-word + 年番 suffix stripped: {O._cjk_en_split('斗破苍穹年番 Fights Break Sphere')}")
+    check(O._cjk_en_split("三体 2") == ("", ""),
+          f"short numeric suffix not falsely split: {O._cjk_en_split('三体 2')}")
+
+    print("[4] Frontend LibraryDetailModal & LibraryPage checks")
     modal_src = open(
         os.path.join(ROOT, "web", "src", "components", "library", "LibraryDetailModal.tsx"),
         encoding="utf-8",
     ).read()
+    lib_src = open(
+        os.path.join(ROOT, "web", "src", "pages", "LibraryPage.tsx"),
+        encoding="utf-8",
+    ).read()
     check("分季剧集清单" in modal_src and "setActiveSeason" in modal_src, "LibraryDetailModal has season tabs")
     check("特别篇 S00" in modal_src, "Season 00 labeled as 特别篇 S00")
+    check("selectedKey" in lib_src, "LibraryPage tracks live selectedKey (no stale modal snapshot)")
 
     print(f"\nResult: {'ALL PASSED' if FAILS == 0 else f'{FAILS} FAILED'}")
     return 1 if FAILS else 0

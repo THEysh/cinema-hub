@@ -5454,10 +5454,22 @@ def library_payload(include_adult=True):
                 "key": key, "kind": kind, "title": title,
                 "year": year, "tmdb_id": tid, "tmk": tmk,
                 "items": [], "ts": 0.0, "failed": 0, "disks": [],
-                "targets": set(), "eps": set(),
+                "targets": set(), "eps": set(), "seasons": {},
             }
         g["items"].append(it)
         g["eps"].update(it["episodes"])
+        if kind == "tv":
+            _se_re = re.compile(r"(?i)S(\d{1,2})\s*[._-]?\s*E(?:P)?(\d{1,4})")
+            _fpaths = [str((f or {}).get("to") or "") for f in (r.get("files") or []) if isinstance(f, dict)]
+            if not _fpaths and tgt:
+                _fpaths = [tgt]
+            for _fp in _fpaths:
+                _mse = _se_re.search(os.path.basename(_fp))
+                if _mse:
+                    _sn, _en = int(_mse.group(1)), int(_mse.group(2))
+                    if 0 <= _sn <= 100 and _en > 0:
+                        g["seasons"].setdefault(_sn, set()).add(_en)
+                        g["eps"].add(_en)
         if tgt:
             g["targets"].add(tgt)
         g["ts"] = max(g["ts"], it["ts"])
@@ -5524,7 +5536,8 @@ def library_payload(include_adult=True):
             ts = max(ts, _fnum(it.get("ts")))
 
         if tid:
-            poster = "/api/library/poster?k=%s&id=%s" % (tmk, tid)
+            poster = "/api/library/poster?k=%s&id=%s&jf_id=%s" % (
+                tmk, tid, urllib.parse.quote(ji["jf_id"]))
             card_key = "%s:%s" % (tmk, tid)
         else:
             poster = "/api/jf/poster?id=%s" % urllib.parse.quote(ji["jf_id"])
@@ -5585,12 +5598,18 @@ def library_payload(include_adult=True):
             rel = _r.strip("/") if isinstance(_r, str) else ""
             if adult_cover_path(rel):
                 cover = "/api/adult/cover?rel=" + urllib.parse.quote(rel)
+        rec_seasons = [
+            {"season": s, "eps": sorted(es), "count": len(es)}
+            for s, es in sorted((g.get("seasons") or {}).items(), key=lambda kv: (kv[0] == 0, kv[0]))
+        ]
+        rec_n_eps = sum(x["count"] for x in rec_seasons) if rec_seasons else len(eps)
         out.append({
             "key": g["key"], "kind": g["kind"], "title": g["title"],
             "year": g["year"], "tmdb_id": g["tmdb_id"], "tmk": g["tmk"],
             "source": "record",
             "poster": poster, "cover": cover,
-            "eps": eps, "n_eps": len(eps),
+            "eps": eps, "n_eps": rec_n_eps,
+            "seasons": rec_seasons, "n_seasons": len(rec_seasons),
             "files": len(targets) or len(items),
             "count": len(items), "ts": g["ts"], "failed": g["failed"],
             "disks": sorted(g["disks"]), "items": items,
@@ -10017,19 +10036,43 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/library/poster":
             # 卡片海报：按 tmdb_id 现查海报路径，再走 /api/poster 那套转发 + 落盘缓存。
-            # 没有海报时回 404（而不是 1×1 透明图）：前端 <img onerror> 会换成本地
-            # 字母占位块，比一块空白好看；404 带 no-store，下次还会重新试。
+            # 若 TMDB 不可达/无图且带了 jf_id，自动回落到 Jellyfin 本地海报，避免片库封面空白。
             k = (qs.get("k") or [""])[0]
             tid = (qs.get("id") or [""])[0]
             s = (qs.get("s") or ["w342"])[0]
+            jf_fb = (qs.get("jf_id") or [""])[0].strip()
             if k not in ("movie", "tv") or not tid.isdigit():
                 self._send(400, "参数不对", "text/plain; charset=utf-8")
                 return
             if s not in ("w185", "w342", "w500", "w780"):
                 s = "w342"
+
+            def _try_jf_fallback():
+                if not (jf_fb and organizer.JF_URL and organizer.JF_KEY):
+                    return False
+                try:
+                    jurl = (organizer.JF_URL.rstrip("/")
+                            + "/Items/%s/Images/Primary?fillWidth=420&quality=88"
+                            % urllib.parse.quote(jf_fb))
+                    jreq = urllib.request.Request(
+                        jurl,
+                        headers={"Authorization": f'MediaBrowser Token="{organizer.JF_KEY}"'},
+                    )
+                    with urllib.request.urlopen(jreq, timeout=5) as jr:
+                        jdata = jr.read()
+                        jct = jr.headers.get("Content-Type") or "image/jpeg"
+                    if jdata:
+                        self._send(200, jdata, jct, cache="public, max-age=3600")
+                        return True
+                except Exception:      # noqa: BLE001
+                    return False
+                return False
+
             try:
                 p = lib_poster_path(k, tid)
                 if not p:
+                    if _try_jf_fallback():
+                        return
                     self._send(404, "没有海报", "text/plain; charset=utf-8",
                                cache="no-store")
                     return
@@ -10037,11 +10080,15 @@ class Handler(BaseHTTPRequestHandler):
                     f"https://image.tmdb.org/t/p/{s}{p}")
                 cache = "public, max-age=604800, immutable" if ok else "no-store"
                 if not ok:
+                    if _try_jf_fallback():
+                        return
                     self._send(404, "没取到图", "text/plain; charset=utf-8",
                                cache=cache)
                     return
                 self._send(200, data, ctype, cache=cache)
             except Exception as exc:            # noqa: BLE001
+                if _try_jf_fallback():
+                    return
                 self._send(500, f"{type(exc).__name__}: {exc}",
                            "text/plain; charset=utf-8")
             return
