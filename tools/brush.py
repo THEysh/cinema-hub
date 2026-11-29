@@ -1249,22 +1249,38 @@ def _qb_brush_map():
     return {r["hash"]: r for r in rows if r.get("hash")}, True
 
 
+def _hashes_arg(hashes):
+    """qB 的 hashes 参数要的是 `h1|h2` 字符串。
+
+    ★ 2026-11-29 踩坑：`_keep_claim` 传的是 `[h]` 列表，form-urlencode 之后变成
+      `hashes=['abcd…']`，qB 认不出、**不报错也不生效**，于是 brush 标签永远摘不掉。
+      标签没摘 → 种子仍在 `tag=brush` 里 → `_sync_records` 又把它当「失控种子」补回
+      刷流列表 → 页面上「消失一下又冒出来」，而且「保留入库」按钮还挂着。
+      统一在这里归一，调用方传列表 / 字符串都安全。
+    """
+    if isinstance(hashes, (list, tuple, set)):
+        return "|".join(str(x) for x in hashes if x)
+    return str(hashes or "")
+
+
 def _qb_add_tags(hashes, tags):
     """追加 tag（不覆盖已有 tag）。qB 不认这套接口时返回 False，不影响主流程。"""
-    if not hashes:
+    hs = _hashes_arg(hashes)
+    if not hs:
         return False
     try:
-        _qb.call("/api/v2/torrents/addTags", {"hashes": hashes, "tags": tags})
+        _qb.call("/api/v2/torrents/addTags", {"hashes": hs, "tags": tags})
         return True
     except Exception:                 # noqa: BLE001
         return False
 
 
 def _qb_remove_tags(hashes, tags):
-    if not hashes:
+    hs = _hashes_arg(hashes)
+    if not hs:
         return False
     try:
-        _qb.call("/api/v2/torrents/removeTags", {"hashes": hashes, "tags": tags})
+        _qb.call("/api/v2/torrents/removeTags", {"hashes": hs, "tags": tags})
         return True
     except Exception:                 # noqa: BLE001
         return False
@@ -1441,7 +1457,19 @@ def _keep_claim(h, it, info):
             time.sleep(1)
     if save2 != dest:
         return False, "落点没变过来（qB 仍指向 %s）" % (save2 or "未知位置")
-    _qb_remove_tags([h], "brush")      # 交出去：刷流从此不管它
+    # 交出去：刷流从此不管它。★ 摘完必须回读确认 —— qB 对「认不出的 hashes」不报错，
+    # 标签没摘掉就 pop 记录，下一轮 _sync_records 会把它当失控种子又补回来。
+    tag_gone = False
+    for i in range(3):
+        _qb_remove_tags(h, "brush")
+        info3 = _qb_info(h) or {}
+        tags3 = [t.strip() for t in str(info3.get("tags") or "").split(",")]
+        if "brush" not in tags3:
+            tag_gone = True
+            break
+        time.sleep(0.5)
+    if not tag_gone:
+        return False, "qB 没摘掉 brush 标签（下一轮自动重试）"
     with _lock:
         cur = _keeps.get(h)
         if cur:
@@ -1519,6 +1547,34 @@ def keep_unmark(h):
     _keep_save()
     _log("取消保留：%s" % (cur.get("name") or h)[:40])
     return 200, {"ok": True}
+
+
+def _reconcile_keeps(alive):
+    """自愈：已转正（downloading/ingesting/done）的保留种不许再留在刷流区。
+
+    历史上标签没摘掉（见 `_hashes_arg`）会留下「既在保留队列、又在刷流列表」的脏数据：
+    这里每轮对账时把它们从刷流记录里摘掉，并补摘 qB 上残留的 brush 标签。
+    """
+    if not _keeps:
+        return 0
+    fixed = 0
+    for h, kp in list(_keeps.items()):
+        if kp.get("state") not in ("downloading", "ingesting", "done"):
+            continue
+        dirty = False
+        with _lock:
+            if h in _state["items"]:
+                _state["items"].pop(h, None)
+                dirty = True
+        if h in (alive or {}):
+            _qb_remove_tags(h, "brush")
+            dirty = True
+        if dirty:
+            fixed += 1
+    if fixed:
+        _save()
+        _log("对账：%d 条已转正的保留种从刷流区摘出" % fixed)
+    return fixed
 
 
 def _keep_tick(alive=None):
@@ -1889,6 +1945,10 @@ def _sync_records(alive, dry=False):
     for h, r in alive.items():
         if h in _state["items"]:
             continue
+        if h in _keeps:
+            # ★ 已标「保留」的种已经转正成普通下载：qB 下载中的分片还躺在 brush 目录
+            #   （content_path 仍指向 brush 根），不能再当「失控种子」补回刷流列表。
+            continue
         save = (r.get("save_path") or "").replace("\\", "/")
         content = (r.get("content_path") or "").replace("\\", "/")
         if not _on_brush_root(save) and not _on_brush_root(content):
@@ -1964,6 +2024,7 @@ def clean():
         return 0
     if (_state.get("error") or "") == _QB_DOWN_MSG:
         _state["error"] = ""            # qB 回来了，把上一轮的原因清掉
+    _reconcile_keeps(alive)
     _sync_records(alive)
     now = time.time()
     frozen = (not _cfg.get("enabled")) or _proxy_blocked()
@@ -2416,6 +2477,9 @@ def status():
                 free_left_h = round((float(fe) - now) / 3600.0, 1)
             except (TypeError, ValueError):
                 free_left_h = None
+        if h in _keeps:
+            # 标了保留的种只出现在「保留 · 转正入库队列」，不再挂在「正在刷流」里
+            continue
         items.append({
             "hash": h, "tid": it.get("tid"), "name": it.get("name"),
             "size": int(_num_or(info.get("size") or it.get("size"), 0)),

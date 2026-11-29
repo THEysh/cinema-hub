@@ -216,6 +216,8 @@ export function BrushSection() {
 
   // Inline Keep (category picker) popover state
   const [keepTargetHash, setKeepTargetHash] = useState<string | null>(null)
+  // 已点「保留入库」的 hash：立刻从「正在刷流」收起，之后只出现在「保留 · 转正入库队列」
+  const [keptHashes, setKeptHashes] = useState<Record<string, true>>({})
 
   // GC preview report state
   const [gcPreview, setGcPreview] = useState<BrushGcResp | null>(null)
@@ -406,18 +408,41 @@ export function BrushSection() {
 
   const keepMut = useMutation({
     mutationFn: ({ hash, cat }: { hash: string; cat: string }) => api.brushKeep(hash, cat),
-    onSuccess: (r) => {
-      if (r.ok === false) return toast.error(r.error || r.msg || '标记保留失败')
+    onMutate: ({ hash }) => {
+      // 点击瞬间就从「正在刷流」收起，避免等服务端回包期间闪烁或重复点击
+      setKeptHashes((prev) => ({ ...prev, [hash]: true }))
       setKeepTargetHash(null)
+    },
+    onSuccess: (r, vars) => {
+      if (r.ok === false) {
+        setKeptHashes((prev) => {
+          const next = { ...prev }
+          delete next[vars.hash]
+          return next
+        })
+        return toast.error(r.error || r.msg || '标记保留失败')
+      }
       toast.success(r.note ? `已标记保留，稍后重试移出：${r.note}` : '已移出刷流区，转为普通下载并将在下完后自动入库')
       refreshAll()
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error, vars) => {
+      setKeptHashes((prev) => {
+        const next = { ...prev }
+        delete next[vars.hash]
+        return next
+      })
+      toast.error(e.message)
+    },
   })
 
   const unkeepMut = useMutation({
     mutationFn: (hash: string) => api.brushUnkeep(hash),
-    onSuccess: () => {
+    onSuccess: (_r, hash) => {
+      setKeptHashes((prev) => {
+        const next = { ...prev }
+        delete next[hash]
+        return next
+      })
       toast.success('已移出保留记录')
       refreshAll()
     },
@@ -505,7 +530,10 @@ export function BrushSection() {
 
   const st = stQ.data
   const enabled = !!st?.enabled
-  const items = st?.items || []
+  const items = useMemo(
+    () => (st?.items || []).filter((it) => !it.keep && !keptHashes[it.hash]),
+    [st?.items, keptHashes],
+  )
   const keeps = st?.keeps || []
   const rawRows = candQ.data?.rows || []
   const qb = st?.qb

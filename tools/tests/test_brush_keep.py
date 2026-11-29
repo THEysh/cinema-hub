@@ -88,15 +88,22 @@ class FakeQB:
         if path == "/api/v2/torrents/setLocation":
             if not self.stay_put:
                 loc = (form or {}).get("location") or ""
+                # ★ 真 qB 的 hashes 是 `h1|h2` 字符串，按 | 切开精确匹配；
+                #   旧版这里用「子串包含」，把调用方误传的列表也当成命中，
+                #   于是 `_qb_remove_tags([h])` 的 bug 在测试里一直是绿的。
+                want = set(str((form or {}).get("hashes") or "").split("|"))
                 for r in self.rows:
-                    if r["hash"] in str((form or {}).get("hashes") or ""):
+                    if r["hash"] in want:
                         r["save_path"] = loc
-                        r["content_path"] = loc + "/" + r["name"]
+                        # 没下完的种：qB 把分片留在「未完成目录」，content_path 仍在老位置
+                        if float(r.get("progress") or 0) >= 1.0:
+                            r["content_path"] = loc + "/" + r["name"]
             return ""
         if path == "/api/v2/torrents/removeTags":
             tags = [t.strip() for t in str((form or {}).get("tags") or "").split(",")]
+            want = set(str((form or {}).get("hashes") or "").split("|"))
             for r in self.rows:
-                if r["hash"] in str((form or {}).get("hashes") or ""):
+                if r["hash"] in want:
                     r["tags"] = ",".join(t for t in str(r.get("tags") or "").split(",")
                                          if t.strip() and t.strip() not in tags)
             return ""
@@ -348,25 +355,86 @@ def main():
           "老状态名（waiting）迁移成 claiming，不会卡死")
     brush.KEEP_FILE = os.path.join(TMP, "brush_keep.json")
 
-    print("\n[10] 前端接线")
-    src = open(os.path.join(TOOLS, "index.html"), encoding="utf-8").read()
+    print("\n[10] 前端接线（v2 React 版；旧 tools/index.html 已下线）")
+    src = open(os.path.join(os.path.dirname(TOOLS), "web", "src", "components", "admin",
+                            "BrushSection.tsx"), encoding="utf-8").read()
     for frag, why in (
-        ("function brRenderSaved", "保留卡片有渲染函数"),
-        ('data-act="keepit"', "行内「保留」按钮"),
-        ('data-act="unkeep"', "取消保留按钮"),
-        ('data-act="keepretry"', "失败态的「重试」按钮"),
-        ("const uiPick =", "下拉选择对话框（选落点分类）"),
-        ("/api/brush/keep", "前端打的是保留接口"),
-        ("保留 · 下完自动入库", "卡片标题"),
-        ("正在移出刷流", "状态机文案：正在移出"),
-        ("已移出 · 下载中", "状态机文案：已移出下载中"),
-        ("下完了 · 等入库", "状态机文案：等入库"),
-        ("brRenderSaved();", "状态轮询里会重绘这张卡"),
+        ("api.brushKeep(hash, cat)", "前端打的是保留接口"),
+        ("api.brushUnkeep(hash)", "有取消保留"),
+        ("保留入库", "行内「保留入库」按钮"),
+        ("已保留 · 转正入库队列", "保留队列卡片"),
+        ("重试移出", "失败态的「重试移出」按钮"),
+        ("keptHashes", "点击瞬间就从「正在刷流」收起（不闪烁）"),
+        ("!it.keep", "带保留标记的条目不再显示「保留入库」按钮"),
     ):
         check(frag in src, why)
     srv = open(os.path.join(TOOLS, "server.py"), encoding="utf-8").read()
     check('parsed.path == "/api/brush/keep"' in srv, "路由 /api/brush/keep 已接")
     check("brush.keep_mark" in srv and "brush.keep_unmark" in srv, "标记/取消都接了")
+
+    print("\n[11] 回归：点「保留入库」后条目闪一下又回来 / 按钮还在（标签没摘掉）")
+    G = "e" * 40
+    # 下载中的种：setLocation 后 save_path 变了，但 content_path 仍在 brush 根（未完成目录）
+    rg = row(G, "Ghost.in.the.Shell.1995", BR1, 0.48)
+    qb = FakeQB([rg])
+    brush._qb = qb
+    reset({G: item("Ghost.in.the.Shell.1995")})
+    code, out = brush.keep_mark(G, "movies")
+    check(code == 200 and not out.get("note"), "下载中的种也能一次转正", out)
+    check("brush" not in str(rg.get("tags") or ""),
+          "qB 里 brush 标签真的摘掉了（hashes 必须是 h1|h2 字符串，传列表 qB 会静默忽略）",
+          rg.get("tags"))
+    rm = [c[1].get("hashes") for c in qb.calls if c[0] == "/api/v2/torrents/removeTags"]
+    check(rm and all(isinstance(x, str) and "[" not in x for x in rm),
+          "removeTags 收到的是干净的 hash 字符串", rm)
+    check(rg["content_path"].startswith(BR1),
+          "（场景复现）qB 下载中 content_path 仍指向 brush 根", rg["content_path"])
+    for _ in range(3):
+        brush.clean()
+    check(G not in brush._state["items"],
+          "clean() 多轮之后，保留种也不会被对账「补回」刷流列表（不再闪回）",
+          list(brush._state["items"].keys()))
+    st = brush.status()
+    check(all(i["hash"] != G for i in st["items"]),
+          "「正在刷流」列表里没有它（按钮自然也不在）", [i["hash"] for i in st["items"]])
+    check(any(k["hash"] == G for k in st["keeps"]),
+          "只出现在「保留 · 转正入库队列」", [k["hash"] for k in st["keeps"]])
+
+    print("\n[12] 自愈：历史脏数据（既在保留名单、又在刷流记录里、标签还挂着）")
+    rg2 = row(G, "Ghost.in.the.Shell.1995", dest_of("d1", "movies"), 0.50)
+    rg2["content_path"] = BR1 + "/Ghost.in.the.Shell.1995"          # 仍在 brush 根
+    qb = FakeQB([rg2])
+    brush._qb = qb
+    reset({G: item("Ghost.in.the.Shell.1995", by="sync")},
+          {G: keep(G, "movies", state="downloading")})
+    st = brush.status()
+    check(all(i["hash"] != G for i in st["items"]),
+          "脏数据下 status 也不把保留种当刷流条目展示", [i["hash"] for i in st["items"]])
+    brush.clean()
+    check(G not in brush._state["items"], "clean() 把它从刷流记录里摘掉")
+    check("brush" not in str(rg2.get("tags") or ""), "并补摘 qB 上残留的 brush 标签", rg2.get("tags"))
+    check(brush._keep_get(G).get("state") == "downloading", "保留状态不受影响，继续等下载")
+
+    print("\n[13] 摘标签失败时不假装转正（回读校验）")
+    class _StubbornQB(FakeQB):
+        def call(self, path, form=None, retry=True):
+            if path == "/api/v2/torrents/removeTags":
+                self.calls.append((path, dict(form or {})))
+                return ""                       # 吞掉请求：标签不会变
+            return FakeQB.call(self, path, form, retry)
+    rg3 = row(G, "Ghost.in.the.Shell.1995", BR1, 0.30)
+    brush._qb = _StubbornQB([rg3])
+    reset({G: item("Ghost.in.the.Shell.1995")})
+    code, out = brush.keep_mark(G, "movies")
+    check(code == 200 and "标签" in str(out.get("note") or ""),
+          "标签摘不掉 → 报 note（下一轮重试），而不是默默当成功", out)
+    check(G in brush._state["items"] and brush._keep_get(G).get("state") == "claiming",
+          "仍留在刷流记录里、状态 claiming（不脱管）")
+
+    print("\n[14] _hashes_arg：列表 / 字符串都归一成 h1|h2")
+    check(brush._hashes_arg([A, B]) == A + "|" + B, "列表 → a|b")
+    check(brush._hashes_arg(A) == A, "字符串原样")
+    check(brush._hashes_arg(None) == "" and brush._hashes_arg([]) == "", "空值 → 空串")
 
     shutil.rmtree(TMP, ignore_errors=True)
     organizer.cats = _orig_cats
