@@ -19,6 +19,7 @@ import {
   HardDrive,
   Info,
   KeyRound,
+  ListChecks,
   Loader2,
   Pause,
   Play,
@@ -50,6 +51,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { MediaDetailModal } from '@/components/media/MediaDetailModal'
+import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
 
 /**
  * Backend speed_hist entries are `[ts, dl_speed, up_speed]`:
@@ -199,10 +201,18 @@ export function BrushSection() {
   const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
   const [metaLoading, setMetaLoading] = useState(false)
   const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
+  const [parseTarget, setParseTarget] = useState<{
+    url: string
+    title: string
+    cat_key?: string
+    cat_path?: string
+    meta?: MetaItem
+    isExistingQb?: boolean
+  } | null>(null)
   const metaFetchedRef = useRef<Set<string>>(new Set())
   const metaInFlightRef = useRef(false)
   const metaAbortRef = useRef<AbortController | null>(null)
-  const candSentinelRef = useRef<HTMLDivElement | null>(null)
+  const [candSentinelEl, setCandSentinelEl] = useState<HTMLDivElement | null>(null)
 
   // Inline Keep (category picker) popover state
   const [keepTargetHash, setKeepTargetHash] = useState<string | null>(null)
@@ -508,12 +518,17 @@ export function BrushSection() {
   const diskList = disksQ.data?.disks || []
 
   // Combine server active tids + optimistic newly-added tids so added items disappear immediately
-  const activeTidSet = useMemo(() => {
+  const { activeTidSet, activeHashByTid } = useMemo(() => {
     const s = new Set<string>(Object.keys(optimisticTids))
+    const byTid = new Map<string, string>()
     for (const it of items) {
-      if (it.tid) s.add(String(it.tid))
+      if (it.tid) {
+        const key = String(it.tid)
+        s.add(key)
+        if (it.hash) byTid.set(key, it.hash)
+      }
     }
-    return s
+    return { activeTidSet: s, activeHashByTid: byTid }
   }, [items, optimisticTids])
 
   // Total disk free bytes for live quota preview in settings
@@ -566,21 +581,20 @@ export function BrushSection() {
 
   const displayedCandidates = useMemo(() => visibleRows.slice(0, candLimit), [visibleRows, candLimit])
 
-  // Auto-load next 24 candidates on scroll
+  // Auto-load next 24 candidates on scroll (callback-ref backed)
   useEffect(() => {
-    const el = candSentinelRef.current
-    if (!el || candLimit >= visibleRows.length) return
+    if (!candSentinelEl || candLimit >= visibleRows.length) return
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
           setCandLimit((n) => Math.min(visibleRows.length, n + 24))
         }
       },
-      { rootMargin: '300px' },
+      { rootMargin: '360px' },
     )
-    io.observe(el)
+    io.observe(candSentinelEl)
     return () => io.disconnect()
-  }, [candLimit, visibleRows.length])
+  }, [candSentinelEl, candLimit, visibleRows.length])
 
   // Stream TMDB recognition for non-adult active items + currently displayed candidates (batch 20)
   const [metaTick, setMetaTick] = useState(0)
@@ -1655,7 +1669,31 @@ export function BrushSection() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        title="解析种子内文件列表、预览图片或调整下载文件"
+                        onClick={() =>
+                          setParseTarget({
+                            url: `qbtorrent:${it.hash}`,
+                            title: it.name,
+                            cat_key:
+                              it.mode === 'adult'
+                                ? 'adult'
+                                : meta?.kind === 'tv'
+                                  ? 'tv'
+                                  : meta?.kind === 'movie'
+                                    ? 'movies'
+                                    : undefined,
+                            meta,
+                            isExistingQb: true,
+                          })
+                        }
+                      >
+                        <ListChecks className="h-3.5 w-3.5" />
+                        解析文件
+                      </Button>
                       <Button
                         size="xs"
                         variant={pickingKeep ? 'default' : 'secondary'}
@@ -2008,42 +2046,69 @@ export function BrushSection() {
                     </div>
                   </div>
 
-                  {already ? (
-                    <Button size="sm" variant="ghost" disabled className="shrink-0 text-emerald-400">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      已在刷流
-                    </Button>
-                  ) : (
+                  <div className="flex items-center gap-2 shrink-0">
                     <Button
                       size="sm"
-                      variant={noRoom ? 'secondary' : 'default'}
-                      disabled={Boolean(addingTid) || noRoom}
-                      title={noRoom ? '当前磁盘刷流配额放不下，请先调大配额或放弃旧种' : '立即加入刷流队列'}
-                      className="shrink-0"
-                      onClick={() => addMut.mutate({ tid: c.tid, mode: c.mode })}
+                      variant="secondary"
+                      title="解析种子内文件列表，可预览图片或选集直接下载入库"
+                      onClick={() => {
+                        const existingHash = activeHashByTid.get(String(c.tid))
+                        setParseTarget({
+                          url: existingHash ? `qbtorrent:${existingHash}` : `mteam:${c.tid}`,
+                          title: c.name,
+                          cat_key:
+                            c.mode === 'adult'
+                              ? 'adult'
+                              : meta?.kind === 'tv'
+                                ? 'tv'
+                                : meta?.kind === 'movie'
+                                  ? 'movies'
+                                  : undefined,
+                          meta,
+                          isExistingQb: Boolean(existingHash),
+                        })
+                      }}
                     >
-                      {isAdding ? (
-                        <>
-                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                          加入中…
-                        </>
-                      ) : noRoom ? (
-                        '配额不足'
-                      ) : (
-                        <>
-                          <Plus className="h-3.5 w-3.5" />
-                          加入刷流
-                        </>
-                      )}
+                      <ListChecks className="h-3.5 w-3.5" />
+                      解析文件
                     </Button>
-                  )}
+                    {already ? (
+                      <Button size="sm" variant="ghost" disabled className="shrink-0 text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        已在刷流
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant={noRoom ? 'secondary' : 'default'}
+                        disabled={Boolean(addingTid) || noRoom}
+                        title={noRoom ? '当前磁盘刷流配额放不下，请先调大配额或放弃旧种' : '立即加入刷流队列'}
+                        className="shrink-0"
+                        onClick={() => addMut.mutate({ tid: c.tid, mode: c.mode })}
+                      >
+                        {isAdding ? (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            加入中…
+                          </>
+                        ) : noRoom ? (
+                          '配额不足'
+                        ) : (
+                          <>
+                            <Plus className="h-3.5 w-3.5" />
+                            加入刷流
+                          </>
+                        )}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )
             })}
 
             {/* Scroll Sentinel + Fallback Load More */}
             {candLimit < visibleRows.length && (
-              <div ref={candSentinelRef} className="flex items-center justify-center pt-2">
+              <div ref={setCandSentinelEl} className="flex items-center justify-center pt-2">
                 <Button
                   size="sm"
                   variant="secondary"
@@ -2080,6 +2145,9 @@ export function BrushSection() {
           )}
         </section>
       )}
+      {/* Torrent File Parser & Selective Download Modal (same as SearchPage!) */}
+      <TorrentFilesModal target={parseTarget} onClose={() => setParseTarget(null)} />
+
       {/* TMDB Detail Modal (same experience as SearchPage!) */}
       <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
     </div>

@@ -100,11 +100,10 @@ export function SearchPage() {
   const [elapsed, setElapsed] = useState<number | null>(null)
   const [showCovGrid, setShowCovGrid] = useState(true)
 
-  // TMDB auto-recognition cache (title -> MetaItem) + infinite-scroll progressive quota
+  // TMDB auto-recognition cache (title -> MetaItem) + unified scroll-driven progressive window
   const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
   const [metaLoading, setMetaLoading] = useState(false)
-  const [tmdbQuota, setTmdbQuota] = useState(20)
-  const [renderLimit, setRenderLimit] = useState(40)
+  const [renderLimit, setRenderLimit] = useState(20)
   const [metaTick, setMetaTick] = useState(0)
   const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
 
@@ -147,8 +146,7 @@ export function SearchPage() {
   const metaAbortRef = useRef<AbortController | null>(null)
   const metaFetchedRef = useRef<Set<string>>(new Set())
   const metaInFlightRef = useRef(false)
-  const metaSentinelRef = useRef<HTMLDivElement | null>(null)
-  const listSentinelRef = useRef<HTMLDivElement | null>(null)
+  const [listSentinelEl, setListSentinelEl] = useState<HTMLDivElement | null>(null)
 
   const sourcesQ = useQuery({
     queryKey: ['sources'],
@@ -176,8 +174,7 @@ export function SearchPage() {
       setActiveQ(q)
       setRows([])
       setMetaMap({})
-      setTmdbQuota(20)
-      setRenderLimit(40)
+      setRenderLimit(20)
       setSrcState({})
       setResolved(null)
       setWantRng(null)
@@ -398,36 +395,28 @@ export function SearchPage() {
     })
   }, [visibleRows, wantRng])
 
-  // Reset progressive quota & render window when filters or sort change
+  // Reset progressive render window when filters or sort change
   useEffect(() => {
-    setTmdbQuota(20)
-    setRenderLimit(40)
+    setRenderLimit(20)
   }, [fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
 
-  // Total recognizable (non-adult) units in current filtered list
-  const recognizableTotal = useMemo(() => {
-    let n = 0
-    for (const u of renderUnits) {
-      const rep = u.t === 'grp' ? u.rows[0] : u.r
-      if (rep && !rep.adult && rep.title) n++
-    }
-    return n
-  }, [renderUnits])
+  const displayedUnits = useMemo(
+    () => renderUnits.slice(0, renderLimit),
+    [renderUnits, renderLimit],
+  )
 
-  // Progressive TMDB recognition: recognizes up to `tmdbQuota` units in batches of 20.
-  // Scrolling past the boundary automatically increments `tmdbQuota` by +20!
+  // Progressive TMDB recognition: recognizes ALL currently rendered (displayedUnits)
+  // non-adult items in batches of 20. Scrolling down expands renderLimit by +20 and
+  // automatically streams TMDB posters/ratings/overviews for the newly visible batch!
   useEffect(() => {
-    if (!renderUnits.length || metaInFlightRef.current) return
+    if (!displayedUnits.length || metaInFlightRef.current) return
     const timer = window.setTimeout(() => {
       if (metaInFlightRef.current) return
       const titles: string[] = []
       const seen = new Set<string>()
-      let scannedRecog = 0
-      for (const u of renderUnits) {
+      for (const u of displayedUnits) {
         const rep = u.t === 'grp' ? u.rows[0] : u.r
         if (!rep || rep.adult || !rep.title) continue
-        scannedRecog++
-        if (scannedRecog > tmdbQuota) break
         if (!seen.has(rep.title) && !metaFetchedRef.current.has(rep.title)) {
           seen.add(rep.title)
           titles.push(rep.title)
@@ -444,51 +433,37 @@ export function SearchPage() {
       streamMetaBatch(
         titles,
         (title, meta) => {
+          if (metaAbortRef.current !== ac) return
           setMetaMap((prev) => ({ ...prev, [title]: meta }))
         },
         ac.signal,
       )
         .catch(() => {})
         .finally(() => {
-          metaInFlightRef.current = false
-          setMetaLoading(false)
-          setMetaTick((n) => n + 1)
+          if (metaAbortRef.current === ac) {
+            metaInFlightRef.current = false
+            setMetaLoading(false)
+            setMetaTick((n) => n + 1)
+          }
         })
-    }, streaming ? 700 : 100)
+    }, streaming ? 450 : 60)
     return () => window.clearTimeout(timer)
-  }, [renderUnits, streaming, tmdbQuota, metaTick])
+  }, [displayedUnits, streaming, metaTick])
 
-  // IntersectionObserver #1: auto-advance TMDB recognition quota (+20) as user scrolls down
+  // Unified bottom IntersectionObserver (callback-ref backed so DOM remounts/rescore never detach it!)
   useEffect(() => {
-    const el = metaSentinelRef.current
-    if (!el || tmdbQuota >= recognizableTotal) return
+    if (!listSentinelEl || renderLimit >= renderUnits.length) return
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          setTmdbQuota((q) => Math.min(recognizableTotal, q + 20))
+          setRenderLimit((n) => Math.min(renderUnits.length, n + 20))
         }
       },
       { rootMargin: '420px' },
     )
-    io.observe(el)
+    io.observe(listSentinelEl)
     return () => io.disconnect()
-  }, [tmdbQuota, recognizableTotal])
-
-  // IntersectionObserver #2: auto-expand rendered DOM window (+40) as user scrolls toward bottom
-  useEffect(() => {
-    const el = listSentinelRef.current
-    if (!el || renderLimit >= renderUnits.length) return
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setRenderLimit((n) => Math.min(renderUnits.length, n + 40))
-        }
-      },
-      { rootMargin: '360px' },
-    )
-    io.observe(el)
-    return () => io.disconnect()
-  }, [renderLimit, renderUnits.length])
+  }, [listSentinelEl, renderLimit, renderUnits.length])
 
   const toggleSource = (id: string) => {
     const allIds = (sourcesQ.data?.items || []).map((x) => x.id)
@@ -1040,40 +1015,9 @@ export function SearchPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {renderUnits.slice(0, renderLimit).map((unit, idx) => {
-            const showMetaSentinel =
-              tmdbQuota < recognizableTotal && idx === Math.min(renderLimit - 1, Math.max(0, tmdbQuota - 3))
-            const sentinelNode = showMetaSentinel ? (
-              <div
-                ref={metaSentinelRef}
-                className="flex items-center justify-between gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2 text-xs text-indigo-200"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  {metaLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                  )}
-                  已识别前 {Math.min(tmdbQuota, recognizableTotal)} / {recognizableTotal} 条 TMDB 封面与简介，向下滚动自动加载更多
-                </span>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={metaLoading}
-                  onClick={() => setTmdbQuota((q) => Math.min(recognizableTotal, q + 20))}
-                >
-                  立即加载下 20 条
-                </Button>
-              </div>
-            ) : null
-
+          {displayedUnits.map((unit, idx) => {
             if (unit.t === 'one') {
-              return (
-                <div key={`wrap-${unit.r.url || unit.r.title}-${idx}`} className="space-y-3">
-                  {renderRowCard(unit.r, idx)}
-                  {sentinelNode}
-                </div>
-              )
+              return renderRowCard(unit.r, idx)
             }
             const g = unit
             const isOpen = !!openGroups[g.key]
@@ -1091,8 +1035,8 @@ export function SearchPage() {
                 : g.rows
 
             return (
-              <div key={g.key} className="space-y-3">
               <div
+                key={g.key}
                 className="overflow-hidden rounded-2xl border border-white/[0.09] bg-[#111520]/90 transition-colors hover:border-white/[0.15]"
               >
                 {/* Show Group Header (with TMDB mini poster) */}
@@ -1244,20 +1188,23 @@ export function SearchPage() {
                   </div>
                 )}
               </div>
-              {sentinelNode}
-              </div>
             )
           })}
 
-          {/* Bottom scroll sentinel for progressive list expansion */}
+          {/* Unified bottom scroll sentinel for progressive list + TMDB expansion */}
           {renderLimit < renderUnits.length && (
-            <div ref={listSentinelRef} className="flex items-center justify-center pt-2">
+            <div ref={setListSentinelEl} className="flex items-center justify-center pt-2">
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setRenderLimit((n) => Math.min(renderUnits.length, n + 40))}
+                onClick={() => setRenderLimit((n) => Math.min(renderUnits.length, n + 20))}
               >
-                展开更多搜索结果（已显示 {Math.min(renderLimit, renderUnits.length)} / {renderUnits.length}）
+                {metaLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                )}
+                展开更多搜索结果与 TMDB 详情（已显示 {displayedUnits.length} / {renderUnits.length}）
               </Button>
             </div>
           )}

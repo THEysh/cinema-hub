@@ -224,9 +224,14 @@ def main():
         check("api.brushNetcheck" in tsx and "v2rayN" in tsx, "UI integrates netcheck and v2rayN split-tunnel guide")
         check("streamMetaBatch" in tsx and "MediaDetailModal" in tsx and "poolScope" in tsx,
               "BrushSection integrates TMDB recognition, MediaDetailModal, and all/strict pool scope")
+        check("TorrentFilesModal" in tsx and "qbtorrent:${it.hash}" in tsx and "mteam:${c.tid}" in tsx,
+              "BrushSection integrates TorrentFilesModal for both active brush items and free candidates")
+        check("setCandSentinelEl" in tsx, "BrushSection uses callback-ref IntersectionObserver for candidate pool")
         search_tsx = open(os.path.join(ROOT, "web", "src", "pages", "SearchPage.tsx"), encoding="utf-8").read()
-        check("tmdbQuota" in search_tsx and "metaSentinelRef" in search_tsx and "IntersectionObserver" in search_tsx,
-              "SearchPage supports scroll-driven infinite TMDB recognition")
+        check("displayedUnits" in search_tsx and "setListSentinelEl" in search_tsx and "IntersectionObserver" in search_tsx,
+              "SearchPage uses unified displayedUnits + callback-ref IntersectionObserver")
+        check("metaSentinelRef" not in search_tsx and "tmdbQuota" not in search_tsx,
+              "SearchPage removed fragile mid-list metaSentinelRef / tmdbQuota split")
 
         print("[5] Proxy egress guard (netcheck + auto-pause/block + recovery)")
         orig_probe = B._probe_cf_trace
