@@ -10511,12 +10511,14 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = brush.add(str(payload.get("tid") or "").strip(), by="manual",
                                 disk=payload.get("disk"),
                                 subdir=str(payload.get("subdir") or ""))
-            self._json({"ok": ok, "msg": msg}, 200 if ok else 400)
+            self._json({"ok": ok, "msg": msg, "error": "" if ok else msg},
+                       200 if ok else 400)
             return
 
         if parsed.path == "/api/brush/drop":
             ok, msg = brush.drop(str(payload.get("hash") or "").strip())
-            self._json({"ok": ok, "msg": msg}, 200 if ok else 400)
+            self._json({"ok": ok, "msg": msg, "error": "" if ok else msg},
+                       200 if ok else 400)
             return
 
         if parsed.path == "/api/brush/keep":

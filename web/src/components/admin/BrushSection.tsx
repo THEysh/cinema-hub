@@ -1,34 +1,51 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BookmarkCheck,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Flame,
+  FolderInput,
   Gauge,
+  HardDrive,
+  Info,
   KeyRound,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  ScrollText,
   Settings2,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
-import { cn, fmtBytes, fmtSpeed } from '@/lib/utils'
+import { api, type BrushGcResp, type BrushItem } from '@/lib/api'
+import { cn, fmtBytes, fmtSpeed, qbStateLabel } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 
+/**
+ * Backend speed_hist entries are `[ts, dl_speed, up_speed]`:
+ *   index 1 = download (blue)
+ *   index 2 = upload   (emerald)
+ */
 function SpeedChart({ hist }: { hist: Array<[number, number, number]> }) {
   const pts = hist.slice(-60)
   if (pts.length < 2) return null
-  const maxVal = Math.max(1024 * 100, ...pts.flatMap(([, up, dl]) => [up || 0, dl || 0]))
+  const maxVal = Math.max(1024 * 100, ...pts.flatMap(([, dl, up]) => [dl || 0, up || 0]))
   const w = 600
-  const h = 96
+  const h = 92
   const toPath = (idx: 1 | 2) =>
     pts
       .map((p, i) => {
@@ -57,8 +74,8 @@ function SpeedChart({ hist }: { hist: Array<[number, number, number]> }) {
         </div>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} className="h-24 w-full rounded-xl border border-white/[0.06] bg-[#0B0E16]/80">
-        <path d={toPath(2)} fill="none" stroke="#3B82F6" strokeWidth="2" strokeLinejoin="round" />
-        <path d={toPath(1)} fill="none" stroke="#10B981" strokeWidth="2" strokeLinejoin="round" />
+        <path d={toPath(1)} fill="none" stroke="#3B82F6" strokeWidth="2" strokeLinejoin="round" />
+        <path d={toPath(2)} fill="none" stroke="#10B981" strokeWidth="2" strokeLinejoin="round" />
       </svg>
     </div>
   )
@@ -78,13 +95,52 @@ function fmtTrafficUnit(bytes: number | undefined | null, unit: TrafficUnit): st
   return `${val >= 100 ? val.toFixed(1) : val.toFixed(2)} ${unit}`
 }
 
+/** Clamp backend percentage (0..100) safely without double-multiplying. */
+function clampPct(p?: number | null): number {
+  const n = Number(p || 0)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(100, n)
+}
+
+const STRATEGY_PRESETS = [
+  {
+    id: 'safe',
+    name: '家宽省心',
+    desc: '低占用 · 2 并发 · 15% 配额 · 保种 24h',
+    patch: { max_active: 2, quota_ratio: 15, size_min_gb: 15, size_max_gb: 80, keep_hours: 24, dl_limit_mbps: 0 },
+  },
+  {
+    id: 'balanced',
+    name: '均衡推荐',
+    desc: '稳健刷量 · 3 并发 · 30% 配额 · 保种 24h',
+    patch: { max_active: 3, quota_ratio: 30, size_min_gb: 15, size_max_gb: 150, keep_hours: 24, dl_limit_mbps: 0 },
+  },
+  {
+    id: 'turbo',
+    name: '大盘满速',
+    desc: '吃满宽带 · 5 并发 · 50% 配额 · 保种 48h',
+    patch: { max_active: 5, quota_ratio: 50, size_min_gb: 15, size_max_gb: 200, keep_hours: 48, dl_limit_mbps: 0 },
+  },
+] as const
+
+const KEEP_STATE_META: Record<string, { label: string; variant: 'primary' | 'ok' | 'warn' | 'danger' | 'muted' }> = {
+  claiming: { label: '正在移出刷流区', variant: 'warn' },
+  downloading: { label: '普通下载中', variant: 'primary' },
+  ingesting: { label: '已下完·等待入库', variant: 'warn' },
+  done: { label: '已入库', variant: 'ok' },
+  failed: { label: '移出失败', variant: 'danger' },
+  gone: { label: '种子已不在 qB', variant: 'muted' },
+}
+
 export function BrushSection() {
   const qc = useQueryClient()
 
+  // Global qB speed limit inputs
   const [dlLim, setDlLim] = useState('')
   const [upLim, setUpLim] = useState('')
   const [limDirty, setLimDirty] = useState(false)
-  const [showCfg, setShowCfg] = useState(false)
+
+  // Traffic unit switcher
   const [trafficUnit, setTrafficUnit] = useState<TrafficUnit>(() => {
     try {
       const saved = localStorage.getItem('finder.v2.brushUnit') as TrafficUnit | null
@@ -94,6 +150,37 @@ export function BrushSection() {
     }
     return 'TB'
   })
+
+  // Collapsible panels
+  const [showCfg, setShowCfg] = useState(false)
+  const [showLog, setShowLog] = useState(false)
+
+  // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
+  const [cfgDirty, setCfgDirty] = useState(false)
+  const [modes, setModes] = useState<string[]>(['normal', 'adult'])
+  const [maxActive, setMaxActive] = useState('3')
+  const [quotaRatio, setQuotaRatio] = useState('30')
+  const [sizeMin, setSizeMin] = useState('15')
+  const [sizeMax, setSizeMax] = useState('150')
+  const [keepHours, setKeepHours] = useState('24')
+  const [brushDlLim, setBrushDlLim] = useState('0')
+  const [defaultDisk, setDefaultDisk] = useState('auto')
+
+  // Candidate UI state
+  const [modeFilter, setModeFilter] = useState<'all' | 'normal' | 'adult'>('all')
+  const [onlyFit, setOnlyFit] = useState(false)
+  const [showInBrush, setShowInBrush] = useState(false)
+  const [addingTid, setAddingTid] = useState<string | null>(null)
+  const [optimisticTids, setOptimisticTids] = useState<Record<string, true>>({})
+
+  // Inline Keep (category picker) popover state
+  const [keepTargetHash, setKeepTargetHash] = useState<string | null>(null)
+
+  // GC preview report state
+  const [gcPreview, setGcPreview] = useState<BrushGcResp | null>(null)
+
+  // M-Team email 2FA code input
+  const [loginCode, setLoginCode] = useState('')
 
   const selectUnit = (u: TrafficUnit) => {
     setTrafficUnit(u)
@@ -109,22 +196,36 @@ export function BrushSection() {
     selectUnit(TRAFFIC_UNITS[(idx + 1) % TRAFFIC_UNITS.length])
   }
 
-  // Strategy config form state
-  const [maxActive, setMaxActive] = useState('3')
-  const [quotaRatio, setQuotaRatio] = useState('50')
-  const [sizeMin, setSizeMin] = useState('15')
-  const [sizeMax, setSizeMax] = useState('150')
-  const [brushDlLim, setBrushDlLim] = useState('0')
-
   const stQ = useQuery({
     queryKey: ['brush-status'],
     queryFn: api.brushStatus,
     refetchInterval: 5000,
     refetchIntervalInBackground: false,
   })
+
   const candQ = useQuery({
     queryKey: ['brush-candidates'],
     queryFn: () => api.brushCandidates(false),
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  const accQ = useQuery({
+    queryKey: ['mteam-account'],
+    queryFn: api.mteamAccount,
+    staleTime: 120_000,
+    retry: false,
+  })
+
+  const catsQ = useQuery({
+    queryKey: ['categories'],
+    queryFn: api.categories,
+    staleTime: 300_000,
+  })
+
+  const disksQ = useQuery({
+    queryKey: ['disks'],
+    queryFn: api.disks,
     staleTime: 60_000,
   })
 
@@ -138,15 +239,19 @@ export function BrushSection() {
     setUpLim(upMb > 0 ? String(upMb) : '')
   }, [stQ.data?.qb, limDirty])
 
+  // Sync strategy config into form ONLY when not actively editing
   useEffect(() => {
     const c = stQ.data?.config
-    if (!c) return
+    if (!c || cfgDirty) return
+    setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
     setMaxActive(String(c.max_active ?? 3))
-    setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.5) * 100)))
+    setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.3) * 100)))
     setSizeMin(String(c.size_min_gb ?? 15))
     setSizeMax(String(c.size_max_gb ?? 150))
-    setBrushDlLim(String((c as { dl_limit_mbps?: number }).dl_limit_mbps ?? 0))
-  }, [stQ.data?.config])
+    setKeepHours(String(c.keep_hours ?? 24))
+    setBrushDlLim(String(c.dl_limit_mbps ?? 0))
+    setDefaultDisk(String(c.default_disk ?? 'auto'))
+  }, [stQ.data?.config, cfgDirty])
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['brush-status'] })
@@ -169,24 +274,37 @@ export function BrushSection() {
 
   const toggleMut = useMutation({
     mutationFn: (enabled: boolean) => api.brushConfig({ enabled }),
-    onSuccess: (r) => {
-      toast.success(r.msg || '刷流开关已更新')
+    onSuccess: (_r, enabled) => {
+      toast.success(
+        enabled ? '已开启自动刷流（自动抢免费种并恢复未下完任务）' : '已暂停刷流（未下完任务已暂停，已下完的继续做种）',
+      )
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
   const saveCfgMut = useMutation({
-    mutationFn: () =>
-      api.brushConfig({
-        max_active: Number(maxActive) || 3,
-        quota_ratio: Math.min(0.95, Math.max(0.02, (Number(quotaRatio) || 50) / 100)),
-        size_min_gb: Number(sizeMin) || 0,
-        size_max_gb: Number(sizeMax) || 150,
-        dl_limit_mbps: Number(brushDlLim) || 0,
-      }),
+    mutationFn: () => {
+      const qr = Math.min(80, Math.max(5, Number(quotaRatio) || 30))
+      const ma = Math.min(10, Math.max(1, Math.round(Number(maxActive) || 3)))
+      const sMin = Math.max(1, Number(sizeMin) || 15)
+      const sMax = Math.max(sMin + 5, Number(sizeMax) || 150)
+      const kh = Math.min(720, Math.max(1, Math.round(Number(keepHours) || 24)))
+      const dl = Math.max(0, Number(brushDlLim) || 0)
+      return api.brushConfig({
+        modes: modes.length > 0 ? modes : ['normal'],
+        max_active: ma,
+        quota_ratio: qr / 100,
+        size_min_gb: sMin,
+        size_max_gb: sMax,
+        keep_hours: kh,
+        dl_limit_mbps: dl,
+        default_disk: defaultDisk || 'auto',
+      })
+    },
     onSuccess: () => {
-      toast.success('刷流策略配置已保存')
+      toast.success('刷流策略已保存并生效')
+      setCfgDirty(false)
       setShowCfg(false)
       refreshAll()
     },
@@ -195,27 +313,59 @@ export function BrushSection() {
 
   const addMut = useMutation({
     mutationFn: ({ tid, mode }: { tid: string; mode?: string }) => api.brushAdd(tid, mode || 'normal'),
+    onMutate: ({ tid }) => {
+      setAddingTid(tid)
+    },
+    onSuccess: (r, vars) => {
+      if (r.ok === false) {
+        toast.error(r.error || r.msg || '加入刷流失败')
+        return
+      }
+      setOptimisticTids((prev) => ({ ...prev, [vars.tid]: true }))
+      toast.success(r.msg || '已加入刷流')
+      refreshAll()
+    },
+    onError: (e: Error) => {
+      toast.error(e.message || '加入刷流失败')
+      // Refresh candidates & status so quota/in_brush flags stay accurate
+      refreshAll()
+    },
+    onSettled: () => {
+      setAddingTid(null)
+    },
+  })
+
+  const keepMut = useMutation({
+    mutationFn: ({ hash, cat }: { hash: string; cat: string }) => api.brushKeep(hash, cat),
     onSuccess: (r) => {
-      if (r.ok === false) return toast.error(r.error || '加入刷流失败')
-      toast.success(r.msg || '已加入刷流队列')
+      if (r.ok === false) return toast.error(r.error || r.msg || '标记保留失败')
+      setKeepTargetHash(null)
+      toast.success(r.note ? `已标记保留，稍后重试移出：${r.note}` : '已移出刷流区，转为普通下载并将在下完后自动入库')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const keepMut = useMutation({
-    mutationFn: (hash: string) => api.brushKeep(hash),
-    onSuccess: (r) => {
-      toast.success(r.msg || '已标记保留入库')
+  const unkeepMut = useMutation({
+    mutationFn: (hash: string) => api.brushUnkeep(hash),
+    onSuccess: () => {
+      toast.success('已移出保留记录')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
   const dropMut = useMutation({
-    mutationFn: (hash: string) => api.brushDrop(hash),
-    onSuccess: (r) => {
-      toast.success(r.msg || '已放弃该刷流种')
+    mutationFn: ({ hash }: { hash: string; tid?: string }) => api.brushDrop(hash),
+    onSuccess: (r, vars) => {
+      if (vars.tid) {
+        setOptimisticTids((prev) => {
+          const next = { ...prev }
+          delete next[vars.tid!]
+          return next
+        })
+      }
+      toast.success(r.msg || '已放弃并删除刷流文件')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
@@ -224,16 +374,40 @@ export function BrushSection() {
   const cleanMut = useMutation({
     mutationFn: api.brushClean,
     onSuccess: (r) => {
-      toast.success(r.msg || '已执行一轮清理')
+      const n = Number(r.acted || 0)
+      toast.success(n > 0 ? `清理完成：处理了 ${n} 个到期/失效刷流种` : '检查完毕，暂无需要清理的刷流种')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const gcMut = useMutation({
-    mutationFn: api.brushGc,
-    onSuccess: (r) => {
-      toast.success(r.msg || '刷流对账完成')
+  const gcPreviewMut = useMutation({
+    mutationFn: () => api.brushGc(true),
+    onSuccess: (rep) => {
+      if (rep.ok === false || rep.error) {
+        toast.error(rep.error || '对账检查失败')
+        return
+      }
+      setGcPreview(rep)
+      const issues = (rep.orphans?.length || 0) + (rep.dropped?.length || 0) + (rep.synced || 0)
+      if (issues === 0 && !rep.offline) {
+        toast.success('对账完成：记录、qB 与磁盘三方完全一致，无残留文件')
+      }
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const gcRunMut = useMutation({
+    mutationFn: () => api.brushGc(false),
+    onSuccess: (rep) => {
+      if (rep.ok === false || rep.error) {
+        toast.error(rep.error || '执行清理失败')
+        return
+      }
+      setGcPreview(null)
+      toast.success(
+        `对账清理完成：回纳 ${rep.synced || 0} 条 · 清失效 ${rep.dropped?.length || 0} 条 · 释放 ${(rep.freed_h || 0).toFixed(1)} GB`,
+      )
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
@@ -242,8 +416,19 @@ export function BrushSection() {
   const loginMut = useMutation({
     mutationFn: api.mteamLoginNow,
     onSuccess: (r) => {
-      if (r.ok === false) return toast.error(r.error || '保活登录失败')
-      toast.success(r.msg || '馒头保活登录成功')
+      if (r.ok === false) return toast.error(r.error || r.msg || '保活登录失败')
+      toast.success(r.msg || '已触发馒头保活登录，几秒后自动更新状态')
+      refreshAll()
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const codeMut = useMutation({
+    mutationFn: (code: string) => api.mteamSubmitCode(code),
+    onSuccess: (r) => {
+      if (r.ok === false) return toast.error(r.error || r.msg || '验证码提交失败')
+      setLoginCode('')
+      toast.success(r.msg || '已提交验证码，几秒后更新登录结果')
       refreshAll()
     },
     onError: (e: Error) => toast.error(e.message),
@@ -252,9 +437,49 @@ export function BrushSection() {
   const st = stQ.data
   const enabled = !!st?.enabled
   const items = st?.items || []
-  const rows = candQ.data?.rows || []
+  const keeps = st?.keeps || []
+  const rawRows = candQ.data?.rows || []
   const qb = st?.qb
   const disks = st?.disks || []
+  const acc = accQ.data && !accQ.data.error ? accQ.data : null
+  const cats: string[] = useMemo(() => {
+    const list = (catsQ.data?.items || []).map((x) => x.cat).filter(Boolean)
+    return list.length > 0 ? Array.from(new Set(list)) : ['movies', 'tv', 'adult']
+  }, [catsQ.data?.items])
+  const diskList = disksQ.data?.disks || []
+
+  // Combine server active tids + optimistic newly-added tids so added items disappear immediately
+  const activeTidSet = useMemo(() => {
+    const s = new Set<string>(Object.keys(optimisticTids))
+    for (const it of items) {
+      if (it.tid) s.add(String(it.tid))
+    }
+    return s
+  }, [items, optimisticTids])
+
+  // Total disk free bytes for live quota preview in settings
+  const totalFreeBytes = useMemo(() => disks.reduce((accB, d) => accB + (d.free || 0), 0), [disks])
+  const quotaPreviewGb = useMemo(() => {
+    const ratio = Math.min(80, Math.max(5, Number(quotaRatio) || 30)) / 100
+    return totalFreeBytes > 0 ? (totalFreeBytes * ratio) / 1024 ** 3 : 0
+  }, [totalFreeBytes, quotaRatio])
+
+  // Filtered candidate rows
+  const { visibleRows, hiddenInBrushCount } = useMemo(() => {
+    let hidden = 0
+    const out = []
+    for (const c of rawRows) {
+      const already = Boolean(c.in_brush) || activeTidSet.has(String(c.tid))
+      if (already) {
+        hidden++
+        if (!showInBrush) continue
+      }
+      if (modeFilter !== 'all' && (c.mode || 'normal') !== modeFilter) continue
+      if (onlyFit && c.fit === false) continue
+      out.push({ ...c, _inBrush: already })
+    }
+    return { visibleRows: out, hiddenInBrushCount: hidden }
+  }, [rawRows, activeTidSet, showInBrush, modeFilter, onlyFit])
 
   const applyLimits = () => {
     const dl = dlLim.trim() === '' ? 0 : Math.max(0, Number(dlLim) || 0)
@@ -262,23 +487,472 @@ export function BrushSection() {
     limMut.mutate({ dl_mbps: dl, up_mbps: up })
   }
 
+  const toggleMode = (m: 'normal' | 'adult') => {
+    setCfgDirty(true)
+    setModes((prev) => {
+      if (prev.includes(m)) {
+        if (prev.length === 1) {
+          toast.info('至少保留一个刷流分区')
+          return prev
+        }
+        return prev.filter((x) => x !== m)
+      }
+      return [...prev, m]
+    })
+  }
+
+  const renderActiveBadge = (it: BrushItem) => {
+    const pct = clampPct(it.progress)
+    if (it.hold === 'free_over') return <Badge variant="danger">免费已过·已扣停</Badge>
+    if (it.keep) return <Badge variant="warn">保留转正中</Badge>
+    if (it.paused) return <Badge variant="warn">已暂停</Badge>
+    if (pct >= 99.9) return <Badge variant="ok">做种上传中</Badge>
+    return <Badge variant="primary">{qbStateLabel(it.state)}</Badge>
+  }
+
   return (
-    <div className="space-y-6">
-      {/* Live Bandwidth + Global Speed Limit Card */}
+    <div className="space-y-5">
+      {/* Contextual Alert Banners (only shown when actionable) */}
+      {st && st.qb_ok === false && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+          <div>
+            <p className="font-semibold">qBittorrent 暂时无法连接</p>
+            <p className="mt-0.5 text-red-200/80">为保护数据，刷流引擎本轮已自动跳过，不会修改任何记录或文件。</p>
+          </div>
+        </div>
+      )}
+
+      {st?.error && st.error_kind === 'throttle' && (
+        <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <Clock className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            馒头接口限流中
+            {st.throttle?.left ? `（约 ${Math.ceil(st.throttle.left)} 秒后自动恢复）` : '（稍后自动恢复）'}
+            ，已在刷流的种子与做种不受影响。
+          </span>
+        </div>
+      )}
+
+      {st?.error && st.error_kind !== 'throttle' && (
+        <div className="flex items-center gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+          <span>{st.error}</span>
+        </div>
+      )}
+
+      {enabled && st?.blocked && (
+        <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-200">
+          <Info className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>自动刷流暂未补种：{st.blocked}</span>
+        </div>
+      )}
+
+      {/* Main Dashboard Card */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-5 shadow-lg shadow-black/25 space-y-5">
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* Top Row: Engine Control + Account/Traffic + Keepalive */}
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+          {/* 1. Engine Control Card */}
+          <div className="lg:col-span-4 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <Flame className={cn('h-4 w-4', enabled ? 'text-amber-400' : 'text-slate-500')} />
+                  自动刷流引擎
+                </span>
+                <Badge variant={enabled ? 'ok' : 'muted'}>{enabled ? '自动运行中' : '已暂停'}</Badge>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                {enabled
+                  ? `自动抢首发免费种（并发上限 ${st?.config?.max_active ?? 3} 个），免费到期未完自动止损，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
+                  : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                className="flex-1"
+                variant={enabled ? 'secondary' : 'default'}
+                disabled={toggleMut.isPending}
+                onClick={() => toggleMut.mutate(!enabled)}
+              >
+                {enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                {enabled ? '暂停自动刷流' : '开启自动刷流'}
+              </Button>
+              <Button
+                size="sm"
+                variant={showCfg ? 'secondary' : 'ghost'}
+                onClick={() => {
+                  setCfgDirty(false)
+                  setShowCfg((v) => !v)
+                }}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                策略
+              </Button>
+            </div>
+          </div>
+
+          {/* 2. M-Team Site Account + Local Cumulative Traffic */}
+          <div className="lg:col-span-5 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="font-medium text-slate-200">
+                {acc ? `M-Team 账号 · ${acc.username || '已连接'}` : '本机 qB 累计流量'}
+              </span>
+              <div
+                className="inline-flex rounded-lg border border-white/[0.08] bg-black/40 p-0.5 text-[10px]"
+                title="切换流量显示单位（TB / GB / MB）"
+              >
+                {TRAFFIC_UNITS.map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() => selectUnit(u)}
+                    className={cn(
+                      'rounded-md px-1.5 py-0.5 font-semibold transition-all cursor-pointer',
+                      trafficUnit === u ? 'bg-blue-500/25 text-blue-300' : 'text-slate-500 hover:text-slate-200',
+                    )}
+                  >
+                    {u}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {acc ? (
+              <div className="grid grid-cols-3 gap-2">
+                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                  <div className="text-[11px] text-slate-500">站内分享率</div>
+                  <div className="tnum mt-0.5 text-lg font-bold text-emerald-300">
+                    {Number(acc.ratio || 0).toFixed(2)}
+                  </div>
+                </button>
+                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                  <div className="text-[11px] text-slate-500">站内总上传</div>
+                  <div className="tnum mt-0.5 text-base font-bold text-white group-hover:text-blue-300">
+                    {fmtTrafficUnit(acc.uploaded, trafficUnit)}
+                  </div>
+                </button>
+                <div>
+                  <div className="text-[11px] text-slate-500">魔力值</div>
+                  <div className="tnum mt-0.5 text-base font-bold text-amber-300">
+                    {Math.round(acc.bonus || 0).toLocaleString()}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                <div className="tnum text-lg font-bold text-white group-hover:text-blue-300">
+                  ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)}
+                </div>
+                <div className="tnum mt-0.5 text-xs text-slate-400">
+                  ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)} · 本次 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}
+                </div>
+              </button>
+            )}
+
+            {acc && (
+              <div className="tnum flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-slate-400">
+                <span>
+                  本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
+                </span>
+                <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
+              </div>
+            )}
+          </div>
+
+          {/* 3. M-Team Keepalive Login Card */}
+          <div className="lg:col-span-3 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span className="font-medium text-slate-200">馒头防删号保活</span>
+              <KeyRound className="h-3.5 w-3.5 text-blue-400" />
+            </div>
+            <div className="space-y-0.5 text-[11px]">
+              <div className="text-slate-300 truncate">
+                {st?.mteam_login?.user ? `账号：${st.mteam_login.user}` : '未配置自动保活账号'}
+              </div>
+              {st?.mteam_login?.last_ok ? (
+                <div className="text-emerald-400/90">上次成功：{st.mteam_login.last_ok}</div>
+              ) : st?.mteam_login?.last_error ? (
+                <div className="text-amber-300 truncate" title={st.mteam_login.last_error}>
+                  {st.mteam_login.last_error}
+                </div>
+              ) : (
+                <div className="text-slate-500">每日自动网页登录防 40 天删号</div>
+              )}
+            </div>
+
+            {st?.mteam_login?.need_code ? (
+              <div className="flex items-center gap-1.5">
+                <Input
+                  value={loginCode}
+                  onChange={(e) => setLoginCode(e.target.value)}
+                  placeholder="6位邮箱验证码"
+                  maxLength={6}
+                  className="tnum h-7 text-xs"
+                />
+                <Button
+                  size="xs"
+                  disabled={codeMut.isPending || loginCode.trim().length < 6}
+                  onClick={() => codeMut.mutate(loginCode.trim())}
+                >
+                  提交
+                </Button>
+              </div>
+            ) : (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={loginMut.isPending || st?.mteam_login?.busy || !st?.mteam_login?.configured}
+                onClick={() => loginMut.mutate()}
+              >
+                {loginMut.isPending || st?.mteam_login?.busy ? '登录中…' : '立即保活登录'}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {/* Clean Collapsible Strategy Panel (zero legacy clutter, preset-driven) */}
+        {showCfg && (
+          <div className="rounded-xl border border-blue-500/30 bg-blue-500/[0.04] p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-blue-400" />
+                <span className="text-xs font-semibold text-blue-200">刷流策略设置</span>
+                <span className="text-[11px] text-slate-400">（仅需调这几项，其余防封/死种/免费止损由引擎自动托管）</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCfgDirty(false)
+                  setShowCfg(false)
+                }}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* One-Click Presets */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {STRATEGY_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setCfgDirty(true)
+                    setMaxActive(String(p.patch.max_active))
+                    setQuotaRatio(String(p.patch.quota_ratio))
+                    setSizeMin(String(p.patch.size_min_gb))
+                    setSizeMax(String(p.patch.size_max_gb))
+                    setKeepHours(String(p.patch.keep_hours))
+                    setBrushDlLim(String(p.patch.dl_limit_mbps))
+                  }}
+                  className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3 py-2 text-left transition-colors hover:border-blue-400/40 hover:bg-blue-500/10 cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-white">{p.name}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">{p.desc}</div>
+                </button>
+              ))}
+            </div>
+
+            {/* 6 Clean Controls */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+              <div className="space-y-1.5">
+                <span className="text-slate-300">刷流分区</span>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      { id: 'normal', label: '综合区' },
+                      { id: 'adult', label: '成人区（大体积高收益）' },
+                    ] as const
+                  ).map((m) => {
+                    const active = modes.includes(m.id)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => toggleMode(m.id)}
+                        className={cn(
+                          'flex-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+                          active
+                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                            : 'border-white/[0.08] bg-[#0B0E16]/70 text-slate-400 hover:text-slate-200',
+                        )}
+                      >
+                        {m.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <label className="space-y-1">
+                <span className="flex items-center justify-between text-slate-300">
+                  <span>自动并发上限 (1~10)</span>
+                  <span className="text-[10px] text-slate-500">手动加种不限</span>
+                </span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={maxActive}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setMaxActive(e.target.value)
+                  }}
+                  className="tnum h-8 text-xs"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="flex items-center justify-between text-slate-300">
+                  <span>磁盘配额占比 (5%~80%)</span>
+                  {quotaPreviewGb > 0 && (
+                    <span className="tnum text-[10px] text-amber-300">≈ {quotaPreviewGb.toFixed(0)} GB</span>
+                  )}
+                </span>
+                <Input
+                  type="number"
+                  min={5}
+                  max={80}
+                  value={quotaRatio}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setQuotaRatio(e.target.value)
+                  }}
+                  className="tnum h-8 text-xs"
+                />
+              </label>
+
+              <div className="space-y-1">
+                <span className="text-slate-300">单种体积范围 (GB)</span>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type="number"
+                    min={1}
+                    value={sizeMin}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setSizeMin(e.target.value)
+                    }}
+                    className="tnum h-8 text-xs"
+                  />
+                  <span className="text-slate-500">~</span>
+                  <Input
+                    type="number"
+                    min={5}
+                    value={sizeMax}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setSizeMax(e.target.value)
+                    }}
+                    className="tnum h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <span className="text-slate-300">下完后保种时长 (小时)</span>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type="number"
+                    min={1}
+                    max={720}
+                    value={keepHours}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setKeepHours(e.target.value)
+                    }}
+                    className="tnum h-8 w-20 text-xs"
+                  />
+                  {[12, 24, 48, 72].map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => {
+                        setCfgDirty(true)
+                        setKeepHours(String(h))
+                      }}
+                      className={cn(
+                        'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
+                        Number(keepHours) === h
+                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                      )}
+                    >
+                      {h}h
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-slate-300">单种限速 (MB/s)</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={brushDlLim}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setBrushDlLim(e.target.value)
+                    }}
+                    placeholder="0=不限"
+                    className="tnum h-8 text-xs"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-300">刷流存盘</span>
+                  <select
+                    value={defaultDisk}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setDefaultDisk(e.target.value)
+                    }}
+                    className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-xs text-slate-100 outline-none focus:border-blue-500/60"
+                  >
+                    <option value="auto">自动挑盘</option>
+                    {diskList.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setCfgDirty(false)
+                  setShowCfg(false)
+                }}
+              >
+                取消
+              </Button>
+              <Button size="xs" disabled={saveCfgMut.isPending} onClick={() => saveCfgMut.mutate()}>
+                {saveCfgMut.isPending ? '保存中…' : '保存策略'}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Speeds + Global Limit + Disk Quota */}
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
           {/* Live Speeds */}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="lg:col-span-4 grid grid-cols-2 gap-3">
             <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5">
               <div className="flex items-center gap-1.5 text-xs text-slate-400">
                 <ArrowDown className="h-3.5 w-3.5 text-blue-400" />
                 实时下载
               </div>
-              <div className="tnum mt-1.5 text-xl font-bold text-white">
-                {fmtSpeed(qb?.dl_speed)}
-              </div>
+              <div className="tnum mt-1.5 text-lg font-bold text-white">{fmtSpeed(qb?.dl_speed)}</div>
               <div className="tnum mt-1 text-[11px] text-slate-500">
-                限速：{qb?.dl_limit ? `${(qb.dl_limit / 1048576).toFixed(1)} MB/s` : '不限'}
+                刷流 {fmtSpeed(qb?.brush_dl_speed)} · 限速 {qb?.dl_limit ? `${(qb.dl_limit / 1048576).toFixed(1)}M` : '不限'}
               </div>
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5">
@@ -286,30 +960,27 @@ export function BrushSection() {
                 <ArrowUp className="h-3.5 w-3.5 text-emerald-400" />
                 实时上传
               </div>
-              <div className="tnum mt-1.5 text-xl font-bold text-emerald-300">
-                {fmtSpeed(qb?.up_speed)}
-              </div>
+              <div className="tnum mt-1.5 text-lg font-bold text-emerald-300">{fmtSpeed(qb?.up_speed)}</div>
               <div className="tnum mt-1 text-[11px] text-slate-500">
-                限速：{qb?.up_limit ? `${(qb.up_limit / 1048576).toFixed(1)} MB/s` : '不限'}
+                刷流 {fmtSpeed(qb?.brush_up_speed)} · 限速 {qb?.up_limit ? `${(qb.up_limit / 1048576).toFixed(1)}M` : '不限'}
               </div>
             </div>
           </div>
 
-          {/* qB Global Speed Limit Controls */}
-          <div className="lg:col-span-2 rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-2.5">
+          {/* qB Global Limit */}
+          <div className="lg:col-span-5 rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-                <Gauge className="h-4 w-4 text-blue-400" />
-                qBittorrent 全局下载 / 上传限速（MB/s，留空或 0 = 不限）
+                <Gauge className="h-3.5 w-3.5 text-blue-400" />
+                qB 全局限速（留空或 0 = 不限）
               </span>
               <span className="tnum text-[11px] text-slate-500">
-                连接数 {qb?.conns ?? 0} · 在做种 {qb?.seeding ?? 0} · 下载中 {qb?.downloading ?? 0}
+                连接 {qb?.conns ?? 0} · 做种 {qb?.seeding ?? 0} · 下载 {qb?.downloading ?? 0}
               </span>
             </div>
-
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs text-blue-300">下载</span>
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] text-blue-300">下</span>
                 <Input
                   type="number"
                   min={0}
@@ -321,13 +992,11 @@ export function BrushSection() {
                     setLimDirty(true)
                   }}
                   placeholder="不限"
-                  className="tnum h-8 w-24 text-xs rounded-lg"
+                  className="tnum h-7 w-20 text-xs rounded-lg"
                 />
-                <span className="text-[11px] text-slate-500">MB/s</span>
               </div>
-
-              <div className="flex items-center gap-1.5 ml-1">
-                <span className="text-xs text-emerald-300">上传</span>
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] text-emerald-300">上</span>
                 <Input
                   type="number"
                   min={0}
@@ -339,13 +1008,12 @@ export function BrushSection() {
                     setLimDirty(true)
                   }}
                   placeholder="不限"
-                  className="tnum h-8 w-24 text-xs rounded-lg"
+                  className="tnum h-7 w-20 text-xs rounded-lg"
                 />
                 <span className="text-[11px] text-slate-500">MB/s</span>
               </div>
-
               <Button size="xs" disabled={limMut.isPending} onClick={applyLimits}>
-                {limMut.isPending ? '应用中…' : '应用限速'}
+                应用
               </Button>
               <Button
                 size="xs"
@@ -358,232 +1026,368 @@ export function BrushSection() {
                   limMut.mutate({ dl_mbps: 0, up_mbps: 0 })
                 }}
               >
-                全部不限
+                不限
               </Button>
             </div>
           </div>
-        </div>
 
-        {/* Real-time SVG Speed History */}
-        <SpeedChart hist={st?.speed_hist || []} />
-
-        {/* Engine switch + Cumulative Stats + Quota */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 pt-1">
-          <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3.5 flex flex-col justify-between gap-2.5">
+          {/* Per-Disk Brush Quota */}
+          <div className="lg:col-span-3 rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>自动刷流引擎</span>
-              <Badge variant={enabled ? 'ok' : 'muted'}>{enabled ? '运行中' : '已暂停'}</Badge>
-            </div>
-            <div className="flex gap-1.5">
-              <Button
-                size="xs"
-                className="flex-1"
-                variant={enabled ? 'secondary' : 'default'}
-                disabled={toggleMut.isPending}
-                onClick={() => toggleMut.mutate(!enabled)}
-              >
-                {enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {enabled ? '暂停刷流' : '开启刷流'}
-              </Button>
-              <Button size="xs" variant="ghost" onClick={() => setShowCfg((v) => !v)} title="刷流策略参数">
-                <Settings2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3.5 transition-colors hover:border-blue-400/30">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-              <span>历史累计上传 / 下载</span>
-              <div
-                className="inline-flex rounded-lg border border-white/[0.08] bg-black/30 p-0.5 text-[10px]"
-                title="点击切换流量显示单位（TB / GB / MB）"
-              >
-                {TRAFFIC_UNITS.map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    onClick={() => selectUnit(u)}
-                    className={cn(
-                      'rounded-md px-1.5 py-0.5 font-semibold transition-all cursor-pointer',
-                      trafficUnit === u
-                        ? 'bg-blue-500/25 text-blue-300 shadow-inner'
-                        : 'text-slate-500 hover:text-slate-200',
-                    )}
-                  >
-                    {u}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={cycleUnit}
-              title="点击切换 TB / GB / MB 单位"
-              className="mt-1.5 block w-full text-left cursor-pointer group"
-            >
-              <div className="tnum text-base font-bold text-white group-hover:text-blue-300 transition-colors">
-                ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)}
-              </div>
-              <div className="tnum mt-0.5 text-[11px] text-slate-400">
-                ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)} · 本次 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}
-              </div>
-            </button>
-          </div>
-
-          <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3.5">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>刷流配额使用</span>
-              <Flame className="h-3.5 w-3.5 text-amber-400" />
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+                <HardDrive className="h-3.5 w-3.5 text-amber-400" />
+                刷流磁盘配额
+              </span>
+              <span className="tnum text-[11px] text-slate-500">
+                占比 {Math.round((st?.config?.quota_ratio ?? 0.1) * 100)}%
+              </span>
             </div>
             {disks.length > 0 ? (
-              <div className="mt-1.5 space-y-1">
+              <div className="mt-2 space-y-2">
                 {disks.map((dk) => {
                   const pct = dk.quota > 0 ? Math.min(100, (dk.used / dk.quota) * 100) : 0
+                  const leftBytes = Math.max(0, dk.quota - dk.used)
                   return (
                     <div key={dk.id} className="tnum text-[11px]">
                       <div className="flex justify-between text-slate-300">
-                        <span>{dk.id.toUpperCase()}</span>
+                        <span className="font-medium">{dk.id.toUpperCase()}</span>
                         <span>
                           {fmtBytes(dk.used)} / {fmtBytes(dk.quota)}
                         </span>
                       </div>
-                      <div className="mt-0.5 h-1.5 w-full rounded-full bg-white/[0.08]">
-                        <div className="h-full rounded-full bg-amber-400" style={{ width: `${pct}%` }} />
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-all',
+                            pct > 90 ? 'bg-red-400' : pct > 70 ? 'bg-amber-400' : 'bg-emerald-400',
+                          )}
+                          style={{ width: `${pct}%` }}
+                        />
                       </div>
+                      <div className="mt-0.5 text-[10px] text-slate-500">可再放约 {fmtBytes(leftBytes)}</div>
                     </div>
                   )
                 })}
               </div>
             ) : (
-              <p className="mt-2 text-xs text-slate-500">—</p>
+              <p className="mt-2 text-xs text-slate-500">暂无在线存储盘</p>
             )}
           </div>
-
-          <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3.5 flex flex-col justify-between gap-2">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>馒头保活登录</span>
-              <KeyRound className="h-3.5 w-3.5 text-blue-400" />
-            </div>
-            <div className="text-xs text-slate-300 truncate">
-              {st?.mteam_login?.user ? `账号 ${st.mteam_login.user}` : '未配置自动保活'}
-            </div>
-            <Button size="xs" variant="secondary" disabled={loginMut.isPending} onClick={() => loginMut.mutate()}>
-              {loginMut.isPending ? '登录中…' : '立即保活登录'}
-            </Button>
-          </div>
         </div>
 
-        {/* Collapsible Brush Strategy Config */}
-        {showCfg && (
-          <div className="rounded-xl border border-blue-500/30 bg-blue-500/[0.05] p-4 space-y-3">
-            <div className="text-xs font-semibold text-blue-200">刷流策略配置（立即生效）</div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs">
-              <label className="space-y-1">
-                <span className="text-slate-400">最大并发数</span>
-                <Input type="number" value={maxActive} onChange={(e) => setMaxActive(e.target.value)} className="h-8 text-xs" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">磁盘配额占比 (%)</span>
-                <Input type="number" value={quotaRatio} onChange={(e) => setQuotaRatio(e.target.value)} className="h-8 text-xs" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">最小体积 (GB)</span>
-                <Input type="number" value={sizeMin} onChange={(e) => setSizeMin(e.target.value)} className="h-8 text-xs" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">最大体积 (GB)</span>
-                <Input type="number" value={sizeMax} onChange={(e) => setSizeMax(e.target.value)} className="h-8 text-xs" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">单种限速 (MB/s)</span>
-                <Input type="number" value={brushDlLim} onChange={(e) => setBrushDlLim(e.target.value)} className="h-8 text-xs" />
-              </label>
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button size="xs" variant="ghost" onClick={() => setShowCfg(false)}>取消</Button>
-              <Button size="xs" disabled={saveCfgMut.isPending} onClick={() => saveCfgMut.mutate()}>
-                保存策略
-              </Button>
-            </div>
-          </div>
-        )}
+        {/* Fixed Real-time SVG Speed History */}
+        <SpeedChart hist={st?.speed_hist || []} />
       </section>
 
-      {/* Active Brush Items */}
+      {/* Active Brush Tasks */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">正在刷流 ({items.length})</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-white">正在刷流 ({items.length})</h3>
+            {items.length > 0 && (
+              <span className="tnum text-xs text-emerald-400">
+                刷流累计 ↑ {fmtBytes(st?.uploaded_total)}
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-1.5">
-            <Button size="xs" variant="ghost" disabled={gcMut.isPending} onClick={() => gcMut.mutate()}>
-              刷流对账
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={gcPreviewMut.isPending}
+              onClick={() => gcPreviewMut.mutate()}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {gcPreviewMut.isPending ? '检查中…' : '对账/清残留'}
             </Button>
             <Button size="xs" variant="secondary" disabled={cleanMut.isPending} onClick={() => cleanMut.mutate()}>
-              立即清理一轮
+              {cleanMut.isPending ? '清理中…' : '清理到期'}
             </Button>
           </div>
         </div>
+
+        {/* GC Preview Bar */}
+        {gcPreview && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-amber-200">
+                对账预览：失控待回纳 {gcPreview.synced || 0} 条 · 失效记录 {gcPreview.dropped?.length || 0} 条 · 磁盘孤儿残留{' '}
+                {gcPreview.orphans?.length || 0} 项
+                {gcPreview.orphans && gcPreview.orphans.length > 0
+                  ? `（可释放 ${fmtBytes(gcPreview.orphans.reduce((s, o) => s + (o.size || 0), 0))}）`
+                  : ''}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {((gcPreview.orphans?.length || 0) > 0 ||
+                  (gcPreview.dropped?.length || 0) > 0 ||
+                  (gcPreview.synced || 0) > 0) && (
+                  <Button size="xs" variant="danger" disabled={gcRunMut.isPending} onClick={() => gcRunMut.mutate()}>
+                    {gcRunMut.isPending ? '清理中…' : '确认执行清理'}
+                  </Button>
+                )}
+                <Button size="xs" variant="ghost" onClick={() => setGcPreview(null)}>
+                  关闭
+                </Button>
+              </div>
+            </div>
+            {gcPreview.offline ? (
+              <p className="text-amber-300">注意：有 {gcPreview.offline} 块盘当前离线未扫描。</p>
+            ) : null}
+          </div>
+        )}
+
         {items.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-white/[0.08] py-8 text-center text-xs text-slate-500">
-            当前没有活跃刷流任务
+            当前没有刷流任务 — 开启顶部「自动刷流」，或直接从下方免费候选池点选加入
           </div>
         ) : (
-          <div className="space-y-2">
-            {items.map((it) => (
-              <div
-                key={it.hash}
-                className="flex flex-col gap-3 rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="text-sm font-medium text-slate-100 break-all">{it.name}</p>
-                  <div className="tnum flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                    <span>{fmtBytes(it.size)}</span>
-                    <span>进度 {((it.progress || 0) * 100).toFixed(1)}%</span>
-                    <span className="text-emerald-400">
-                      ↑ {fmtBytes(it.uploaded)} ({fmtSpeed(it.upspeed)})
-                    </span>
-                    {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
-                    {it.free_left_h != null && <span className="text-amber-300">免费剩 {it.free_left_h.toFixed(1)}h</span>}
+          <div className="space-y-2.5">
+            {items.map((it) => {
+              const pct = clampPct(it.progress)
+              const pickingKeep = keepTargetHash === it.hash
+              const freeLeft = it.free_left_h
+              return (
+                <div
+                  key={it.hash}
+                  className="rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4 space-y-2.5"
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {renderActiveBadge(it)}
+                        <Badge variant="muted">{it.mode === 'adult' ? '成人区' : '综合区'}</Badge>
+                        <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
+                        {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
+                        {freeLeft != null && (
+                          <span
+                            className={cn(
+                              'tnum text-[11px] font-medium',
+                              freeLeft <= 0 ? 'text-red-400' : freeLeft < 2 ? 'text-amber-300' : 'text-amber-200/80',
+                            )}
+                          >
+                            {freeLeft <= 0 ? '免费期已结束' : `免费剩 ${freeLeft.toFixed(1)}h`}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-sm font-medium text-slate-100 break-all">{it.name}</p>
+
+                      {/* Visual progress bar */}
+                      <div className="flex items-center gap-2.5">
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-all',
+                              it.hold === 'free_over'
+                                ? 'bg-red-400'
+                                : it.paused
+                                  ? 'bg-amber-400'
+                                  : pct >= 99.9
+                                    ? 'bg-emerald-400'
+                                    : 'bg-blue-400',
+                            )}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <span className="tnum w-12 text-right text-xs font-semibold text-slate-200">
+                          {pct.toFixed(1)}%
+                        </span>
+                      </div>
+
+                      <div className="tnum flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-slate-400">
+                        <span>{fmtBytes(it.size)}</span>
+                        <span className="text-emerald-400">
+                          ↑ {fmtBytes(it.uploaded)}
+                          {it.upspeed ? ` (${fmtSpeed(it.upspeed)})` : ''}
+                        </span>
+                        <span>分享率 {Number(it.ratio || 0).toFixed(2)}</span>
+                        {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
+                        {pct >= 99.9 && (
+                          <span className="text-slate-400">
+                            已做种 {Number(it.seeding_h || 0).toFixed(1)}h / {it.keep_hours ?? 24}h
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        size="xs"
+                        variant={pickingKeep ? 'default' : 'secondary'}
+                        disabled={keepMut.isPending}
+                        onClick={() => setKeepTargetHash(pickingKeep ? null : it.hash)}
+                      >
+                        <BookmarkCheck className="h-3.5 w-3.5 text-emerald-400" />
+                        保留入库
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        disabled={dropMut.isPending}
+                        onClick={() => {
+                          if (confirm(`确认放弃并删除刷流种「${it.name}」及其文件？`)) {
+                            dropMut.mutate({ hash: it.hash, tid: it.tid })
+                          }
+                        }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        放弃
+                      </Button>
+                    </div>
                   </div>
+
+                  {/* Inline Category Picker for Keep-to-Library */}
+                  {pickingKeep && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.07] px-3 py-2 text-xs">
+                      <span className="inline-flex items-center gap-1 text-emerald-200">
+                        <FolderInput className="h-3.5 w-3.5" />
+                        选择入库分类（同盘秒级移出刷流区，下完自动入库）：
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {cats.map((cat) => (
+                          <Button
+                            key={cat}
+                            size="xs"
+                            variant="secondary"
+                            disabled={keepMut.isPending}
+                            onClick={() => keepMut.mutate({ hash: it.hash, cat })}
+                          >
+                            {cat}
+                          </Button>
+                        ))}
+                        <Button size="xs" variant="ghost" onClick={() => setKeepTargetHash(null)}>
+                          取消
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button size="xs" variant="secondary" disabled={keepMut.isPending} onClick={() => keepMut.mutate(it.hash)}>
-                    <BookmarkCheck className="h-3.5 w-3.5 text-emerald-400" />
-                    保留入库
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    disabled={dropMut.isPending}
-                    onClick={() => {
-                      if (confirm(`确认放弃刷流种「${it.name}」？`)) dropMut.mutate(it.hash)
-                    }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    放弃
-                  </Button>
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>
+
+      {/* Kept / Promoted-to-Library Queue */}
+      {keeps.length > 0 && (
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">已保留 · 转正入库队列 ({keeps.length})</h3>
+            <span className="text-[11px] text-slate-500">已脱离刷流规则，下完后自动整理入片库</span>
+          </div>
+          <div className="space-y-2">
+            {keeps.map((kp) => {
+              const meta = KEEP_STATE_META[kp.state] || { label: kp.state, variant: 'muted' as const }
+              const pct = clampPct(kp.progress)
+              return (
+                <div
+                  key={kp.hash}
+                  className="flex flex-col gap-2 rounded-2xl border border-emerald-500/20 bg-[#111520]/80 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant={meta.variant}>{meta.label}</Badge>
+                      <Badge variant="muted">分类：{kp.cat}</Badge>
+                      {kp.size ? <span className="tnum text-[11px] text-slate-400">{fmtBytes(kp.size)}</span> : null}
+                      {kp.state === 'downloading' && (
+                        <span className="tnum text-[11px] text-blue-300">下载 {pct.toFixed(1)}%</span>
+                      )}
+                    </div>
+                    <p className="text-xs font-medium text-slate-200 break-all">{kp.name || kp.hash}</p>
+                    {kp.error && <p className="text-[11px] text-red-300">{kp.error}</p>}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {kp.state === 'failed' && (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={keepMut.isPending}
+                        onClick={() => keepMut.mutate({ hash: kp.hash, cat: kp.cat })}
+                      >
+                        重试移出
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={unkeepMut.isPending}
+                      onClick={() => unkeepMut.mutate(kp.hash)}
+                    >
+                      移出记录
+                    </Button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Candidate Pool */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-white">免费候选池 ({rows.length})</h3>
-            <p className="text-xs text-slate-500">按预估可抢上传收益排序，点击即可加入刷流</p>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-white">免费候选池 ({visibleRows.length})</h3>
+              {hiddenInBrushCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowInBrush((v) => !v)}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 underline decoration-dotted cursor-pointer"
+                >
+                  {showInBrush ? `隐藏 ${hiddenInBrushCount} 个刷流中` : `已隐藏 ${hiddenInBrushCount} 个刷流中`}
+                </button>
+              )}
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              按「首发新鲜度 × 供需比 × 体积收益」排序；点击加入后会立即移入上方「正在刷流」
+            </p>
           </div>
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={candQ.isFetching}
-            onClick={() => qc.fetchQuery({ queryKey: ['brush-candidates'], queryFn: () => api.brushCandidates(true) })}
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', candQ.isFetching && 'animate-spin')} />
-            强制刷新
-          </Button>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: '全部' },
+                { id: 'normal', label: '综合' },
+                { id: 'adult', label: '成人' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setModeFilter(f.id)}
+                className={cn(
+                  'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                  modeFilter === f.id
+                    ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                    : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setOnlyFit((v) => !v)}
+              className={cn(
+                'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                onlyFit
+                  ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+              )}
+            >
+              仅看配额放得下
+            </button>
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={candQ.isFetching}
+              onClick={() => qc.fetchQuery({ queryKey: ['brush-candidates'], queryFn: () => api.brushCandidates(true) })}
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', candQ.isFetching && 'animate-spin')} />
+              刷新候选
+            </Button>
+          </div>
         </div>
 
         {candQ.isLoading ? (
@@ -591,46 +1395,117 @@ export function BrushSection() {
             <Skeleton className="h-16" />
             <Skeleton className="h-16" />
           </div>
-        ) : rows.length === 0 ? (
+        ) : candQ.isError ? (
+          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.07] py-6 px-4 text-center text-xs text-amber-200">
+            {(candQ.error as Error)?.message || '候选池加载失败，请稍后刷新'}
+          </div>
+        ) : visibleRows.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-white/[0.08] py-8 text-center text-xs text-slate-500">
-            暂无符合条件的免费候选种
+            {rawRows.length > 0 ? '符合当前筛选条件的候选已全部加入刷流' : '暂无符合策略条件的免费候选种'}
           </div>
         ) : (
           <div className="space-y-2">
-            {rows.map((c) => (
-              <div
-                key={c.tid}
-                className="flex flex-col gap-3 rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="primary" className="tnum">评分 {c.score.toFixed(0)}</Badge>
-                    {c.discount && <Badge variant="warn">{c.discount}</Badge>}
-                    <Badge variant="muted" className="tnum">{c.size_gb.toFixed(1)} GB</Badge>
-                    <span className="tnum text-xs text-emerald-400">↑ {c.seeders}</span>
-                    <span className="tnum text-xs text-blue-300">↓ {c.leechers} 吸血</span>
-                    {c.free_left_h != null && (
-                      <span className="tnum text-xs text-amber-300">免费剩 {c.free_left_h.toFixed(1)}h</span>
+            {visibleRows.map((c) => {
+              const isAdding = addingTid === c.tid
+              const already = c._inBrush
+              const noRoom = !already && c.fit === false
+              return (
+                <div
+                  key={c.tid}
+                  className={cn(
+                    'flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between transition-colors',
+                    already
+                      ? 'border-emerald-500/20 bg-emerald-500/[0.04] opacity-75'
+                      : noRoom
+                        ? 'border-white/[0.05] bg-[#111520]/60'
+                        : 'border-white/[0.07] bg-[#111520]/85 hover:border-white/[0.14]',
+                  )}
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant={c.score >= 2 ? 'ok' : c.score >= 1 ? 'primary' : 'muted'} className="tnum">
+                        评分 {c.score.toFixed(1)}
+                      </Badge>
+                      {c.discount && <Badge variant="warn">{c.discount}</Badge>}
+                      <Badge variant="muted">{c.mode === 'adult' ? '成人' : '综合'}</Badge>
+                      <Badge variant="muted" className="tnum">
+                        {c.size_gb.toFixed(1)} GB
+                      </Badge>
+                      <span className="tnum text-xs text-emerald-400">做种 {c.seeders}</span>
+                      <span className="tnum text-xs text-blue-300">下载 {c.leechers}</span>
+                      {c.age_h != null && <span className="tnum text-xs text-slate-400">发布 {c.age_h.toFixed(1)}h</span>}
+                      {c.free_left_h != null && (
+                        <span className="tnum text-xs text-amber-300">免费剩 {c.free_left_h.toFixed(1)}h</span>
+                      )}
+                      {c.why && c.why !== '常规' && <Badge variant="primary">{c.why}</Badge>}
+                    </div>
+                    <p className="text-sm font-medium text-slate-100 break-all">{c.name}</p>
+                    {noRoom && c.quota_left_gb != null && (
+                      <p className="tnum text-[11px] text-amber-300/90">
+                        配额不足：当前仅剩约 {c.quota_left_gb.toFixed(1)} GB（可在顶部「策略」调大配额占比，或先放弃旧种）
+                      </p>
                     )}
                   </div>
-                  <p className="text-sm font-medium text-slate-100 break-all">{c.name}</p>
-                  {c.why && <p className="text-xs text-slate-500">{c.why}</p>}
-                </div>
 
-                <Button
-                  size="sm"
-                  variant={c.fit === false ? 'secondary' : 'default'}
-                  disabled={addMut.isPending}
-                  onClick={() => addMut.mutate({ tid: c.tid, mode: c.mode })}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  加入刷流
-                </Button>
-              </div>
-            ))}
+                  {already ? (
+                    <Button size="sm" variant="ghost" disabled className="shrink-0 text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      已在刷流
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant={noRoom ? 'secondary' : 'default'}
+                      disabled={Boolean(addingTid) || noRoom}
+                      title={noRoom ? '当前磁盘刷流配额放不下，请先调大配额或放弃旧种' : '立即加入刷流队列'}
+                      className="shrink-0"
+                      onClick={() => addMut.mutate({ tid: c.tid, mode: c.mode })}
+                    >
+                      {isAdding ? (
+                        <>
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          加入中…
+                        </>
+                      ) : noRoom ? (
+                        '配额不足'
+                      ) : (
+                        <>
+                          <Plus className="h-3.5 w-3.5" />
+                          加入刷流
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
       </section>
+
+      {/* Collapsible Engine Activity Log */}
+      {st?.log && st.log.length > 0 && (
+        <section className="rounded-2xl border border-white/[0.06] bg-[#0B0E16]/70">
+          <button
+            type="button"
+            onClick={() => setShowLog((v) => !v)}
+            className="flex w-full items-center justify-between px-4 py-2.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <ScrollText className="h-3.5 w-3.5" />
+              刷流引擎最近日志（{st.log.length} 条）
+            </span>
+            {showLog ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+          {showLog && (
+            <div className="border-t border-white/[0.06] px-4 py-3 font-mono text-[11px] leading-relaxed text-slate-400 space-y-1 max-h-56 overflow-y-auto">
+              {[...st.log].reverse().map((line, idx) => (
+                <div key={idx}>{line}</div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   )
 }

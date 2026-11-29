@@ -78,10 +78,12 @@ export async function apiFetch<T = unknown>(
   const data = ct.includes('application/json') ? await res.json() : await res.text()
 
   if (!res.ok) {
-    const msg =
-      typeof data === 'object' && data && 'error' in data
-        ? String((data as { error?: unknown }).error || `请求失败 (${res.status})`)
-        : `请求失败 (${res.status})`
+    let msg = `请求失败 (${res.status})`
+    if (typeof data === 'object' && data) {
+      const obj = data as { error?: unknown; msg?: unknown; message?: unknown }
+      const raw = obj.error || obj.msg || obj.message
+      if (raw) msg = String(raw)
+    }
     throw new ApiError(msg, res.status, data)
   }
 
@@ -576,39 +578,114 @@ export interface JfPurgeResp {
   error?: string
 }
 
+export interface BrushItem {
+  hash: string
+  tid?: string
+  name: string
+  size: number
+  /** Backend returns percentage 0..100 (e.g. 100.0 means 100%) */
+  progress?: number
+  upspeed?: number
+  dlspeed?: number
+  uploaded?: number
+  ratio?: number
+  seeding_h?: number
+  keep_hours?: number
+  state?: string
+  paused?: boolean
+  hold?: string
+  free_end?: number | null
+  free_left_h?: number | null
+  added?: number
+  mode?: string
+  by?: string
+  disk?: string
+  keep?: string
+  keep_cat?: string
+}
+
+export interface BrushKeepRow {
+  hash: string
+  name: string
+  cat: string
+  state: 'claiming' | 'downloading' | 'ingesting' | 'done' | 'failed' | 'gone' | string
+  error?: string
+  size?: number
+  /** Backend returns percentage 0..100 */
+  progress?: number
+  dest?: string
+  at?: number
+  in_qb?: boolean
+}
+
+export interface BrushGcResp {
+  ok?: boolean
+  dry?: boolean
+  synced?: number
+  synced_names?: string[]
+  dropped?: Array<{ name: string; path?: string }>
+  orphans?: Array<{ path: string; size: number; disk?: string }>
+  kept?: number
+  skipped?: number
+  freed?: number
+  freed_h?: number
+  offline?: number
+  disks?: Array<{ id: string; online: boolean; orphans: number; error?: string }>
+  error?: string
+  msg?: string
+}
+
+export interface MteamAccountResp {
+  username?: string
+  uploaded?: number
+  downloaded?: number
+  ratio?: number
+  bonus?: number
+  created?: string
+  status?: string
+  warned?: boolean
+  leech_warn?: boolean
+  donor?: boolean
+  vip?: boolean
+  error?: string
+}
+
 export interface BrushStatusResp {
   enabled?: boolean
   frozen?: boolean
+  qb_ok?: boolean
   active?: number
+  paused_count?: number
+  holds?: number
   uploaded_total?: number
   pool?: number
   error?: string
+  error_kind?: '' | 'throttle' | 'error' | string
+  throttle?: { left?: number; level?: number }
   blocked?: string
+  log?: string[]
+  stats?: { added?: number; deleted?: number; uploaded?: number }
   config?: {
     enabled?: boolean
+    modes?: string[]
     max_active?: number
     quota_ratio?: number
     quota_cap_gb?: number
     min_free_after_gb?: number
     size_min_gb?: number
     size_max_gb?: number
+    size_max_adult_gb?: number
+    keep_hours?: number
+    dl_limit_mbps?: number
+    default_disk?: string
     min_score?: number
   }
   disks?: Array<{ id: string; free: number; quota: number; used: number }>
-  items?: Array<{
-    hash: string
-    name: string
-    size: number
-    progress?: number
-    upspeed?: number
-    dlspeed?: number
-    uploaded?: number
-    ratio?: number
-    state?: string
-    free_left_h?: number
-    keep?: boolean
-  }>
-  keeps?: Array<{ hash: string; name: string; status?: string }>
+  items?: BrushItem[]
+  keeps?: BrushKeepRow[]
+  keep_count?: number
+  keep_waiting?: number
+  keep_failed?: number
   qb?: {
     ok?: boolean
     alltime_ul?: number
@@ -637,6 +714,14 @@ export interface BrushStatusResp {
     configured?: boolean
     user?: string
     last_ok_ts?: number
+    last_ok?: string
+    last_error?: string
+    next?: string
+    need_code?: boolean
+    code_left?: number
+    email?: string
+    busy?: boolean
+    auto_paused?: boolean
   }
 }
 
@@ -648,13 +733,14 @@ export interface BrushCandidate {
   seeders: number
   leechers: number
   age_h?: number
-  free_left_h?: number
+  free_left_h?: number | null
   discount?: string
   mode?: string
   score: number
   why?: string
   fit?: boolean
-  quota_left_gb?: number
+  in_brush?: boolean
+  quota_left_gb?: number | null
 }
 
 export const api = {
@@ -751,16 +837,30 @@ export const api = {
     apiPost<{ ok: boolean; cat?: string; kind?: string; message?: string; error?: string }>('/api/categories', { cat }),
   brushStatus: () => apiFetch<BrushStatusResp>('/api/brush/status'),
   brushCandidates: (force = false) =>
-    apiFetch<{ rows?: BrushCandidate[]; count?: number; error?: string }>(`/api/brush/candidates${force ? '?force=1' : ''}`),
+    apiFetch<{ rows?: BrushCandidate[]; count?: number; error?: string; retry_after?: number }>(
+      `/api/brush/candidates${force ? '?force=1' : ''}`,
+    ),
   brushConfig: (patch: Record<string, unknown>) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/config', patch),
+    apiPost<{ ok: boolean; changed?: string[]; config?: BrushStatusResp['config']; msg?: string; error?: string }>(
+      '/api/brush/config',
+      patch,
+    ),
   brushAdd: (tid: string, mode = 'normal', disk?: string) =>
     apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/add', { tid, mode, disk }),
-  brushKeep: (hash: string) => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/keep', { hash }),
+  brushKeep: (hash: string, cat: string) =>
+    apiPost<{ ok: boolean; keep?: BrushKeepRow; note?: string; msg?: string; error?: string }>('/api/brush/keep', {
+      hash,
+      cat,
+    }),
+  brushUnkeep: (hash: string) =>
+    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/keep', { hash, off: true }),
   brushDrop: (hash: string) => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/drop', { hash }),
-  brushClean: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/clean', {}),
-  brushGc: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/gc', {}),
+  brushClean: () => apiPost<{ ok: boolean; acted?: number; msg?: string; error?: string }>('/api/brush/clean', {}),
+  brushGc: (dry = true) => apiPost<BrushGcResp>('/api/brush/gc', { dry }),
+  mteamAccount: () => apiFetch<MteamAccountResp>('/api/mteam/account'),
   mteamLoginNow: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/login', {}),
+  mteamSubmitCode: (code: string) =>
+    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/login/code', { code }),
   sources: () => apiFetch<SourcesResp>('/api/sources'),
   categories: () => apiFetch<CategoriesResp>('/api/categories'),
   library: () => apiFetch<LibraryResp>('/api/library'),

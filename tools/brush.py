@@ -316,7 +316,10 @@ def _disk_state(progress=None):
         for h, it in snap:
             if not isinstance(it, dict):        # 第二十二轮：畸形条目跳过
                 continue
-            if (it.get("save_path") or "").startswith(root + "/"):
+            sp = _norm_p(it.get("save_path"))
+            dr = _norm_p(it.get("dir"))
+            rn = _norm_p(root)
+            if sp == rn or sp.startswith(rn + "/") or dr == rn or dr.startswith(rn + "/"):
                 p = progress.get(h)
                 # 没有 qB 信息（种子已不在）时按满额算，宁可少加也不要把盘塞死
                 if p is None or p > 0:
@@ -395,6 +398,13 @@ def _choose_target(size, disk=None):
     if want in ("", "auto"):
         pick = _pick_disk(size)
         if not pick:
+            room = _room_bytes()
+            if room is not None and size:
+                return None, "", (
+                    "磁盘配额不足：这颗需要 %s，当前剩余刷流配额 %s"
+                    "（可在策略里调大配额占比，或先放弃旧种）"
+                    % (_gb(size), _gb(max(0, room)))
+                )
             return None, "", ("磁盘配额不足（可调大占比或先删旧的；"
                               "也可以在「保存到」里指定盘）")
         return pick["ds"], pick["ds"]["dir"], ""
@@ -660,6 +670,26 @@ def _fetch_mode(mode, ttl):
     return rows
 
 
+def _decorate_candidates(rows):
+    """实时标注每条候选的 in_brush / fit / quota_left_gb（纯本地计算，不碰站方）。"""
+    with _lock:
+        active_tids = {
+            str(it.get("tid") or "").strip()
+            for it in _state["items"].values()
+            if isinstance(it, dict) and it.get("tid")
+        }
+    room = _room_bytes()
+    out = []
+    for row in rows:
+        r = dict(row)
+        size = int(r.get("size") or 0) or 40 * 1024 ** 3
+        r["in_brush"] = str(r.get("tid") or "").strip() in active_tids
+        r["fit"] = True if room is None else bool(room >= size)
+        r["quota_left_gb"] = None if room is None else round(max(0, room) / 1024 ** 3, 1)
+        out.append(r)
+    return out
+
+
 def candidates(force=False):
     """拉最新免费种并打分排序（综合/成人两个分区**轮流**真查）。
 
@@ -668,7 +698,7 @@ def candidates(force=False):
     """
     now = time.time()
     if not force and _LAST_CAND["rows"] and now - _LAST_CAND["ts"] < 60:
-        return _LAST_CAND["rows"]
+        return _decorate_candidates(_LAST_CAND["rows"])
     if not _search:
         return []
     ttl = max(60, int(_cfg["api_gap_sec"]))
@@ -698,16 +728,7 @@ def candidates(force=False):
             continue
         seen.add(s["tid"])
         out.append(s)
-    # 每行标一下「按现在的配额放得下吗」。
-    # ★ 2026-11-20 用户反馈「点加入没反应」：真实原因是 quota_ratio 只有 2%，
-    #   两颗盘各只剩 46/56 GB，而候选池里 7 颗里有 5 颗是 52~77 GB —— 后端老老实实
-    #   回了「磁盘配额不足」，但页面只把按钮文字改成「失败」2 秒就还原，没有人看见原因。
-    #   这里把「放不下」提前算出来，页面上直接把按钮做成灰的并写清差多少。
-    room = _room_bytes()
-    for r in out:
-        size = int(r.get("size") or 0) or 40 * 1024 ** 3
-        r["fit"] = True if room is None else bool(room >= size)
-        r["quota_left_gb"] = None if room is None else round(max(0, room) / 1024 ** 3, 1)
+    out = _decorate_candidates(out)
 
     out.sort(key=lambda x: -x["score"])
     # ★ 别把「qB 没响应」这种跨轮的错抹掉：以前这里无条件写分模式错误文本，
@@ -764,10 +785,18 @@ def add(tid, by="manual", disk=None, subdir=""):
         os.makedirs(target_dir, exist_ok=True)
         t = _torrent(tid)
     except Exception as exc:      # noqa: BLE001
-        return False, f"取种失败：{type(exc).__name__}: {exc}"
+        ename = type(exc).__name__
+        es = str(exc)
+        if ename == "MteamThrottled" or "频繁" in es or "頻繁" in es:
+            left, _lv = _throttle_state()
+            hint = f"，约 {max(1, int(round(left)))} 秒后再试" if left > 0 else "，请稍等几秒再试"
+            return False, f"馒头接口触发限流（连续添加过快{hint}）"
+        return False, f"取种失败：{es or ename}"
     if not t or not t.get("raw"):
         return False, "取种失败：返回为空"
-    info_hash = t.get("info_hash") or ""
+    info_hash = (t.get("info_hash") or "").strip().lower()
+    if info_hash and info_hash in _state["items"]:
+        return False, "已经在刷了"
     try:
         ok = _qb.add_brush_file(t["raw"], (t.get("name") or tid) + ".torrent",
                                 target_dir, info_hash=info_hash,
@@ -2090,6 +2119,7 @@ def status():
       10 次请求；而且逐条查失败会被误判成「种子已删」。
     """
     alive, qb_ok = _qb_brush_map()
+    now = time.time()
     items = []
     up_total = 0
     progress = {}
@@ -2102,6 +2132,13 @@ def status():
         up = int(info.get("uploaded") or 0)
         up_total += up
         state = str(info.get("state") or "")
+        fe = it.get("free_end")
+        free_left_h = None
+        if fe is not None:
+            try:
+                free_left_h = round((float(fe) - now) / 3600.0, 1)
+            except (TypeError, ValueError):
+                free_left_h = None
         items.append({
             "hash": h, "tid": it.get("tid"), "name": it.get("name"),
             "size": int(_num_or(info.get("size") or it.get("size"), 0)),
@@ -2117,9 +2154,12 @@ def status():
             "paused": state in _PAUSED_STATES,
             # 恢复时被扣下的（免费期已过，再下要全额计费）
             "hold": it.get("hold") or "",
-            "free_end": it.get("free_end"),
+            "free_end": fe,
+            "free_left_h": free_left_h,
             "added": _num_or(it.get("added"), 0.0),
             "mode": it.get("mode") or "normal",
+            "by": it.get("by") or "manual",
+            "disk": it.get("disk") or "",
             "keep_hours": _cfg["keep_hours"],
             # 保留状态：前端行内据此在「保留」和「已标记」之间切换
             "keep": (_keeps.get(h) or {}).get("state") or "",
@@ -2159,13 +2199,19 @@ def status():
     _blocked = ""
     if _cfg.get("enabled") and not _state["items"]:
         _blocked = str(_state.get("idle_why") or "")
-    # 保留队列：进度从 qB 实时补（保留的种可能已经转正、不在 tag=brush 里了）
+    # 保留队列：进度从 qB 实时补（保留的种已经转正、不在 tag=brush 里了，需要批量问 qB）
+    keep_list = keep_entries()
+    need_keep_qb = [
+        kp.get("hash") or ""
+        for kp in keep_list
+        if (kp.get("hash") or "") not in alive
+        and kp.get("state") in ("claiming", "downloading", "ingesting")
+    ]
+    keep_qb = _qb_infos(need_keep_qb) if need_keep_qb else {}
     keep_rows = []
-    for kp in keep_entries():
+    for kp in keep_list:
         h = kp.get("hash") or ""
-        info = alive.get(h) or {}
-        if not info and kp.get("state") in ("waiting", "moving"):
-            info = _qb_info(h) or {}
+        info = alive.get(h) or keep_qb.get(h) or {}
         try:
             prog = round(float(info.get("progress") or 0) * 100, 1)
         except (TypeError, ValueError):
