@@ -704,20 +704,34 @@ export function BrushSection() {
   const edgeCidrs = (net?.edge_ips && net.edge_ips.length > 0 ? net.edge_ips : ['188.114.97.1', '104.21.48.1']).map(
     (ip) => (ip.includes('/') ? ip : `${ip}/32`),
   )
+  const v2rayProcessList = ['vmmem', 'vmmemWSL', 'com.docker.backend.exe', 'vpnkit.exe', 'qbittorrent.exe']
+  const v2rayProcessRule = v2rayProcessList.join(',')
   const v2rayDomainRule = 'tracker.m-team.cc,domain:m-team.cc,domain:m-team.io'
   const v2rayIpRule = edgeCidrs.join(',')
+  // 4 independent direct rules (each uses a single matcher so Xray/sing-box treats them as OR, never accidental AND)
   const v2rayJsonRules = JSON.stringify(
     [
       {
-        remarks: 'PT-BitTorrent-直连(不耗机场流量)',
+        remarks: 'Docker-WSL-qB-进程直连(彻底兜底防加密BT偷跑机场)',
+        outboundTag: 'direct',
+        process: v2rayProcessList,
+        enabled: true,
+      },
+      {
+        remarks: 'PT-BitTorrent-协议直连(不耗机场流量)',
         outboundTag: 'direct',
         protocol: ['bittorrent'],
         enabled: true,
       },
       {
-        remarks: 'M-Team-Tracker-直连(计上传防风控)',
+        remarks: 'M-Team-域名直连(计上传防风控)',
         outboundTag: 'direct',
         domain: ['tracker.m-team.cc', 'domain:m-team.cc', 'domain:m-team.io'],
+        enabled: true,
+      },
+      {
+        remarks: 'M-Team-Tracker钉死IP直连',
+        outboundTag: 'direct',
         ip: edgeCidrs,
         enabled: true,
       },
@@ -824,7 +838,9 @@ export function BrushSection() {
       {showSplitGuide && (
         <div className="rounded-2xl border border-blue-500/30 bg-[#0F1524]/95 p-4 text-xs space-y-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-semibold text-blue-200">开启 v2rayN 时如何让馒头正常计上传（两种方式任选其一）</div>
+            <div className="font-semibold text-blue-200">
+              开启 v2rayN 时如何让馒头正常计上传且 0 消耗机场流量
+            </div>
             <button
               type="button"
               onClick={() => setShowSplitGuide(false)}
@@ -836,68 +852,38 @@ export function BrushSection() {
 
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-1.5">
-              <div className="font-semibold text-emerald-300">方式一（最省心，推荐）：关闭 TUN，仅开系统代理</div>
+              <div className="font-semibold text-emerald-300">方式一（最省心）：关闭 TUN，仅开系统代理</div>
               <p className="leading-relaxed text-slate-400">
-                在 v2rayN 底部把「开启 TUN」关掉，只勾选「自动配置系统代理」。浏览器和桌面软件照常科学上网，而 Docker
-                容器里的 qBittorrent 完全不吃系统代理，自动 100% 走家宽直连 + 公网 IPv6。
+                在 v2rayN 底部关闭「开启 TUN」，仅留「自动配置系统代理」。浏览器照常科学上网，Docker 里的 qBittorrent
+                完全不走系统代理，天然 100% 家宽直连、0 消耗机场流量。
               </p>
             </div>
 
-            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-1.5">
-              <div className="font-semibold text-blue-300">方式二（保持 TUN 开启）：在 v2rayN 添加 2 条直连规则</div>
+            <div className="rounded-xl border border-blue-400/25 bg-blue-500/[0.05] p-3.5 space-y-1.5">
+              <div className="font-semibold text-blue-300">方式二（必须开 TUN）：导入下方 4 条直连 JSON 并置顶</div>
               <p className="leading-relaxed text-slate-400">
-                打开 v2rayN → 设置 → 路由设置 → 编辑当前规则集 → 新增两条 <code className="text-emerald-300">direct</code>{' '}
-                规则（必须同时放行 <strong className="text-slate-200">BT 协议</strong> 与{' '}
-                <strong className="text-slate-200">馒头 Tracker</strong>，否则上传数据仍会偷跑机场流量）。
+                仅放行馒头域名仍会让海外 Peer 影片流量偷跑机场！下方 JSON 已拆成 4 条独立的{' '}
+                <code className="text-emerald-300">direct</code> 规则：
+                <strong className="text-slate-200">Docker/WSL/qB 进程直连</strong>（彻底兜底加密 BT）+{' '}
+                <strong className="text-slate-200">BT 协议</strong> +{' '}
+                <strong className="text-slate-200">馒头域名</strong> +{' '}
+                <strong className="text-slate-200">钉死 Tracker IP</strong>。
               </p>
             </div>
           </div>
 
-          <div className="space-y-2 rounded-xl border border-white/[0.07] bg-[#0B0E16]/90 p-3.5">
+          {/* Step-by-step v2rayN JSON import tutorial */}
+          <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/90 p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-slate-200">规则 1（BT 传输直连）：协议 protocol 填</span>
+              <span className="font-semibold text-slate-100">v2rayN 导入 JSON 分流规则步骤（必须开 TUN 时按此操作）</span>
               <div className="flex items-center gap-1.5">
-                <code className="rounded bg-white/[0.06] px-2 py-0.5 text-emerald-300">bittorrent</code>
-                <Button size="xs" variant="ghost" onClick={() => copyText('bittorrent', 'BT 协议规则')}>
-                  <Copy className="h-3 w-3" />
-                  复制
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-              <span className="font-medium text-slate-200">规则 2（馒头域名直连）：domain 填</span>
-              <div className="flex items-center gap-1.5">
-                <code className="rounded bg-white/[0.06] px-2 py-0.5 text-blue-300 break-all">{v2rayDomainRule}</code>
-                <Button size="xs" variant="ghost" onClick={() => copyText(v2rayDomainRule, '馒头直连域名')}>
-                  <Copy className="h-3 w-3" />
-                  复制
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-              <span className="font-medium text-slate-200">规则 2（本机钉死 Tracker IP）：ip 填</span>
-              <div className="flex items-center gap-1.5">
-                <code className="tnum rounded bg-white/[0.06] px-2 py-0.5 text-amber-300">{v2rayIpRule}</code>
-                <Button size="xs" variant="ghost" onClick={() => copyText(v2rayIpRule, 'Tracker 钉死 IP')}>
-                  <Copy className="h-3 w-3" />
-                  复制
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
-              <span className="text-[11px] text-slate-400">
-                也可直接复制完整 JSON 规则导入 v2rayN，配完并重载 v2rayN 后点右侧验证：
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button size="xs" variant="secondary" onClick={() => copyText(v2rayJsonRules, 'v2rayN JSON 分流规则')}>
+                <Button size="xs" variant="default" onClick={() => copyText(v2rayJsonRules, 'v2rayN 4条直连 JSON 规则')}>
                   <Copy className="h-3.5 w-3.5" />
-                  复制 JSON 规则
+                  一键复制 JSON 规则
                 </Button>
                 <Button
                   size="xs"
+                  variant="secondary"
                   disabled={netcheckMut.isPending}
                   onClick={() => netcheckMut.mutate()}
                 >
@@ -906,6 +892,88 @@ export function BrushSection() {
                 </Button>
               </div>
             </div>
+
+            <ol className="list-decimal pl-5 space-y-1.5 text-[11px] leading-relaxed text-slate-300">
+              <li>
+                先点右上角 <strong className="text-blue-300">「一键复制 JSON 规则」</strong>（包含 4 条独立{' '}
+                <code className="text-emerald-300">direct</code> 规则，避免同一条里同时填域名和 IP 导致 AND 不命中）。
+              </li>
+              <li>
+                打开 v2rayN → 顶部菜单 <strong className="text-white">设置 → 路由设置</strong> → 双击当前启用的规则集（如{' '}
+                <code className="text-slate-200">绕过大陆</code> / <code className="text-slate-200">V4-绕过大陆</code>）。
+              </li>
+              <li>
+                在规则列表界面点击 <strong className="text-white">导入规则 → 从剪贴板导入</strong>（若所用旧版无剪贴板导入，可点「添加规则」参照下方 4 项逐条新增，出站均选{' '}
+                <code className="text-emerald-300">direct</code>）。
+              </li>
+              <li>
+                <strong className="text-amber-300">关键一步：</strong>把刚导入的 4 条规则全部
+                <strong className="text-white">「上移 / 置顶」到列表最前面</strong>（必须排在代理规则之前）→ 点确定保存，并
+                <strong className="text-white">重新开关一次 TUN（或按 Enter 重载核心）</strong>。
+              </li>
+              <li>
+                点上方 <strong className="text-emerald-300">「配好了，立即验证」</strong> 确认馒头出口为{' '}
+                <code className="text-emerald-300">CN</code>；再随便开一个热门种下载，看 v2rayN 底部代理速率保持在{' '}
+                <code className="text-emerald-300">0 KB/s</code> 附近，即说明彻底 0 消耗机场流量。
+              </li>
+            </ol>
+
+            {/* Full Copyable JSON Preview */}
+            <pre className="max-h-52 overflow-auto rounded-lg border border-white/[0.06] bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-slate-300 select-all">
+              {v2rayJsonRules}
+            </pre>
+
+            {/* Quick single-field copy rows for manual entry */}
+            <details className="border-t border-white/[0.06] pt-2 text-[11px] text-slate-400">
+              <summary className="cursor-pointer select-none hover:text-slate-200">
+                手动逐条添加参考（老版本 v2rayN 无剪贴板导入时展开）
+              </summary>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-300">规则 1（Docker/WSL/qB 进程兜底直连）：process 填</span>
+                  <div className="flex items-center gap-1.5">
+                    <code className="rounded bg-white/[0.06] px-2 py-0.5 text-emerald-300 break-all">{v2rayProcessRule}</code>
+                    <Button size="xs" variant="ghost" onClick={() => copyText(v2rayProcessRule, 'Docker/WSL/qB 进程直连列表')}>
+                      <Copy className="h-3 w-3" />
+                      复制
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5">
+                  <span className="text-slate-300">规则 2（BT 协议直连）：protocol 填</span>
+                  <div className="flex items-center gap-1.5">
+                    <code className="rounded bg-white/[0.06] px-2 py-0.5 text-emerald-300">bittorrent</code>
+                    <Button size="xs" variant="ghost" onClick={() => copyText('bittorrent', 'BT 协议规则')}>
+                      <Copy className="h-3 w-3" />
+                      复制
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5">
+                  <span className="text-slate-300">规则 3（馒头域名直连）：domain 填</span>
+                  <div className="flex items-center gap-1.5">
+                    <code className="rounded bg-white/[0.06] px-2 py-0.5 text-blue-300 break-all">{v2rayDomainRule}</code>
+                    <Button size="xs" variant="ghost" onClick={() => copyText(v2rayDomainRule, '馒头直连域名')}>
+                      <Copy className="h-3 w-3" />
+                      复制
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5">
+                  <span className="text-slate-300">规则 4（本机钉死 Tracker IP 直连）：ip 填</span>
+                  <div className="flex items-center gap-1.5">
+                    <code className="tnum rounded bg-white/[0.06] px-2 py-0.5 text-amber-300">{v2rayIpRule}</code>
+                    <Button size="xs" variant="ghost" onClick={() => copyText(v2rayIpRule, 'Tracker 钉死 IP')}>
+                      <Copy className="h-3 w-3" />
+                      复制
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       )}

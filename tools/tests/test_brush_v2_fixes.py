@@ -221,7 +221,8 @@ def main():
         check("obj.error || obj.msg" in api_ts, "apiFetch surfaces backend msg when error missing")
         check("api.brushKeep(hash, cat)" in tsx, "keep sends chosen category")
         check("api.brushGc(true)" in tsx and "api.brushGc(false)" in tsx, "gc supports preview + confirm cleanup")
-        check("api.brushNetcheck" in tsx and "v2rayN" in tsx, "UI integrates netcheck and v2rayN split-tunnel guide")
+        check("api.brushNetcheck" in tsx and "v2rayN" in tsx and "vmmemWSL" in tsx and "com.docker.backend.exe" in tsx,
+              "UI integrates netcheck and 4-rule v2rayN TUN split-tunnel JSON guide (process + protocol + domain + ip)")
         check("streamMetaBatch" in tsx and "MediaDetailModal" in tsx and "poolScope" in tsx,
               "BrushSection integrates TMDB recognition, MediaDetailModal, and all/strict pool scope")
         check("TorrentFilesModal" in tsx and "qbtorrent:${it.hash}" in tsx and "mteam:${c.tid}" in tsx,
