@@ -26,7 +26,14 @@ import {
   type TmdbItem,
 } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
-import { parseSearchIntent, parseTitleSeasonRange } from '@/lib/episodeIntent'
+import {
+  extractGroupVariantChips,
+  filterGroupRows,
+  matchesKeywordFilter,
+  parseSearchIntent,
+  parseTitleSeasonRange,
+  pickIntentRows,
+} from '@/lib/episodeIntent'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -118,7 +125,11 @@ export function SearchPage() {
   const [sortBy, setSortBy] = useState<'score' | 'sub' | 'seeders' | 'size'>('score')
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
   const [checkedUrls, setCheckedUrls] = useState<Record<string, boolean>>({})
-  const [jumpEp, setJumpEp] = useState<Record<string, string>>({})
+  const [groupFilter, setGroupFilter] = useState<Record<string, string>>({})
+  const [groupAutoHint, setGroupAutoHint] = useState<
+    Record<string, { count: number; coveredEps: number; dupSkipped: number }>
+  >({})
+  const autoCheckedGroupsRef = useRef<Set<string>>(new Set())
 
   // Selected indexers
   const [showSources, setShowSources] = useState(false)
@@ -186,7 +197,9 @@ export function SearchPage() {
       setRefine('')
       setOpenGroups({})
       setCheckedUrls({})
-      setJumpEp({})
+      setGroupFilter({})
+      setGroupAutoHint({})
+      autoCheckedGroupsRef.current.clear()
       setStreaming(true)
 
       const sp = new URLSearchParams({ q })
@@ -325,7 +338,7 @@ export function SearchPage() {
         const b = r.hit_hi ?? r.ep_end ?? a
         if (a == null || b == null || fEp < a || fEp > b) return false
       }
-      if (rq && !r.title.toLowerCase().includes(rq) && !(r.small_descr || '').toLowerCase().includes(rq)) {
+      if (rq && !matchesKeywordFilter(r, rq)) {
         return false
       }
       return true
@@ -498,6 +511,69 @@ export function SearchPage() {
     () => parseSearchIntent(activeQ, wantRng),
     [activeQ, wantRng],
   )
+  const hasIntent = searchIntent.wantSeason != null || searchIntent.wantRng != null
+
+  const applyGroupIntentPick = useCallback(
+    (g: ShowGroup, filterText: string) => {
+      if (!hasIntent) return
+      const filtered = filterGroupRows(g.rows, filterText)
+      const pick = pickIntentRows(filtered, searchIntent)
+      const pickSet = new Set(pick.urls)
+      setCheckedUrls((prev) => {
+        const next = { ...prev }
+        for (const r of g.rows) next[r.url] = pickSet.has(r.url)
+        return next
+      })
+      setGroupAutoHint((prev) => ({
+        ...prev,
+        [g.key]: {
+          count: pick.urls.length,
+          coveredEps: pick.coveredEps,
+          dupSkipped: pick.dupSkipped,
+        },
+      }))
+    },
+    [hasIntent, searchIntent],
+  )
+
+  const toggleGroup = useCallback(
+    (g: ShowGroup) => {
+      const opening = !openGroups[g.key]
+      setOpenGroups((p) => ({ ...p, [g.key]: opening }))
+      if (opening && hasIntent && !autoCheckedGroupsRef.current.has(g.key)) {
+        autoCheckedGroupsRef.current.add(g.key)
+        applyGroupIntentPick(g, groupFilter[g.key] || '')
+      }
+    },
+    [openGroups, hasIntent, applyGroupIntentPick, groupFilter],
+  )
+
+  const updateGroupFilter = useCallback(
+    (g: ShowGroup, nextVal: string) => {
+      setGroupFilter((p) => ({ ...p, [g.key]: nextVal }))
+      if (hasIntent) {
+        autoCheckedGroupsRef.current.add(g.key)
+        applyGroupIntentPick(g, nextVal)
+      }
+    },
+    [hasIntent, applyGroupIntentPick],
+  )
+
+  // When top-level "结果内过滤" changes while a ShowGroup is already open, keep intent auto-selection synced
+  useEffect(() => {
+    if (!hasIntent) return
+    const openKeys = Object.entries(openGroups)
+      .filter(([, v]) => v)
+      .map(([k]) => k)
+    if (!openKeys.length) return
+    const openSet = new Set(openKeys)
+    for (const u of renderUnits) {
+      if (u.t === 'grp' && openSet.has(u.key)) {
+        applyGroupIntentPick(u, groupFilter[u.key] || '')
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refine, hasIntent])
 
   const renderSeasonBadge = (r: SearchRow) => {
     const sr = parseTitleSeasonRange(r.title, r.season)
@@ -1022,17 +1098,11 @@ export function SearchPage() {
             const g = unit
             const isOpen = !!openGroups[g.key]
             const repMeta = g.rows.map((r) => metaMap[r.title]).find((m) => m?.title)
-            const picked = g.rows.filter((r) => checkedUrls[r.url])
-            const jumpVal = (jumpEp[g.key] || '').trim()
-            const jumpNum = /^\d+$/.test(jumpVal) ? Number(jumpVal) : null
-            const groupRows =
-              jumpNum != null
-                ? g.rows.filter((r) => {
-                    const a = r.hit_lo ?? r.ep_start
-                    const b = r.hit_hi ?? r.ep_end ?? a
-                    return a != null && b != null && jumpNum >= a && jumpNum <= b
-                  })
-                : g.rows
+            const filterVal = groupFilter[g.key] || ''
+            const groupRows = filterGroupRows(g.rows, filterVal)
+            const visiblePicked = groupRows.filter((r) => checkedUrls[r.url])
+            const variantChips = isOpen ? extractGroupVariantChips(g.rows) : []
+            const autoHint = groupAutoHint[g.key]
 
             return (
               <div
@@ -1041,7 +1111,7 @@ export function SearchPage() {
               >
                 {/* Show Group Header (with TMDB mini poster) */}
                 <div
-                  onClick={() => setOpenGroups((p) => ({ ...p, [g.key]: !isOpen }))}
+                  onClick={() => toggleGroup(g)}
                   className="flex items-center justify-between gap-3 px-4 py-3.5 cursor-pointer hover:bg-white/[0.025]"
                 >
                   <div className="flex items-center gap-3 min-w-0">
@@ -1124,62 +1194,120 @@ export function SearchPage() {
                       </div>
                     )}
 
-                    {/* Multi-select + Jump-to-Episode Toolbar */}
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-xs">
-                      <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={groupRows.length > 0 && groupRows.every((r) => checkedUrls[r.url])}
-                          onChange={(e) => {
-                            const on = e.target.checked
-                            setCheckedUrls((prev) => {
-                              const next = { ...prev }
-                              for (const r of groupRows) next[r.url] = on
-                              return next
-                            })
-                          }}
-                          className="h-4 w-4 accent-blue-500 cursor-pointer"
-                        />
-                        <span>全选 ({picked.length}/{g.rows.length})</span>
-                      </label>
+                    {/* Multi-select + Flexible Group Filter + Intent Auto-Pick Toolbar */}
+                    <div className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={groupRows.length > 0 && groupRows.every((r) => checkedUrls[r.url])}
+                            onChange={(e) => {
+                              const on = e.target.checked
+                              setCheckedUrls((prev) => {
+                                const next = { ...prev }
+                                for (const r of groupRows) next[r.url] = on
+                                return next
+                              })
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer"
+                          />
+                          <span className="tnum">
+                            全选 ({visiblePicked.length}/{groupRows.length}
+                            {groupRows.length < g.rows.length ? ` · 共 ${g.rows.length}` : ''})
+                          </span>
+                        </label>
 
-                      <div className="flex items-center gap-1.5 ml-2">
-                        <Input
-                          type="number"
-                          min={1}
-                          value={jumpVal}
-                          onChange={(e) => setJumpEp((p) => ({ ...p, [g.key]: e.target.value }))}
-                          placeholder="定位第 N 集"
-                          className="tnum h-7 w-28 text-xs rounded-lg"
-                        />
-                        {jumpVal && (
-                          <button
-                            type="button"
-                            onClick={() => setJumpEp((p) => ({ ...p, [g.key]: '' }))}
-                            className="text-slate-400 hover:text-white cursor-pointer"
+                        <div className="relative flex items-center flex-1 min-w-[200px] max-w-md">
+                          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
+                          <Input
+                            type="text"
+                            value={filterVal}
+                            onChange={(e) => updateGroupFilter(g, e.target.value)}
+                            placeholder="组内过滤：关键词（如 friDay WEB-DL）或集号（如 2 / 1-9）"
+                            className="h-7 w-full pl-8 pr-7 text-xs rounded-lg bg-[#0A0D14]/80"
+                          />
+                          {filterVal && (
+                            <button
+                              type="button"
+                              onClick={() => updateGroupFilter(g, '')}
+                              title="清空组内过滤"
+                              className="absolute right-2 text-slate-400 hover:text-white cursor-pointer"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        {hasIntent && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            title="按当前搜索意图（季号/集号范围）自动去重勾选当前列表中的匹配资源"
+                            onClick={() => applyGroupIntentPick(g, filterVal)}
                           >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                            <Sparkles className="h-3 w-3 text-blue-400" />
+                            按意图勾选
+                          </Button>
                         )}
+
+                        <div className="ml-auto">
+                          <Button
+                            size="xs"
+                            disabled={visiblePicked.length === 0}
+                            onClick={() => setSaveRows(visiblePicked)}
+                          >
+                            <Download className="h-3 w-3" />
+                            下载选中 ({visiblePicked.length})
+                          </Button>
+                        </div>
                       </div>
 
-                      <div className="ml-auto">
-                        <Button
-                          size="xs"
-                          disabled={picked.length === 0}
-                          onClick={() => setSaveRows(picked)}
-                        >
-                          <Download className="h-3 w-3" />
-                          下载选中 ({picked.length})
-                        </Button>
-                      </div>
+                      {/* Quick Release Variant Filter Chips + Intent Auto-Selection Hint */}
+                      {(variantChips.length > 0 || (hasIntent && autoHint)) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
+                          {variantChips.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] text-slate-500">版本快筛：</span>
+                              {variantChips.map((chip) => {
+                                const active = filterVal.trim().toLowerCase() === chip.label.toLowerCase()
+                                return (
+                                  <button
+                                    key={chip.label}
+                                    type="button"
+                                    onClick={() => updateGroupFilter(g, active ? '' : chip.label)}
+                                    className={cn(
+                                      'tnum rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                                      active
+                                        ? 'border-blue-400/50 bg-blue-500/25 text-blue-200'
+                                        : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:border-blue-400/35 hover:text-white',
+                                    )}
+                                  >
+                                    {chip.label} <span className="opacity-65">{chip.count}</span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          )}
+
+                          {hasIntent && autoHint && autoHint.count > 0 && (
+                            <span className="tnum text-[11px] text-emerald-300/90">
+                              已按意图自动勾选 {autoHint.count} 条
+                              {autoHint.coveredEps > 0 ? `（覆盖 ${autoHint.coveredEps} 集` : ''}
+                              {autoHint.dupSkipped > 0
+                                ? `${autoHint.coveredEps > 0 ? '，' : '（'}同集去重跳过 ${autoHint.dupSkipped} 个其他版本`
+                                : ''}
+                              {autoHint.coveredEps > 0 || autoHint.dupSkipped > 0 ? '）' : ''}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Episode Rows */}
                     <div className="space-y-2">
                       {groupRows.length === 0 ? (
                         <p className="py-4 text-center text-xs text-slate-500">
-                          本组内没有包含第 {jumpVal} 集的资源
+                          本组内没有匹配「{filterVal}」的资源
                         </p>
                       ) : (
                         groupRows.map((r, ri) => renderRowCard(r, ri, { checkbox: true, hidePoster: true }))

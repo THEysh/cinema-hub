@@ -173,3 +173,271 @@ export function fileMatchesIntent(filePath: string, intent?: SearchIntent | null
   }
   return false
 }
+
+export interface GroupRowLike {
+  url: string
+  title: string
+  small_descr?: string
+  source?: string
+  season?: number | null
+  ep_start?: number | null
+  ep_end?: number | null
+  hit_lo?: number | null
+  hit_hi?: number | null
+  hit_ep?: boolean
+  score?: number
+  seeders?: number
+}
+
+/**
+ * Case-insensitive keyword matcher supporting BOTH full substring match
+ * (e.g. "friDay WEB-DL AAC2.0 H.264-M") and multi-token AND match (e.g. "1080p friDay").
+ */
+export function matchesKeywordFilter(
+  row: Pick<GroupRowLike, 'title' | 'small_descr' | 'source'>,
+  rawQuery: string,
+): boolean {
+  const q = (rawQuery || '').trim().toLowerCase()
+  if (!q) return true
+  const hay = `${row.title || ''} ${row.small_descr || ''} ${row.source || ''}`.toLowerCase()
+  if (hay.includes(q)) return true
+  const tokens = q.split(/\s+/).filter(Boolean)
+  return tokens.length > 1 && tokens.every((t) => hay.includes(t))
+}
+
+/**
+ * Flexible group-level filter supporting:
+ * 1. Single episode number: "2", "E02", "第2集"
+ * 2. Episode range: "1-9", "E01-E09", "1~9集"
+ * 3. Free-form keywords: "friDay WEB-DL AAC2.0 H.264-M", "Baha", "1080p friDay"
+ */
+export function filterGroupRows<T extends GroupRowLike>(rows: T[], rawQuery: string): T[] {
+  const q = (rawQuery || '').trim()
+  if (!q) return rows
+
+  // 1) Pure episode number (e.g. "2", "E02", "第2集")
+  const mSingle = q.match(/^(?:第\s*)?[eE]?0*(\d{1,4})\s*[集话話]?$/)
+  if (mSingle) {
+    const ep = Number(mSingle[1])
+    if (!isLikelyYear(ep)) {
+      return rows.filter((r) => {
+        const a = r.hit_lo ?? r.ep_start
+        const b = r.hit_hi ?? r.ep_end ?? a
+        if (a != null && b != null) return ep >= a && ep <= b
+        return matchesKeywordFilter(r, q)
+      })
+    }
+  }
+
+  // 2) Episode range (e.g. "1-9", "E01-E09", "1~9集")
+  const mRange = q.match(/^(?:第\s*)?[eE]?0*(\d{1,4})\s*[-–~至到]\s*[eE]?0*(\d{1,4})\s*[集话話]?$/)
+  if (mRange) {
+    const lo = Number(mRange[1])
+    const hi = Number(mRange[2])
+    if (!(isLikelyYear(lo) && isLikelyYear(hi)) && hi >= lo && hi - lo <= 2000) {
+      return rows.filter((r) => {
+        const a = r.hit_lo ?? r.ep_start
+        const b = r.hit_hi ?? r.ep_end ?? a
+        if (a != null && b != null) return a <= hi && b >= lo
+        return false
+      })
+    }
+  }
+
+  // 3) Flexible keyword filter (substring or multi-token AND)
+  return rows.filter((r) => matchesKeywordFilter(r, q))
+}
+
+const KNOWN_VARIANT_TOKENS: Array<{ label: string; re: RegExp }> = [
+  { label: 'friDay', re: /\bfriday\b/i },
+  { label: 'Baha', re: /\bbaha\b/i },
+  { label: 'LINETV', re: /\blinetv\b/i },
+  { label: 'KKTV', re: /\bkktv\b/i },
+  { label: 'MyVideo', re: /\bmyvideo\b/i },
+  { label: 'Hami', re: /\bhami(?:video)?\b/i },
+  { label: 'Viu', re: /\bviu\b/i },
+  { label: 'B-Global', re: /\bb-?global\b/i },
+  { label: 'Bilibili', re: /\bbilibili\b/i },
+  { label: 'NF', re: /\b(?:nf|netflix)\b/i },
+  { label: 'DSNP', re: /\bdsnp\b/i },
+  { label: 'AMZN', re: /\bamzn\b/i },
+  { label: 'ATVP', re: /\batvp\b/i },
+  { label: 'CR', re: /\b(?:cr|crunchyroll)\b/i },
+  { label: 'ABEMA', re: /\babema\b/i },
+  { label: 'iQIYI', re: /\biqiyi\b/i },
+  { label: 'WeTV', re: /\bwetv\b/i },
+  { label: 'YouKu', re: /\byouku\b/i },
+  { label: 'MGTV', re: /\bmgtv\b/i },
+  { label: '4K', re: /\b(?:2160p|4k|uhd)\b/i },
+  { label: '1080p', re: /\b1080[pi]\b/i },
+]
+
+/**
+ * Auto-extract distinguishing release variant chips (e.g. friDay, Baha, LINETV, release groups)
+ * that appear in >= 2 rows and strictly fewer than all rows in a ShowGroup.
+ */
+export function extractGroupVariantChips<T extends Pick<GroupRowLike, 'title'>>(
+  rows: T[],
+  maxChips = 8,
+): Array<{ label: string; count: number }> {
+  if (rows.length < 2) return []
+  const counts = new Map<string, number>()
+
+  for (const { label, re } of KNOWN_VARIANT_TOKENS) {
+    let n = 0
+    for (const r of rows) {
+      if (re.test(r.title || '')) n++
+    }
+    if (n >= 2 && n < rows.length) counts.set(label, n)
+  }
+
+  // Also check trailing release group tags like "-MWeb", "-ADWeb", "-UBWEB"
+  const grpCounts = new Map<string, { label: string; count: number }>()
+  for (const r of rows) {
+    const m = (r.title || '').trim().match(/-([A-Za-z][A-Za-z0-9@._]{1,18})$/)
+    if (!m) continue
+    const raw = m[1]
+    const low = raw.toLowerCase()
+    if (/^(dl|rip|mux|remux|hevc|avc|h264|h265|x264|x265|aac|ddp|ac3|hdr|dv|10bit)$/i.test(raw)) continue
+    const cur = grpCounts.get(low)
+    if (cur) cur.count++
+    else grpCounts.set(low, { label: raw, count: 1 })
+  }
+  for (const { label, count } of grpCounts.values()) {
+    if (count >= 2 && count < rows.length) {
+      const exists = Array.from(counts.keys()).some((k) => k.toLowerCase() === label.toLowerCase())
+      if (!exists) counts.set(label, count)
+    }
+  }
+
+  return Array.from(counts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, maxChips)
+}
+
+export interface IntentPickResult {
+  urls: string[]
+  coveredEps: number
+  dupSkipped: number
+}
+
+/**
+ * Automatically pick (check) the best non-duplicate rows inside a ShowGroup
+ * that match the user's search intent (wantSeason and/or wantRng).
+ */
+export function pickIntentRows<T extends GroupRowLike>(
+  rows: T[],
+  intent?: SearchIntent | null,
+): IntentPickResult {
+  if (!intent || (intent.wantSeason == null && intent.wantRng == null) || rows.length === 0) {
+    return { urls: [], coveredEps: 0, dupSkipped: 0 }
+  }
+
+  const matched: Array<{
+    row: T
+    lo: number | null
+    hi: number | null
+    overlap: number
+    exactInRange: boolean
+  }> = []
+
+  for (const r of rows) {
+    // 1) Season match check
+    if (intent.wantSeason != null) {
+      const sr = parseTitleSeasonRange(r.title, r.season)
+      if (sr) {
+        const hitSeason = intent.wantSeason >= sr.sLo && intent.wantSeason <= sr.sHi
+        if (!hitSeason) {
+          // Allow absolute-numbered anime (e.g. ep >= 100) if wantRng is set; otherwise skip wrong season
+          if (!(intent.wantRng && intent.wantRng[0] >= 100)) continue
+        }
+      } else if (!intent.wantRng) {
+        continue
+      }
+    }
+
+    // 2) Episode range match check
+    const a = r.hit_lo ?? r.ep_start ?? null
+    const b = r.hit_hi ?? r.ep_end ?? a
+    if (intent.wantRng) {
+      const [wantLo, wantHi] = intent.wantRng
+      if (a == null || b == null) continue
+      const ovLo = Math.max(wantLo, a)
+      const ovHi = Math.min(wantHi, b)
+      if (ovLo > ovHi) continue
+      matched.push({
+        row: r,
+        lo: a,
+        hi: b,
+        overlap: ovHi - ovLo + 1,
+        exactInRange: a >= wantLo && b <= wantHi,
+      })
+    } else {
+      matched.push({
+        row: r,
+        lo: a,
+        hi: b,
+        overlap: a != null && b != null ? b - a + 1 : 1,
+        exactInRange: true,
+      })
+    }
+  }
+
+  if (matched.length === 0) {
+    return { urls: [], coveredEps: 0, dupSkipped: 0 }
+  }
+
+  // Greedy deduplicated cover for episode-range intent (e.g. 1-9)
+  if (intent.wantRng && intent.wantRng[1] - intent.wantRng[0] <= 500) {
+    const [wantLo, wantHi] = intent.wantRng
+    const ranked = [...matched].sort((x, y) => {
+      if (x.exactInRange !== y.exactInRange) return x.exactInRange ? -1 : 1
+      if (y.overlap !== x.overlap) return y.overlap - x.overlap
+      return (y.row.score || 0) - (x.row.score || 0) || (y.row.seeders || 0) - (x.row.seeders || 0)
+    })
+    const covered = new Set<number>()
+    const picked: string[] = []
+    for (const item of ranked) {
+      const ovLo = Math.max(wantLo, item.lo!)
+      const ovHi = Math.min(wantHi, item.hi!)
+      let addsNew = false
+      for (let ep = ovLo; ep <= ovHi; ep++) {
+        if (!covered.has(ep)) {
+          addsNew = true
+          break
+        }
+      }
+      if (!addsNew) continue
+      picked.push(item.row.url)
+      for (let ep = ovLo; ep <= ovHi; ep++) covered.add(ep)
+    }
+    return {
+      urls: picked,
+      coveredEps: covered.size,
+      dupSkipped: Math.max(0, matched.length - picked.length),
+    }
+  }
+
+  // Season-only (or very large range): pick highest-ranked row per distinct episode slot
+  const ranked = [...matched].sort(
+    (x, y) => (y.row.score || 0) - (x.row.score || 0) || (y.row.seeders || 0) - (x.row.seeders || 0),
+  )
+  const seenSlots = new Set<string>()
+  const picked: string[] = []
+  const coveredSet = new Set<number>()
+  for (const item of ranked) {
+    const slot = item.lo != null && item.hi != null ? `${item.lo}-${item.hi}` : 'pack'
+    if (seenSlots.has(slot)) continue
+    seenSlots.add(slot)
+    picked.push(item.row.url)
+    if (item.lo != null && item.hi != null && item.hi - item.lo <= 500) {
+      for (let ep = item.lo; ep <= item.hi; ep++) coveredSet.add(ep)
+    }
+  }
+  return {
+    urls: picked,
+    coveredEps: coveredSet.size,
+    dupSkipped: Math.max(0, matched.length - picked.length),
+  }
+}

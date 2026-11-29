@@ -232,6 +232,8 @@ def main():
               "SearchPage uses unified displayedUnits + callback-ref IntersectionObserver")
         check("metaSentinelRef" not in search_tsx and "tmdbQuota" not in search_tsx,
               "SearchPage removed fragile mid-list metaSentinelRef / tmdbQuota split")
+        check("filterGroupRows" in search_tsx and "pickIntentRows" in search_tsx and "extractGroupVariantChips" in search_tsx,
+              "SearchPage integrates flexible group filter, variant chips, and intent auto-checkboxes")
 
         print("[5] Proxy egress guard (netcheck + auto-pause/block + recovery)")
         orig_probe = B._probe_cf_trace
