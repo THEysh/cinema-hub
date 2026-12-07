@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Anchor,
   ArchiveRestore,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   EyeOff,
@@ -17,6 +18,7 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Wrench,
 } from 'lucide-react'
@@ -36,6 +38,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { BatchActionBar } from '@/components/shared/BatchActionBar'
 
 const STATUS_TABS = [
   ['issues', '需处理'],
@@ -218,6 +221,16 @@ export function ResourcesSection() {
   const bgProgress = useAdminTasksStore((s) => s.resourcesProgress)
   const setBgProgress = useAdminTasksStore((s) => s.setResourcesProgress)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchDelOpen, setBatchDelOpen] = useState(false)
+  const [batchDelMode, setBatchDelMode] = useState<'record' | 'full'>('record')
+
+  // 切换状态/站点/搜索筛选时清空多选，防止误操作到被隐藏的行
+  useEffect(() => {
+    setSelectedIds(new Set())
+  }, [status, site, q])
 
   const resQ = useQuery({
     queryKey: ['resources', status, site, q],
@@ -327,6 +340,77 @@ export function ResourcesSection() {
   const ghostTotal = ghostQ.data?.total || 0
   const batches = trashQ.data?.batches || []
 
+  const selectedItems = useMemo(
+    () => items.filter((it) => selectedIds.has(it.resource_id)),
+    [items, selectedIds],
+  )
+  const selFixable = useMemo(
+    () => selectedItems.filter((r) => r.qb_exists === 1),
+    [selectedItems],
+  )
+  const selVaultable = useMemo(
+    () => selectedItems.filter((r) => r.qb_exists === 1 && !r.vault_path),
+    [selectedItems],
+  )
+  const selReaddable = useMemo(
+    () => selectedItems.filter((r) => r.qb_exists === 0 && r.in_seedbank === 1),
+    [selectedItems],
+  )
+  const selIgnored = useMemo(
+    () => selectedItems.filter((r) => (r.ignored_until || 0) > Date.now() / 1000),
+    [selectedItems],
+  )
+
+  const toggleSelect = (rid: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(rid)) next.delete(rid)
+      else next.add(rid)
+      return next
+    })
+  }
+
+  const runBatch = async (
+    label: string,
+    targets: ResourceRow[],
+    makePayload: (r: ResourceRow) => {
+      resource_id: string
+      op: string
+      days?: number
+      delete_qb?: boolean
+      delete_files?: boolean
+    },
+  ) => {
+    if (!targets.length || batchBusy) return
+    setBatchBusy(true)
+    let okCnt = 0
+    let failCnt = 0
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i]
+        setBgProgress(`批量${label} (${i + 1}/${targets.length})：${t.display_name || t.name}`)
+        try {
+          const p = makePayload(t)
+          const r = await api.resourceAct({ ...p, async: false })
+          if (r.ok === false) failCnt++
+          else okCnt++
+        } catch {
+          failCnt++
+        }
+      }
+      if (failCnt === 0) {
+        toast.success(`批量${label}完成：成功 ${okCnt} 条`)
+      } else {
+        toast.warning(`批量${label}完成：成功 ${okCnt} 条，失败 ${failCnt} 条`)
+      }
+      setSelectedIds(new Set())
+      invalidate()
+    } finally {
+      setBgProgress('')
+      setBatchBusy(false)
+    }
+  }
+
   return (
     <div className="space-y-5">
       {/* Live Background Progress Strip */}
@@ -399,6 +483,20 @@ export function ResourcesSection() {
         </Button>
         <Button size="sm" variant="ghost" disabled={bankMut.isPending} onClick={() => bankMut.mutate()}>
           同步种子仓库
+        </Button>
+        <Button
+          size="sm"
+          variant={batchMode ? 'default' : 'secondary'}
+          disabled={batchBusy}
+          onClick={() => {
+            setBatchMode((v) => {
+              if (v) setSelectedIds(new Set())
+              return !v
+            })
+          }}
+        >
+          <CheckSquare className="h-3.5 w-3.5" />
+          {batchMode ? '退出批量' : '批量管理'}
         </Button>
         {ghostTotal > 0 && (
           <Button
@@ -493,13 +591,38 @@ export function ResourcesSection() {
             const canShowFiles =
               r.qb_exists === 1 || deletedCnt > 0 || movedCnt > 0 || ignoredFileCnt > 0
 
+            const isSelected = selectedIds.has(r.resource_id)
+
             return (
               <div
                 key={r.resource_id}
-                className="rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4"
+                className={cn(
+                  'rounded-2xl border p-4 transition-colors',
+                  batchMode && isSelected
+                    ? 'border-blue-500/55 bg-blue-500/[0.08]'
+                    : 'border-white/[0.07] bg-[#111520]/85',
+                )}
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    {batchMode && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelect(r.resource_id)}
+                        className="mt-0.5 shrink-0 text-slate-300 hover:text-blue-300 cursor-pointer"
+                        title={isSelected ? '取消选中' : '选中此条'}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="h-4.5 w-4.5 text-blue-400" />
+                        ) : (
+                          <Square className="h-4.5 w-4.5 text-slate-500" />
+                        )}
+                      </button>
+                    )}
+                    <div
+                      className={cn('min-w-0 flex-1 space-y-1.5', batchMode && 'cursor-pointer')}
+                      onClick={batchMode ? () => toggleSelect(r.resource_id) : undefined}
+                    >
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge variant={st.variant}>{st.label}</Badge>
                       {r.site && <Badge variant="muted">{r.site === 'mteam' ? '馒头' : r.site}</Badge>}
@@ -549,6 +672,7 @@ export function ResourcesSection() {
                       <p className="text-xs text-amber-200/85">{r.pt_check_msg}</p>
                     )}
                     {r.save_path && <p className="font-mono text-[11px] text-slate-500 truncate">{r.save_path}</p>}
+                  </div>
                   </div>
 
                   <div className="flex flex-wrap shrink-0 items-center gap-1.5">
@@ -930,6 +1054,172 @@ export function ResourcesSection() {
         confirmLabel={confirmDlg?.confirmLabel || '确认'}
         onConfirm={() => confirmDlg?.onConfirm()}
       />
+
+      {/* Batch Remove Confirm Dialog */}
+      <ConfirmDialog
+        open={batchDelOpen}
+        onOpenChange={(o) => {
+          if (!o) setBatchDelOpen(false)
+        }}
+        title={`批量移除 ${selectedItems.length} 条资源`}
+        description={`请选择对已选 ${selectedItems.length} 条资源的移除方式`}
+        tone={batchDelMode === 'full' ? 'danger' : 'warn'}
+        icon={<Trash2 className={cn('h-5 w-5', batchDelMode === 'full' ? 'text-red-400' : 'text-amber-400')} />}
+        confirmLabel={batchDelMode === 'full' ? `彻底删除 (${selectedItems.length})` : `仅移除记录 (${selectedItems.length})`}
+        pending={batchBusy}
+        onConfirm={() => {
+          const targets = [...selectedItems]
+          const full = batchDelMode === 'full'
+          setBatchDelOpen(false)
+          void runBatch(full ? '彻底删除' : '移除记录', targets, (r) => ({
+            resource_id: r.resource_id,
+            op: 'delete',
+            delete_qb: full,
+            delete_files: full,
+          }))
+        }}
+      >
+        <div className="space-y-2.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setBatchDelMode('record')}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all cursor-pointer',
+              batchDelMode === 'record'
+                ? 'border-amber-400/50 bg-amber-500/12 text-white'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]',
+            )}
+          >
+            <div className="font-semibold">仅移除账本记录</div>
+            <p className="mt-1 text-[11px] text-slate-400">保留 qB 种子与磁盘/媒体库文件，下次同步 qB 时仍在运行的种子会自动重新纳管。</p>
+          </button>
+          <button
+            type="button"
+            onClick={() => setBatchDelMode('full')}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all cursor-pointer',
+              batchDelMode === 'full'
+                ? 'border-red-500/55 bg-red-500/15 text-white'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]',
+            )}
+          >
+            <div className="font-semibold text-red-200">彻底删除（种子 + 记录 + 全部文件）</div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              同步删除这 {selectedItems.length} 条资源的 qB 种子、下载源文件、媒体库硬链接与做种锚点（不可撤销）。
+            </p>
+          </button>
+        </div>
+      </ConfirmDialog>
+
+      {/* Floating Batch Action Bar */}
+      {batchMode && (
+        <BatchActionBar
+          selectedCount={selectedItems.length}
+          totalCount={items.length}
+          busy={batchBusy || busy}
+          onSelectAll={() => setSelectedIds(new Set(items.map((it) => it.resource_id)))}
+          onClear={() => setSelectedIds(new Set())}
+          onExit={() => {
+            setBatchMode(false)
+            setSelectedIds(new Set())
+          }}
+        >
+          {selFixable.length > 0 && (
+            <Button
+              size="xs"
+              disabled={batchBusy}
+              onClick={() =>
+                void runBatch('重建会话', selFixable, (r) => ({
+                  resource_id: r.resource_id,
+                  op: 'fix_seeding',
+                }))
+              }
+            >
+              <Wrench className="h-3 w-3" />
+              重建会话 ({selFixable.length})
+            </Button>
+          )}
+          {selVaultable.length > 0 && (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={batchBusy}
+              onClick={() =>
+                void runBatch('迁入锚点', selVaultable, (r) => ({
+                  resource_id: r.resource_id,
+                  op: 'migrate_vault',
+                }))
+              }
+            >
+              <Anchor className="h-3 w-3" />
+              迁入锚点 ({selVaultable.length})
+            </Button>
+          )}
+          {selReaddable.length > 0 && (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={batchBusy}
+              onClick={() =>
+                void runBatch('重加种子', selReaddable, (r) => ({
+                  resource_id: r.resource_id,
+                  op: 'readd',
+                }))
+              }
+            >
+              <RefreshCw className="h-3 w-3" />
+              重加种子 ({selReaddable.length})
+            </Button>
+          )}
+          {selectedItems.length > 0 && selIgnored.length === selectedItems.length ? (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={batchBusy}
+              onClick={() =>
+                void runBatch('取消忽略', selectedItems, (r) => ({
+                  resource_id: r.resource_id,
+                  op: 'unignore',
+                }))
+              }
+            >
+              取消忽略 ({selectedItems.length})
+            </Button>
+          ) : (
+            selectedItems.length > 0 && (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={batchBusy}
+                onClick={() =>
+                  void runBatch('忽略30天', selectedItems, (r) => ({
+                    resource_id: r.resource_id,
+                    op: 'ignore',
+                    days: 30,
+                  }))
+                }
+              >
+                <EyeOff className="h-3 w-3" />
+                忽略30天 ({selectedItems.length})
+              </Button>
+            )
+          )}
+          {selectedItems.length > 0 && (
+            <Button
+              size="xs"
+              variant="danger"
+              disabled={batchBusy}
+              onClick={() => {
+                setBatchDelMode('record')
+                setBatchDelOpen(true)
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+              批量移除 ({selectedItems.length})
+            </Button>
+          )}
+        </BatchActionBar>
+      )}
     </div>
   )
 }

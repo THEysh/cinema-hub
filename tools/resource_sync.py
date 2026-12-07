@@ -217,6 +217,20 @@ def _seed_evidence(
                  seed_change_at=change_at))
 
 
+_TRANSIENT_TRACKER_HINTS = (
+    "timed out", "timeout", "stream truncated", "connection reset",
+    "connection refused", "connection closed", "bad gateway",
+    "service unavailable", "gateway timeout", "502", "503", "504", "522", "524",
+    "network is unreachable", "temporary failure", "end of file",
+    "unexpected eof", "host not found", "name resolution", "try again",
+)
+
+
+def _is_transient_tracker_err(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(h in low for h in _TRANSIENT_TRACKER_HINTS)
+
+
 def _parse_tracker_status(trackers: List[Dict[str, Any]]) -> Tuple[str, str]:
     """从 qB tracker 列表提取 (tracker_status, tracker_msg)。
 
@@ -244,8 +258,15 @@ def _parse_tracker_status(trackers: List[Dict[str, Any]]) -> Tuple[str, str]:
         if st == 2:
             return "ok", msg or "做种正常"
         if st == 4:
-            best_status = "error"
-            best_msg = msg or "tracker 报未注册/错误"
+            # 瞬时网络抖动（timed out / stream truncated / 502 等）qB 会自动重试，
+            # 标为 warn 而非 error，避免站方短暂波动把几百条正常种误判成红色「做种异常」
+            if _is_transient_tracker_err(msg):
+                if best_status != "error":
+                    best_status = "warn"
+                    best_msg = f"网络抖动（{msg}），qB 自动重试中"
+            else:
+                best_status = "error"
+                best_msg = msg or "tracker 报未注册/错误"
         elif "already are downloading the same torrent" in msg:
             if best_status != "error":
                 best_status = "warn"
