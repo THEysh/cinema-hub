@@ -41,8 +41,10 @@ import collections
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import ssl
 import struct
@@ -61,6 +63,7 @@ import adult_poster
 import brush
 import disk_manager
 import doctor
+import jav_meta
 import mteam_login
 import organizer
 import prowlarr_guard
@@ -73,6 +76,7 @@ import seedguard
 import settings_store
 import state_backup
 import storage_health
+import subscribe
 import tracker_heal
 
 # tortitle：中文种子命名（[片名][第N集]、[国漫][片名][01-11]）解析最强。
@@ -245,8 +249,8 @@ HOST_PORT_STREAMER = _host_port("HOST_PORT_STREAMER", 8900)
 #   —— 那个端口只在局域网开着，浏览器只会转圈到超时。
 #   配了 *_PUBLIC_URL 就按它跳；没配就**把按钮藏起来**（宁可少一个按钮，
 #   也不给一个点了必然失败的链接）。
-JELLYFIN_PUBLIC_URL = (os.environ.get("JELLYFIN_PUBLIC_URL") or "").strip().rstrip("/")
-QB_PUBLIC_URL = (os.environ.get("QB_PUBLIC_URL") or "").strip().rstrip("/")
+JELLYFIN_PUBLIC_URL = ""
+QB_PUBLIC_URL = ""
 
 # ★ 域名派生：三个子域名通常只是**最左一段**不同
 #     finder.example.com  →  jellyfin.example.com
@@ -467,6 +471,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 #   即刻失效；反过来重启容器不用重新登录（无状态、不占内存会话表）。
 FINDER_USER = (os.environ.get("FINDER_USER") or "").strip()
 FINDER_PASS = (os.environ.get("FINDER_PASS") or "").strip()
+JAV_SCRAPE = (os.environ.get("JAV_SCRAPE") or "1").strip()
 AUTH_COOKIE = "mpj_token"
 AUTH_COOKIE_MAX = 30 * 24 * 3600          # 30 天
 # 这些路径不需要登录：PWA 图标/清单要在装到桌面时被系统直接取，登录页/退出本身
@@ -605,7 +610,10 @@ def _issue_play_ticket(kind, target, ttl=_PLAY_TICKET_TTL):
             for k in expired:
                 _PLAY_TICKETS.pop(k, None)
             if len(_PLAY_TICKETS) > 400:
-                _PLAY_TICKETS.clear()
+                # 按过期时间淘汰最旧票据，绝不 .clear() 踢断正在播放的外置播放器
+                oldest = sorted(_PLAY_TICKETS.items(), key=lambda kv: kv[1][2])[: len(_PLAY_TICKETS) - 300]
+                for k, _ in oldest:
+                    _PLAY_TICKETS.pop(k, None)
         _PLAY_TICKETS[tok] = (str(kind), str(target), now + ttl)
     return tok
 
@@ -620,13 +628,66 @@ def _play_ticket_ok(path, qs):
     if not rec or rec[2] <= now:
         return False
     kind, target, _exp = rec
-    if kind == "adult" and path == "/api/adult/file":
+    if kind == "adult" and (path == "/api/adult/file" or path.startswith("/api/adult/file/")):
         rel = (qs.get("rel") or [""])[0]
         return bool(rel) and rel == target
-    if kind == "jf" and path == "/api/jf/stream":
+    if kind == "jf" and (path == "/api/jf/stream" or path.startswith("/api/jf/stream/")):
         jid = (qs.get("id") or [""])[0].strip()
+        if not jid and path.startswith("/api/jf/stream/"):
+            rest = path[len("/api/jf/stream/"):].strip("/")
+            jid = rest.split("/", 1)[0].strip()
         return bool(jid) and jid == target
+    if kind == "sub" and path.startswith("/api/jf/sub/"):
+        return bool(target) and os.path.isfile(target)
     return False
+
+
+_SIDECAR_SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt")
+_SIDECAR_ZH_RE = re.compile(r"(?i)\.(zh(?:-cn|-hans|-tw|-hant|-hk)?|chs|cht|chi|zho|sc|tc)\.")
+
+
+def _find_sidecar_sub_for_video(video_local_path):
+    """查找视频同目录下最匹配的文本外挂字幕（优先中文字幕与最新下载的文件）。"""
+    if not video_local_path:
+        return ""
+    try:
+        if os.path.isdir(video_local_path):
+            folder = video_local_path
+            stem_l = os.path.basename(video_local_path.rstrip("/\\")).lower()
+        elif os.path.isfile(video_local_path):
+            folder = os.path.dirname(video_local_path)
+            stem_l = os.path.splitext(os.path.basename(video_local_path))[0].lower()
+        else:
+            return ""
+        if not folder or not stem_l:
+            return ""
+        cands = []
+        for name in os.listdir(folder):
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in _SIDECAR_SUB_EXTS:
+                continue
+            nl = name.lower()
+            if not (nl == stem_l + ext or nl.startswith(stem_l + ".")):
+                continue
+            full = os.path.join(folder, name)
+            try:
+                st = os.stat(full)
+                if st.st_size < 32:
+                    continue
+            except OSError:
+                continue
+            m_zh = _SIDECAR_ZH_RE.search(nl)
+            zh_score = 0
+            if m_zh:
+                tag = m_zh.group(1).lower()
+                zh_score = 110 if tag in ("zh", "zh-cn", "zh-hans", "chs", "sc") else 105
+            cands.append((zh_score, st.st_mtime, full))
+        if not cands:
+            return ""
+        cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return cands[0][2]
+    except OSError:
+        return ""
 
 
 def _login_wait():
@@ -1197,10 +1258,28 @@ def _rows_from(data):
         # cat_path = 落点叶子分类（方案 A）。
         # Prowlarr 只给粗分类（TV/Anime 分不出国漫 vs 日番），统一归该 kind 的
         # 「未分类」叶子；下载后识别出内容再归到 tv/国漫 等精确目录。
-        cat_path = organizer.leaf_of(group, None)
+        if group == "adult":
+            _al = organizer.classify_adult_leaf(title, cat_label)
+            cat_path = f"adult/{_al}" if _al else "adult"
+        else:
+            cat_path = organizer.leaf_of(group, None)
         # 集数信息：给前端做「按剧归组 + 分集表」，认不出就留空、照常可下
         ep = episode_info(title)
         sub = sub_info(title)
+        # 提取 Prowlarr 自带的 imdbId / tmdbId（如 YTS 等站每条都带精确 ID），
+        # 供发现页 tmdb_id 精确搜片剔除无关电影（如搜「复仇者联盟5」被 YTS 退化成搜「5」返回 Toy Story 5）
+        raw_imdb = r.get("imdbId")
+        imdb_str = ""
+        if isinstance(raw_imdb, int) and raw_imdb > 0:
+            imdb_str = f"tt{raw_imdb:07d}"
+        elif isinstance(raw_imdb, str) and raw_imdb.strip():
+            m_im = re.search(r"(tt\d{6,9})", raw_imdb, re.I)
+            if m_im:
+                imdb_str = m_im.group(1).lower()
+            elif raw_imdb.strip().isdigit() and int(raw_imdb.strip()) > 0:
+                imdb_str = f"tt{int(raw_imdb.strip()):07d}"
+        raw_tmdb = r.get("tmdbId")
+        tmdb_str = str(raw_tmdb).strip() if isinstance(raw_tmdb, (int, str)) and str(raw_tmdb).strip().isdigit() and int(str(raw_tmdb).strip()) > 0 else ""
         out.append({
             "source": src,
             "kind": kind,
@@ -1210,6 +1289,8 @@ def _rows_from(data):
             "cat_name": cat_name or "",
             "cat_key": cat_key,
             "title": title,
+            "imdb": imdb_str,
+            "tmdb_id": tmdb_str,
             "size": human_size(r.get("size") or 0),
             "size_bytes": int(r.get("size") or 0),
             "seeders": int(r.get("seeders") or 0),
@@ -1630,7 +1711,14 @@ MTEAM_DISCOUNT = {
 # 未登记的分类号也归 adult —— 宁可粗，也不能落 other（Jellyfin 看不见）或 movies
 # （和正常电影混排）。
 MTEAM_ADULT_CAT = ("adult", "成人", "adult")
-MTEAM_ADULT_CATS = {cid: MTEAM_ADULT_CAT for cid in ("410", "425", "429", "432", "433")}
+MTEAM_ADULT_CATS = {cid: MTEAM_ADULT_CAT for cid in ("410", "411", "412", "413", "424", "425", "426", "429", "430", "431", "432", "433", "436", "437", "440")}
+# 馒头成人区官方细分标签（与站点前端徽标一致：有码 / 无码 / 动漫 / 写真等）
+MTEAM_ADULT_SUBLABELS = {
+    "410": "有码", "424": "有码", "431": "有码", "437": "有码",
+    "429": "无码", "430": "无码", "432": "无码", "426": "无码",
+    "436": "0Day", "425": "写真影集", "433": "写真图集",
+    "411": "H-游戏", "412": "H-动漫", "413": "H-漫画", "440": "Gay",
+}
 
 
 def _mteam_call(path, payload=None, form=None, timeout=12, tries=1, budget=None):
@@ -2134,6 +2222,37 @@ EP_MAX = 2000          # 集号上限：海贼王 2026 年也就 1100 出头，�
 EP_SPAN_MAX = 1200     # 单次区间最多跨多少集（防止「死神 1-9999」这种误输）
 
 
+_QUERY_SPEC_PATTERNS = [
+    (re.compile(r"(?:^|\s)(?:4k|2160p|uhd)(?=$|\s)", re.I), "4K"),
+    (re.compile(r"(?:^|\s)1080p(?=$|\s)", re.I), "1080P"),
+    (re.compile(r"(?:^|\s)(?:hdr10\+?|hdr)(?=$|\s)", re.I), "HDR"),
+    (re.compile(r"(?:^|\s)(?:dovi|dolby\s*vision|dv|杜比视界)(?=$|\s)", re.I), "DV"),
+    (re.compile(r"(?:^|\s)60\s*fps(?=$|\s)", re.I), "60fps"),
+    (re.compile(r"(?:^|\s)remux(?=$|\s)", re.I), "REMUX"),
+    (re.compile(r"(?:^|\s)(?:免费|free)(?=$|\s)", re.I), "free"),
+    (re.compile(r"(?:^|\s)(?:中字|中文字幕|简繁|双语字幕)(?=$|\s)", re.I), "sub"),
+]
+
+
+def split_query_specs(q):
+    """从搜片词中温和剥离独立画质/属性偏好词（如 `凡人修仙传 180-202 4K HDR` → `凡人修仙传 180-202`, ['4K', 'HDR']）。
+    只有剥离后主体词长度 >= 2 才生效，避免把片名本身误拆。
+    """
+    s = (q or "").strip()
+    if not s:
+        return s, []
+    found = []
+    cur = s
+    for pat, tag in _QUERY_SPEC_PATTERNS:
+        if pat.search(cur):
+            cand = re.sub(r"\s+", " ", pat.sub(" ", cur)).strip()
+            if len(cand) >= 2:
+                cur = cand
+                if tag not in found:
+                    found.append(tag)
+    return cur, found
+
+
 def split_ep_query(q):
     """把「剧名 + 集号/区间」拆成 (剧名, (起, 止))；拆不出来返回 (q, None)。
 
@@ -2232,7 +2351,7 @@ def _compress_ranges(nums):
 
 
 def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None,
-                 alt_query=None):
+                 alt_query=None, imdb=None):
     """搜馒头，返回 finder 统一结构。未配置密钥时返回空列表（不算错误）。
 
     **三种策略，由入参决定**（2026-10-31 实测后确定）：
@@ -2289,6 +2408,11 @@ def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None
             "visible": 1,
             "mode": "adult" if adult else "normal",
         }
+        if imdb:
+            payload["imdb"] = str(imdb).strip()
+            if not term:
+                payload["sortField"] = "CREATED_DATE"
+                payload["sortDirection"] = "DESC"
         # ★ 预算 20s→45s。实测馒头在 Cloudflare 后面，TCP 0.3~15s 抖动、TLS 1~5s，
         # 一次搜索要 9~11 秒；20 秒预算等于只给一次机会，撞上慢 IP 就整源报
         # 「handshake timeout」（用户看到的就是「馒头搜不到了」）。45 秒够
@@ -2423,7 +2547,8 @@ def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None
         # 免得用户以为这条没字幕。
         sub = sub_info(title)
         labs = [str(x) for x in (r.get("labelsNew") or [])]
-        if not sub["zh"] and ("中字" in labs or r.get("hasChineseSubtitle")):
+        sub_official = ("中字" in labs or "中文字幕" in labs or bool(r.get("hasChineseSubtitle")))
+        if not sub["zh"] and sub_official:
             sub = {"zh": "chs", "hard": False, "label": "中字（站内标）"}
         discount = str(st.get("discount") or "")
         promo = st.get("promotionRule") or {}
@@ -2449,14 +2574,25 @@ def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None
             size_bytes = int(r.get("size") or 0)
         except (TypeError, ValueError):
             size_bytes = 0
+        adult_tag = MTEAM_ADULT_SUBLABELS.get(cid, "") if adult else ""
+        # 过滤掉已单独用 sub_label 展示的「中字」，保留「AI破解」「无码」「流出」「自购」等官方站标签
+        extra_labels = [lb for lb in labs if lb and lb not in ("中字", "中文字幕")]
+        small_descr = str(r.get("smallDescr") or "").strip()
+        # 成人资源在搜索阶段即按番号/站内分类推荐到具体二级目录（adult/movies、adult/里番等）
+        if adult:
+            _adult_leaf = organizer.classify_adult_leaf(title, adult_tag or cat_label)
+            _cat_path = f"adult/{_adult_leaf}" if _adult_leaf else "adult"
+        else:
+            _cat_path = organizer.leaf_of(cat_key, None)
         out.append({
             "source": "馒头·成人" if adult else "馒头",
             "kind": kind,
             "group": cat_key,
             "category": cat_label,
-            # 成人不细分叶子：留空让 dl_target 直接用 kind 一层，落到 downloads/adult。
-            # （传 leaf_of 会得到一个「其他」，再多绕一圈还是回到同一处）
-            "cat_path": "" if adult else organizer.leaf_of(cat_key, None),
+            "adult_tag": adult_tag,
+            "labels": extra_labels,
+            "small_descr": small_descr,
+            "cat_path": _cat_path,
             "cat_name": cat_label,
             "cat_key": cat_key,
             "adult": adult,
@@ -2488,6 +2624,9 @@ def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None
             "sub_zh": sub["zh"],
             "sub_label": sub["label"],
             "sub_hard": sub["hard"],
+            "sub_official": sub_official,
+            "standard": str(r.get("standard") or ""),
+            "imdb": str(r.get("imdb") or "").strip(),
         })
     return out
 
@@ -2679,6 +2818,499 @@ def mteam_brush_search(mode="normal", page=1, size=100):
     return rows if isinstance(rows, list) else []
 
 
+def mteam_latest_search(mode="normal", page=1, size=100):
+    """订阅「最新列表」通道专用：按发布时间倒序取最新种子，**不带 discount=FREE 过滤**。
+
+    与 mteam_brush_search 独立：刷流只要免费种，订阅需要覆盖所有新发资源。
+    返回归一化后的标准行列表（含 imdb / standard / sub_official / small_descr）。
+    """
+    if not MTEAM_API_KEY:
+        return []
+    adult = str(mode).lower() == "adult"
+    payload = {
+        "keyword": "", "categories": [], "pageNumber": int(page or 1),
+        "pageSize": int(size or 100), "visible": 1,
+        "mode": "adult" if adult else "normal",
+        "sortField": "CREATED_DATE", "sortDirection": "DESC",
+    }
+    data = _mteam_call("/api/torrent/search", payload, timeout=20, tries=1, budget=30)
+    rows = (data or {}).get("data") or []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        title = (r.get("name") or "").strip()
+        tid = str(r.get("id") or "").strip()
+        if not title or not tid:
+            continue
+        st = r.get("status") or {}
+        cid = str(r.get("category") or "")
+        if adult:
+            cat_key, cat_label, kind = MTEAM_ADULT_CATS.get(cid, MTEAM_ADULT_CAT)
+        else:
+            cat_key, cat_label, kind = MTEAM_CATS.get(cid, DEFAULT_CAT + ("other",))
+        sub = sub_info(title)
+        labs = [str(x) for x in (r.get("labelsNew") or [])]
+        sub_official = ("中字" in labs or "中文字幕" in labs or bool(r.get("hasChineseSubtitle")))
+        if not sub["zh"] and sub_official:
+            sub = {"zh": "chs", "hard": False, "label": "中字（站内标）"}
+        discount = str(st.get("discount") or "")
+        promo = st.get("promotionRule") or {}
+        if promo.get("discount"):
+            discount = str(promo.get("discount"))
+        msf = st.get("mallSingleFree")
+        if isinstance(msf, dict) and msf.get("status") == "ONGOING":
+            try:
+                e = time.mktime(time.strptime(msf["endDate"], "%Y-%m-%d %H:%M:%S"))
+                if e >= time.time():
+                    discount = "FREE"
+            except (KeyError, TypeError, ValueError):
+                discount = "FREE"
+        ep = episode_info(title)
+        try:
+            size_bytes = int(r.get("size") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        out.append({
+            "source": "馒头·成人" if adult else "馒头",
+            "kind": kind,
+            "cat_key": cat_key,
+            "adult": adult,
+            "title": title,
+            "small_descr": str(r.get("smallDescr") or "").strip(),
+            "size": human_size(size_bytes) if size_bytes else "-",
+            "size_bytes": size_bytes,
+            "seeders": int(st.get("seeders") or 0),
+            "leechers": int(st.get("leechers") or 0),
+            "url": "mteam:" + tid,
+            "page": f"https://kp.m-team.cc/detail/{tid}",
+            "info_hash": "",
+            "key": "mt:" + tid,
+            "discount": MTEAM_DISCOUNT.get(discount, ""),
+            "free": discount in ("FREE", "_2X_FREE"),
+            "show": ep["show"],
+            "season": ep["season"],
+            "ep_start": ep["ep_start"],
+            "ep_end": ep["ep_end"],
+            "is_pack": ep["is_pack"],
+            "sub_zh": sub["zh"],
+            "sub_label": sub["label"],
+            "sub_hard": sub["hard"],
+            "sub_official": sub_official,
+            "standard": str(r.get("standard") or ""),
+            "imdb": str(r.get("imdb") or "").strip(),
+        })
+    return out
+
+
+def _sub_search_source(src_id, query, imdb=None):
+    """订阅单源搜索适配：馒头（支持 IMDb 直搜）/ 馒头成人 / dmhy / Prowlarr 指定索引器。"""
+    sid = str(src_id or "").strip()
+    if sid == "mteam":
+        return search_mteam(query, MTEAM_PAGE_SIZE, mode="normal", imdb=imdb)
+    if sid == "mteam_adult":
+        return search_mteam(query, MTEAM_PAGE_SIZE, mode="adult", imdb=imdb)
+    if sid == "dmhy":
+        return search_dmhy(query)
+    if PROWLARR_KEY and sid.isdigit():
+        return _prowlarr_search(query, limit=100, indexer_ids=[sid], timeout=25, retries=1)
+    return []
+
+
+_SUB_QB_CACHE = {"ts": 0.0, "torrents": None, "inflight": False}
+_SUB_QB_LOCK = threading.Lock()
+_SUB_QB_TTL = 15.0
+
+
+def _sub_qb_fetch_sync():
+    """同步拉取 qB 种子精简快照：hash -> {progress, state, dlspeed}。失败返回 None。"""
+    try:
+        raw = QB_CLIENT.call("/api/v2/torrents/info")
+        if raw is None:
+            return None
+        items = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+        if not isinstance(items, list):
+            return None
+        out = {}
+        for t in items:
+            if not isinstance(t, dict) or not t.get("hash"):
+                continue
+            h = str(t["hash"]).lower()
+            try:
+                prog = float(t.get("progress") or 0.0)
+            except (TypeError, ValueError):
+                prog = 0.0
+            out[h] = {
+                "progress": max(0.0, min(1.0, prog)),
+                "state": str(t.get("state") or ""),
+                "dlspeed": int(t.get("dlspeed") or 0),
+            }
+        return out
+    except Exception:          # noqa: BLE001
+        return None
+
+
+def _sub_qb_refresh_async():
+    with _SUB_QB_LOCK:
+        if _SUB_QB_CACHE["inflight"]:
+            return
+        _SUB_QB_CACHE["inflight"] = True
+
+    def _run():
+        try:
+            info = _sub_qb_fetch_sync()
+            with _SUB_QB_LOCK:
+                if info is not None:
+                    _SUB_QB_CACHE["torrents"] = info
+                    _SUB_QB_CACHE["ts"] = time.time()
+        finally:
+            with _SUB_QB_LOCK:
+                _SUB_QB_CACHE["inflight"] = False
+
+    threading.Thread(target=_run, name="sub-qb-sync", daemon=True).start()
+
+
+def _sub_qb_info():
+    """非阻塞返回 qB 种子精简状态表：hash -> {progress, state, dlspeed}（15s SWR 缓存）。"""
+    now = time.time()
+    with _SUB_QB_LOCK:
+        info = _SUB_QB_CACHE["torrents"]
+        stale = (now - _SUB_QB_CACHE["ts"]) >= _SUB_QB_TTL
+    if stale:
+        _sub_qb_refresh_async()
+    return dict(info) if info is not None else None
+
+
+def _sub_qb_hashes():
+    """兼容接口：返回 qB 当前所有种子 hash 集合。"""
+    info = _sub_qb_info()
+    return set(info.keys()) if info is not None else None
+
+
+def _sub_ledger_hashes():
+    try:
+        ledger = resource_ledger.get_default_ledger()
+        rows = ledger.list_resources(limit=5000) or []
+        out = set()
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            h = str(r.get("qb_hash") or r.get("info_hash") or "").strip().lower()
+            if h:
+                out.add(h)
+        return out
+    except Exception:          # noqa: BLE001
+        return set()
+
+
+def _sub_tmdb_enrich(tmdb_id, kind="movie", season=None):
+    """订阅创建时补齐 IMDb ID、原名、别名、总集数、已播集数、播出日期与完结状态。"""
+    out = {}
+    mt = "tv" if str(kind).lower() in ("tv", "series", "anime") else "movie"
+    tid = str(tmdb_id or "").strip()
+    if not tid or not tid.isdigit() or not organizer.TMDB_API_KEY:
+        return out
+    try:
+        d, _ = organizer._tmdb_get_json(
+            f"/{mt}/{tid}?{organizer._tmdb_qs({'append_to_response': 'external_ids,alternative_titles'})}"
+        )
+        if isinstance(d, dict):
+            ext = d.get("external_ids") or {}
+            if ext.get("imdb_id"):
+                out["imdb_id"] = str(ext["imdb_id"]).strip()
+            orig = d.get("original_name") or d.get("original_title") or ""
+            if orig:
+                out["original_title"] = str(orig).strip()
+            if d.get("poster_path"):
+                out["poster"] = "/t/p/w342" + str(d["poster_path"])
+            dt = d.get("first_air_date") or d.get("release_date") or ""
+            if dt and len(dt) >= 4:
+                out["year"] = dt[:4]
+            if d.get("status"):
+                out["tv_status"] = str(d["status"])
+            alts = []
+            alt_box = d.get("alternative_titles") or {}
+            _ok_regions = {"CN", "TW", "HK", "SG", "US", "GB", "JP", ""}
+            for it in (alt_box.get("results") or alt_box.get("titles") or []):
+                if not isinstance(it, dict) or not it.get("title"):
+                    continue
+                reg = str(it.get("iso_3166_1") or "").upper()
+                t0 = str(it["title"]).strip()
+                if reg not in _ok_regions:
+                    continue
+                # 仅保留中/日/英字符构成的常用别名，剔除阿拉伯/西里尔等无关译名
+                if not re.fullmatch(r"[\u0020-\u007e\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff·：:！!？?]+", t0):
+                    continue
+                if t0 and t0 not in alts:
+                    alts.append(t0)
+                if len(alts) >= 10:
+                    break
+            if alts:
+                out["aliases"] = alts
+    except Exception:          # noqa: BLE001
+        pass
+
+    if mt == "tv":
+        sn_list = []
+        if season not in (None, "") and int(season) > 0:
+            sn_list = [int(season)]
+        else:
+            # 不限季模式：总集数取 TMDB number_of_episodes，并拉取最新一季的分集日期用于热/温档判定
+            if isinstance(d, dict):
+                if d.get("number_of_episodes"):
+                    out["total_episodes"] = int(d["number_of_episodes"])
+                raw_seasons = [
+                    int(s.get("season_number") or 0)
+                    for s in (d.get("seasons") or [])
+                    if isinstance(s, dict) and int(s.get("season_number") or 0) > 0
+                ]
+                if raw_seasons:
+                    sn_list = [max(raw_seasons)]
+            if not sn_list:
+                sn_list = [1]
+
+        try:
+            sres = organizer.tmdb_season(tid, sn_list[0]) or {}
+            eps = (sres.get("season") or {}).get("episodes") or []
+            if eps:
+                today_s = time.strftime("%Y-%m-%d")
+                air_dates = {}
+                aired = 0
+                max_aired_ep = 0
+                for e in eps:
+                    en = int(e.get("e") or 0)
+                    ed = str(e.get("d") or "").strip()
+                    if en > 0:
+                        if ed:
+                            air_dates[str(en)] = ed
+                            if ed <= today_s:
+                                aired += 1
+                                if en > max_aired_ep:
+                                    max_aired_ep = en
+                if season not in (None, "") and int(season) > 0:
+                    out["total_episodes"] = len(eps)
+                    out["aired_episodes"] = aired
+                else:
+                    out["total_episodes"] = max(int(out.get("total_episodes") or 0), max((int(e.get("e") or 0) for e in eps), default=0))
+                    out["aired_episodes"] = max_aired_ep or aired
+                out["air_dates"] = air_dates
+        except Exception:      # noqa: BLE001
+            pass
+    return out
+
+
+_SUB_LOCAL_CACHE = {"ts": 0.0, "index": None, "inflight": False}
+_SUB_LOCAL_LOCK = threading.Lock()
+_SUB_LOCAL_TTL = 15.0
+
+
+def _sub_local_build_index():
+    """把 organizer._state['organized'] 预索引为 O(1) 查询结构。
+
+    在后台线程执行，绝不让 GET /api/subs 在 HTTP 线程里苦等 organizer._lock（盘扫描时可持锁 5~10 秒）。
+    """
+    try:
+        with organizer._lock:
+            items = list((organizer._state.get("organized") or {}).items())
+    except Exception:          # noqa: BLE001
+        return None
+
+    by_tmdb = {}   # (mt, tid) -> {"owned": bool, "seasons": {sn: set}, "all_eps": set}
+    by_name = {}   # (mt, norm_name) -> same
+
+    def _slot(table, key):
+        s = table.get(key)
+        if s is None:
+            s = {"owned": False, "seasons": {}, "all_eps": set()}
+            table[key] = s
+        return s
+
+    for _k, v in items:
+        if not isinstance(v, dict):
+            continue
+        m = v.get("meta") if isinstance(v.get("meta"), dict) else {}
+        rec_tid = str(m.get("tmdb_id") or "").strip()
+        rec_kind = str(m.get("kind") or v.get("kind") or "").lower()
+        if rec_kind in ("tv", "series", "anime"):
+            mt = "tv"
+        elif rec_kind in ("movie", "movies"):
+            mt = "movie"
+        else:
+            continue
+
+        files = v.get("files") or []
+        active_files = [
+            f for f in files
+            if isinstance(f, dict) and str(f.get("state") or "").lower() not in ("deleted", "missing", "removed")
+        ]
+        targets = []
+        if rec_tid:
+            targets.append(_slot(by_tmdb, (mt, rec_tid)))
+        for nm in (m.get("title"), m.get("original")):
+            nn = _norm(nm)
+            if len(nn) >= 2:
+                targets.append(_slot(by_name, (mt, nn)))
+        if not targets:
+            continue
+
+        if mt == "movie":
+            if active_files or not files:
+                for slot in targets:
+                    slot["owned"] = True
+            continue
+
+        for f in active_files:
+            to_p = str(f.get("to") or "")
+            from_p = str(f.get("from") or "")
+            base_to = os.path.basename(to_p)
+            ep = episode_info(base_to) if base_to else {}
+            if ep.get("ep_start") is None and from_p:
+                ep = episode_info(os.path.basename(from_p))
+            fs = ep.get("season")
+            if fs is None and to_p:
+                ms = re.search(r"Season\s*(\d+)", to_p, re.I)
+                if ms:
+                    fs = int(ms.group(1))
+            e1 = ep.get("ep_start")
+            e2 = ep.get("ep_end") if ep.get("ep_end") is not None else e1
+            if e1 is not None:
+                rng = range(int(e1), min(int(e2), int(e1) + 500) + 1)
+                for slot in targets:
+                    slot["owned"] = True
+                    slot["all_eps"].update(rng)
+                    if fs is not None:
+                        slot["seasons"].setdefault(int(fs), set()).update(rng)
+    return {"by_tmdb": by_tmdb, "by_name": by_name}
+
+
+def _sub_local_refresh_async():
+    with _SUB_LOCAL_LOCK:
+        if _SUB_LOCAL_CACHE["inflight"]:
+            return
+        _SUB_LOCAL_CACHE["inflight"] = True
+
+    def _run():
+        try:
+            idx = _sub_local_build_index()
+            with _SUB_LOCAL_LOCK:
+                if idx is not None:
+                    _SUB_LOCAL_CACHE["index"] = idx
+                    _SUB_LOCAL_CACHE["ts"] = time.time()
+        finally:
+            with _SUB_LOCAL_LOCK:
+                _SUB_LOCAL_CACHE["inflight"] = False
+
+    threading.Thread(target=_run, name="sub-local-sync", daemon=True).start()
+
+
+def _sub_local_owned(tmdb_id=None, kind="movie", season=None, title="", aliases=None):
+    """非阻塞 O(1) 查询本地片库已入库影片或剧集集号（15s SWR 预索引缓存）。"""
+    now = time.time()
+    with _SUB_LOCAL_LOCK:
+        idx = _SUB_LOCAL_CACHE["index"]
+        stale = (now - _SUB_LOCAL_CACHE["ts"]) >= _SUB_LOCAL_TTL
+    if idx is None:
+        # 仅首次冷启动未预热时同步构建一次
+        idx = _sub_local_build_index()
+        if idx is not None:
+            with _SUB_LOCAL_LOCK:
+                _SUB_LOCAL_CACHE["index"] = idx
+                _SUB_LOCAL_CACHE["ts"] = time.time()
+    elif stale:
+        _sub_local_refresh_async()
+
+    if not idx:
+        return {"owned": False, "episodes": []}
+
+    mt = "tv" if str(kind or "movie").lower() in ("tv", "series", "anime") else "movie"
+    tid_str = str(tmdb_id).strip() if tmdb_id not in (None, "") else ""
+    want_season = None
+    if mt == "tv" and season not in (None, ""):
+        try:
+            sv = int(season)
+            want_season = sv if sv > 0 else None
+        except (TypeError, ValueError):
+            want_season = None
+
+    slot = None
+    if tid_str:
+        slot = idx["by_tmdb"].get((mt, tid_str))
+    if slot is None:
+        for nm in [title] + list(aliases or []):
+            nn = _norm(nm)
+            if len(nn) >= 2 and (mt, nn) in idx["by_name"]:
+                slot = idx["by_name"][(mt, nn)]
+                break
+    if not slot:
+        return {"owned": False, "episodes": []}
+    if mt == "movie":
+        return {"owned": bool(slot["owned"]), "episodes": []}
+    eps = slot["seasons"].get(want_season, set()) if want_season is not None else slot["all_eps"]
+    return {"owned": len(eps) > 0, "episodes": sorted(eps)}
+
+
+def _sub_add_torrent(payload):
+    """订阅共用加种入口：复用 /api/add 的落盘缓存、qB 上传与 pending_meta。"""
+    url = (payload.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "缺少链接"}
+    bad = link_problem(url)
+    if bad:
+        return {"ok": False, "error": bad}
+    cat_key = (payload.get("cat_key") or "other").strip()
+    if cat_key not in cat_keys():
+        cat_key = "other"
+    meta = payload.get("meta") or {}
+    name_hint = (payload.get("name") or "").strip()
+    cls_name = name_hint if cat_key == "adult" else (meta.get("title") or "").strip()
+    if not cls_name and name_hint:
+        try:
+            cls_name = (episode_info(name_hint).get("show") or "").strip() or name_hint
+        except Exception:      # noqa: BLE001
+            cls_name = name_hint
+    target = organizer.dl_target(cat_key, payload.get("cat_path"), cls_name)
+    disk_id = (payload.get("disk") or "").strip() or None
+    ih = ""
+    try:
+        if url.startswith("mteam:"):
+            tid = url[len("mteam:"):]
+            try:
+                mt = mteam_torrent(tid)
+                ih = str(mt.get("info_hash") or "").lower()
+                _preview_clear_hash(ih)
+                ok = QB_CLIENT.add_file(mt["raw"], mt["name"] + ".torrent",
+                                        target, info_hash=ih, disk_id=disk_id)
+            except MteamBizError as exc:
+                return {"ok": False, "error": f"馒头接口限流/拒绝：{exc}"}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"馒头取种失败：{exc}"}
+        else:
+            ih = str(btih_of(url) or "").lower()
+            if ih:
+                _preview_clear_hash(ih)
+            ok = QB_CLIENT.add(url, target, disk_id=disk_id)
+        if ok and meta.get("title"):
+            organizer.set_pending_meta(name_hint, {
+                "title": meta.get("title"),
+                "year": meta.get("year") or "",
+                "tmdb_id": meta.get("tmdb_id"),
+                "season": meta.get("season"),
+                "episode": meta.get("episode"),
+                "kind": meta.get("kind") or "movie",
+            })
+        if ok and ih:
+            with _SUB_QB_LOCK:
+                if isinstance(_SUB_QB_CACHE.get("torrents"), dict):
+                    _SUB_QB_CACHE["torrents"].setdefault(ih, {"progress": 0.0, "state": "downloading", "dlspeed": 0})
+        jobs_invalidate()
+        return {"ok": bool(ok), "hash": ih, "cat_key": target,
+                "error": "" if ok else "qBittorrent 拒绝了任务"}
+    except Exception as exc:     # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
 _MT_ACC = {"ts": 0.0, "data": {}}
 
 
@@ -2746,6 +3378,9 @@ def mteam_account(max_age=120):
         "leech_warn": bool(st.get("leechWarn")),
         "donor": bool(st.get("donor")),
         "vip": bool(st.get("vip")),
+        # 这一份数字是**什么时候从站方读到的**：前端要显示「读取于 10:31」，
+        # 否则站方计数本身有延迟时，用户分不清是页面没刷新还是站点没更新。
+        "ts": int(now),
     }
     _MT_ACC.update({"ts": now, "data": out})
     return out
@@ -2803,6 +3438,7 @@ def mteam_torrent(tid, timeout=10, tries=3):
     if raw:
         print(f"[find-helper] 馒头种子命中本地缓存 tid={tid}（{len(raw)} 字节，不消耗配额）",
               flush=True)
+    _rate_hints = ("請求過於頻繁", "请求过于频繁", "too many", "rate limit", "頻率")
     for attempt in range(tries if not raw else 0):
         try:
             url = mteam_dl_url(tid)
@@ -2815,6 +3451,15 @@ def mteam_torrent(tid, timeout=10, tries=3):
             msg = _mt_body_error(raw)
             nbytes = len(raw)
             raw = b""
+            if msg and any(h in msg.lower() for h in _rate_hints):
+                # 临时限流：退避等待再试，避免雪上加霜
+                last = MteamBizError(msg)
+                if attempt + 1 < tries:
+                    wait_s = 2.5 * (attempt + 1)
+                    print(f"[find-helper] 馒头取种触发限流 tid={tid}，{wait_s:.1f}s 后重试（{attempt + 1}/{tries}）", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise last
             if msg and any(h in msg for h in _MT_BIZ_HINTS):
                 # 配额/权限类：再换签名重试只会把当天额度继续烧完，立刻停手
                 raise MteamBizError(msg)
@@ -2822,7 +3467,14 @@ def mteam_torrent(tid, timeout=10, tries=3):
                 f"馒头返回的不是 .torrent（{nbytes} 字节）")
             if msg:
                 break                      # 其它业务错误也不需要重试
-        except MteamBizError:
+        except MteamBizError as exc:
+            if any(h in str(exc).lower() for h in _rate_hints) and attempt + 1 < tries:
+                last = exc
+                raw = b""
+                wait_s = 2.5 * (attempt + 1)
+                print(f"[find-helper] 馒头接口限流 tid={tid}（{exc}），{wait_s:.1f}s 后重试（{attempt + 1}/{tries}）", flush=True)
+                time.sleep(wait_s)
+                continue
             raise
         except Exception as exc:  # noqa: BLE001  网络抖动，换签名重试
             last = exc
@@ -2838,7 +3490,70 @@ def mteam_torrent(tid, timeout=10, tries=3):
         for k in sorted(_MT_CACHE, key=lambda x: _MT_CACHE[x]["t"])[:20]:
             _MT_CACHE.pop(k, None)
     _MT_CACHE[str(tid)] = meta
+    if ih:
+        _torrent_map_record(f"mt:{tid}", ih)
     return meta
+
+
+_TORRENT_MAP_LOCK = threading.Lock()
+_TORRENT_MAP_MEM = None  # dict[str, str]: "mt:<tid>" -> info_hash_lower
+
+
+def _torrent_map_path():
+    return os.path.join(organizer.STATE_DIR, "torrent_map.json")
+
+
+def _torrent_map_load():
+    global _TORRENT_MAP_MEM
+    with _TORRENT_MAP_LOCK:
+        if _TORRENT_MAP_MEM is not None:
+            return dict(_TORRENT_MAP_MEM)
+        p = _torrent_map_path()
+        data = {}
+        try:
+            if os.path.isfile(p):
+                raw = json.load(open(p, encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = {str(k).lower(): str(v).lower() for k, v in raw.items() if k and v}
+        except Exception:  # noqa: BLE001
+            data = {}
+        _TORRENT_MAP_MEM = data
+        return dict(data)
+
+
+def _torrent_map_record(key, info_hash):
+    global _TORRENT_MAP_MEM
+    k = str(key or "").strip().lower()
+    ih = str(info_hash or "").strip().lower()
+    if not k or not ih or not re.match(r"^[0-9a-f]{32,64}$", ih):
+        return
+    with _TORRENT_MAP_LOCK:
+        if _TORRENT_MAP_MEM is None:
+            _loaded = {}
+            p0 = _torrent_map_path()
+            try:
+                if os.path.isfile(p0):
+                    raw = json.load(open(p0, encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        _loaded = {str(x).lower(): str(y).lower() for x, y in raw.items() if x and y}
+            except Exception:  # noqa: BLE001
+                pass
+            _TORRENT_MAP_MEM = _loaded
+        if _TORRENT_MAP_MEM.get(k) == ih:
+            return
+        _TORRENT_MAP_MEM[k] = ih
+        if len(_TORRENT_MAP_MEM) > 5000:
+            ks = list(_TORRENT_MAP_MEM.keys())[-4000:]
+            _TORRENT_MAP_MEM = {x: _TORRENT_MAP_MEM[x] for x in ks}
+        p = _torrent_map_path()
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(_TORRENT_MAP_MEM, fh, ensure_ascii=False)
+            os.replace(tmp, p)
+        except OSError:
+            pass
 
 
 def resolve_dl(url):
@@ -3941,13 +4656,60 @@ def _meta_cached(key):
     return None
 
 
-def meta_lookup(raw):
+def _jav_match(raw, parsed):
+    """识别番号并返回 JavBus match 字典；非番号/未命中返回 None。
+
+    只在 JavBus 确认番号存在（get_meta 返回非空且带 title）时才接管，
+    误判或抓取失败一律回落 TMDB，绝不影响普通片名。
+    """
+    if JAV_SCRAPE != "1":
+        return None
+    code = jav_meta.extract_code(raw) or jav_meta.extract_code(parsed.get("title") or "")
+    if not code:
+        return None
+    try:
+        meta = jav_meta.get_meta(code)
+    except Exception:  # noqa: BLE001
+        return None
+    if not meta or not meta.get("title"):
+        return None
+
+    acts = meta.get("actresses") or []
+    genres = meta.get("genres") or []
+    parts = []
+    if acts:
+        parts.append("出演：" + " / ".join(acts))
+    if genres:
+        parts.append("分类：" + " / ".join(genres))
+    return {
+        "zh": meta.get("title") or code,
+        "en": "",
+        "ja": "",
+        "year": (meta.get("date") or "")[:4],
+        "kind": "movie",
+        "overview": "\n".join(parts),
+        "poster": "/api/jav/poster?code=" + urllib.parse.quote(code),
+        "jav_code": code,
+        "actresses": acts,
+        "genres": genres,
+    }
+
+
+def meta_lookup(raw, jav=True):
     """点击单条结果时调用：解析片名 → 查 TMDB → 返回详情卡数据。
 
     带内存缓存（按解析后的片名 key，同一部片的几十个种子只查一次 TMDB）。
     match 为 None 表示没识别出来，前端降级为「未能识别 + 手动改词」。
     """
     parsed = parse_release(raw)
+
+    # JAV 分支：仅在成人上下文（jav=True）且命中番号时走 JavBus；
+    # 普通影片列表传 jav=False，避免类似 THX-1138 / AK-47 的片名误触外网。
+    if jav:
+        jav_res = _jav_match(raw, parsed)
+        if jav_res is not None:
+            return {"parsed": parsed, "match": jav_res, "alts": []}
+
     t = (parsed.get("title") or "").strip()
     if not t:
         return {"parsed": parsed, "match": None, "alts": []}
@@ -4144,7 +4906,7 @@ def detail_stream(pairs, cancel=None):
     yield {"done": True, "n": len(futs)}
 
 
-def meta_batch_stream(titles, cancel=None):
+def meta_batch_stream(titles, cancel=None, jav=True):
     """按完成顺序逐条 yield 种子名的识别结果（结构同 /api/meta）。
 
     ★ 2026-11-21（第六十八轮）：`cancel` 置位（前端换页/关标签）之后**不再等剩下的**，
@@ -4171,7 +4933,7 @@ def meta_batch_stream(titles, cancel=None):
             continue
         seen[k] = t
         try:
-            futs[_META_BATCH_POOL.submit(meta_lookup, t)] = t
+            futs[_META_BATCH_POOL.submit(meta_lookup, t, jav)] = t
         except RuntimeError:
             break
     got = {}
@@ -4936,17 +5698,27 @@ def _adult_folder_summary(dir_path, rel_prefix):
             normal_imgs = [x for x in sorted_imgs if not re.search(r"\.(s|m)\.(jpg|jpeg|png)$", x, re.I)]
             picked = normal_imgs[0] if normal_imgs else sorted_imgs[0]
         cover_rel = (rel_prefix + "/" + picked).strip("/")
-        cover_url = "/api/adult/file?rel=" + urllib.parse.quote(cover_rel, safe="/")
+        try:
+            _cov_v = int(os.path.getmtime(os.path.join(dir_path, picked)))
+        except OSError:
+            _cov_v = 0
+        cover_url = "/api/adult/file?rel=" + urllib.parse.quote(cover_rel, safe="/") + (f"&v={_cov_v}" if _cov_v else "")
     elif vids:
         first_vid = sorted(vids, key=_nat_key)[0]
         vid_rel = (rel_prefix + "/" + first_vid).strip("/")
         cover_url = "/api/adult/thumb?rel=" + urllib.parse.quote(vid_rel, safe="/")
+
+    jav_info = None
+    nfo_p = os.path.join(dir_path, "movie.nfo")
+    if os.path.isfile(nfo_p):
+        jav_info = jav_meta.parse_nfo(nfo_p)
 
     return {
         "subfolder_count": sub_n,
         "video_count": len(vids),
         "image_count": len(imgs),
         "cover_url": cover_url,
+        "jav": jav_info,
     }
 
 
@@ -4995,6 +5767,8 @@ def adult_fs_list(rel="", q="", show_all=False):
                             cur["image_count"] += summ["image_count"]
                             if not cur["cover_url"] and summ["cover_url"]:
                                 cur["cover_url"] = summ["cover_url"]
+                            if not cur.get("jav") and summ.get("jav"):
+                                cur["jav"] = summ["jav"]
                             cur["mtime"] = max(cur["mtime"], int(st.st_mtime))
                     elif entry.is_file(follow_symlinks=True):
                         ext = os.path.splitext(nm)[1].lower()
@@ -5070,7 +5844,18 @@ def adult_fs_list(rel="", q="", show_all=False):
         })
 
     if kw:
-        folders = [x for x in folders if kw in x["name"].lower()]
+        def _folder_hit(x):
+            if kw in x["name"].lower():
+                return True
+            jv = x.get("jav")
+            if jv:
+                if kw in (jv.get("code") or "").lower() or kw in (jv.get("title") or "").lower():
+                    return True
+                if any(kw in a.lower() for a in (jv.get("actresses") or [])):
+                    return True
+            return False
+
+        folders = [x for x in folders if _folder_hit(x)]
         videos = [x for x in videos if kw in x["name"].lower()]
         images = [x for x in images if kw in x["name"].lower()]
         others = [x for x in others if kw in x["name"].lower()]
@@ -5082,11 +5867,32 @@ def adult_fs_list(rel="", q="", show_all=False):
             acc = f"{acc}/{seg}" if acc else seg
             breadcrumbs.append({"name": seg, "rel": acc})
 
+    cur_jav = None
+    if clean and dirs:
+        for _d in dirs:
+            cur_nfo = os.path.join(_d, "movie.nfo")
+            if os.path.isfile(cur_nfo):
+                cur_jav = jav_meta.parse_nfo(cur_nfo)
+                if cur_jav:
+                    _jp = os.path.join(_d, "poster.jpg")
+                    if os.path.isfile(_jp):
+                        try:
+                            _jv = int(os.path.getmtime(_jp))
+                        except OSError:
+                            _jv = 0
+                        _jrel = (clean + "/poster.jpg").strip("/")
+                        cur_jav["poster_url"] = (
+                            "/api/adult/file?rel=" + urllib.parse.quote(_jrel, safe="/")
+                            + (f"&v={_jv}" if _jv else "")
+                        )
+                    break
+
     host_path = to_host_path(dirs[0]) if dirs else ""
     return {
         "ok": True,
         "rel": clean,
         "host_path": host_path,
+        "jav": cur_jav,
         "breadcrumbs": breadcrumbs,
         "folders": folders,
         "videos": videos,
@@ -5100,6 +5906,592 @@ def adult_fs_list(rel="", q="", show_all=False):
             "others": len(others),
         },
     }
+
+
+_ADULT_MOVIES_CACHE = {"ts": 0.0, "data": None, "refreshing": False}
+_ADULT_MOVIES_LOCK = threading.Lock()
+_ADULT_MOVIES_TTL = 90.0
+
+
+def _adult_movies_cache_invalidate():
+    with _ADULT_MOVIES_LOCK:
+        _ADULT_MOVIES_CACHE["ts"] = 0.0
+        _ADULT_MOVIES_CACHE["data"] = None
+
+
+def adult_movies_list(force=False):
+    """带内存快照 + 后台静默刷新（SWR）的成人番号海报墙列表。"""
+    now = time.time()
+    with _ADULT_MOVIES_LOCK:
+        cached = _ADULT_MOVIES_CACHE["data"]
+        age = now - _ADULT_MOVIES_CACHE["ts"]
+        if not force and cached is not None:
+            if age >= _ADULT_MOVIES_TTL and not _ADULT_MOVIES_CACHE["refreshing"]:
+                _ADULT_MOVIES_CACHE["refreshing"] = True
+                def _bg():
+                    try:
+                        fresh = _adult_movies_list_uncached()
+                        with _ADULT_MOVIES_LOCK:
+                            _ADULT_MOVIES_CACHE["data"] = fresh
+                            _ADULT_MOVIES_CACHE["ts"] = time.time()
+                    finally:
+                        with _ADULT_MOVIES_LOCK:
+                            _ADULT_MOVIES_CACHE["refreshing"] = False
+                threading.Thread(target=_bg, daemon=True).start()
+            return cached
+    fresh = _adult_movies_list_uncached()
+    with _ADULT_MOVIES_LOCK:
+        _ADULT_MOVIES_CACHE["data"] = fresh
+        _ADULT_MOVIES_CACHE["ts"] = time.time()
+    return fresh
+
+
+def _adult_movies_list_uncached():
+    """递归扫描 adult/movies 下所有已刮削（含 movie.nfo）的番号影片，返回海报墙列表。
+
+    兼容平铺目录（movies/SSIS-001/）和多层嵌套目录（movies/#整理完成/演员/[JUR-568] .../）。
+    仅读取本地 movie.nfo 与文件元数据，不触发任何网络请求；
+    同时统计尚未含 movie.nfo 的叶子视频目录数（unscraped），供前端提示「扫描补刮」。
+    """
+    dirs = _adult_resolve_dirs("movies")
+    if not dirs:
+        return {"ok": True, "items": [], "total": 0, "unscraped": 0}
+
+    seen_rel = set()
+    items = []
+    unscraped = 0
+
+    for root in dirs:
+        for cur_dir, sub_dirs, file_names in os.walk(root):
+            # 过滤隐藏目录，限制最大深度防深层异常树
+            sub_dirs[:] = [d for d in sub_dirs if not d.startswith(".")]
+            rel_sub = os.path.relpath(cur_dir, root)
+            if rel_sub == ".":
+                continue
+            depth = rel_sub.count(os.sep) + 1
+            if depth > 5:
+                sub_dirs[:] = []
+                continue
+            rel = "movies/" + rel_sub.replace(os.sep, "/")
+            if rel in seen_rel:
+                continue
+
+            nfo_file = "movie.nfo" if "movie.nfo" in file_names else next(
+                (fn for fn in sorted(file_names) if fn.lower().endswith(".nfo") and not fn.startswith(".")),
+                "",
+            )
+            has_nfo = bool(nfo_file)
+            vids = []
+            total_size = 0
+            latest_mtime = 0
+            try:
+                latest_mtime = int(os.stat(cur_dir).st_mtime)
+            except OSError:
+                pass
+
+            for fn in file_names:
+                if fn.startswith("."):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in _ADULT_VIDEO_EXTS:
+                    fp = os.path.join(cur_dir, fn)
+                    try:
+                        sst = os.stat(fp)
+                    except OSError:
+                        continue
+                    vrel = f"{rel}/{fn}"
+                    total_size += sst.st_size
+                    latest_mtime = max(latest_mtime, int(sst.st_mtime))
+                    vids.append({
+                        "name": fn,
+                        "rel": vrel,
+                        "size": sst.st_size,
+                        "ext": ext.lstrip(".").upper(),
+                        "file_url": "/api/adult/file?rel=" + urllib.parse.quote(vrel, safe="/"),
+                        "playable_native": ext in _ADULT_NATIVE_VIDEO_EXTS,
+                    })
+
+            if not has_nfo:
+                # 仅当包含 1~3 个视频的叶子/影片目录才计入待补刮（中间分类目录如「#整理完成」「演员名」不计入）
+                if 1 <= len(vids) <= 3:
+                    unscraped += 1
+                continue
+
+            jv = jav_meta.parse_nfo(os.path.join(cur_dir, nfo_file))
+            if not jv:
+                if 1 <= len(vids) <= 3:
+                    unscraped += 1
+                continue
+
+            seen_rel.add(rel)
+            # 找到影片目录后不再向下递归
+            sub_dirs[:] = []
+            vids.sort(key=lambda x: (-x["size"], _nat_key(x["name"])))
+
+            def _img_url(fname):
+                if fname not in file_names:
+                    return ""
+                ip = os.path.join(cur_dir, fname)
+                try:
+                    v = int(os.path.getmtime(ip))
+                except OSError:
+                    v = 0
+                irel = f"{rel}/{fname}"
+                return "/api/adult/file?rel=" + urllib.parse.quote(irel, safe="/") + (f"&v={v}" if v else "")
+
+            poster_url = _img_url("poster.jpg") or _img_url("folder.jpg") or _img_url("cover.jpg")
+            if not poster_url and vids:
+                poster_url = "/api/adult/thumb?rel=" + urllib.parse.quote(vids[0]["rel"], safe="/")
+            fanart_url = _img_url("fanart.jpg")
+
+            items.append({
+                "code": jv["code"],
+                "title": jv["title"],
+                "date": jv.get("date") or "",
+                "studio": jv.get("studio") or "",
+                "actresses": jv.get("actresses") or [],
+                "genres": jv.get("genres") or [],
+                "rel": rel,
+                "name": os.path.basename(cur_dir),
+                "host_path": to_host_path(cur_dir),
+                "mtime": latest_mtime,
+                "poster_url": poster_url,
+                "fanart_url": fanart_url,
+                "video_count": len(vids),
+                "total_size": total_size,
+                "videos": vids,
+            })
+
+    items.sort(key=lambda x: (-x["mtime"], _nat_key(x["code"])))
+    return {"ok": True, "items": items, "total": len(items), "unscraped": unscraped}
+
+
+_ADULT_TRANSCODE_SEM = threading.Semaphore(2)
+_ADULT_HLS_LOCK = threading.Lock()
+_ADULT_HLS_SESSIONS = {}  # sid -> {"proc": Popen, "dir": str, "ts": float}
+_ADULT_HLS_ROOT = "/tmp/adult-hls"
+_ADULT_HLS_IDLE = 120.0
+
+
+def _adult_hls_kill(sid):
+    with _ADULT_HLS_LOCK:
+        sess = _ADULT_HLS_SESSIONS.pop(sid, None)
+    if not sess:
+        return
+    proc = sess.get("proc")
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    d = sess.get("dir")
+    if d and os.path.isdir(d):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _adult_hls_sweep():
+    now = time.time()
+    stale = []
+    with _ADULT_HLS_LOCK:
+        for sid, s in list(_ADULT_HLS_SESSIONS.items()):
+            if now - float(s.get("ts") or 0) > _ADULT_HLS_IDLE:
+                stale.append(sid)
+    for sid in stale:
+        _adult_hls_kill(sid)
+
+
+def _adult_hls_start(rel, start_sec=0.0):
+    """启动一个成人视频实时 HLS 转码会话（专供 iOS Safari 等原生 HLS 浏览器，零黑屏）。"""
+    _adult_hls_sweep()
+    fpath = _adult_resolve_file(rel)
+    if not fpath:
+        return {"ok": False, "error": "文件不存在"}
+    ext = os.path.splitext(fpath)[1].lower()
+    if ext not in _ADULT_VIDEO_EXTS:
+        return {"ok": False, "error": "不支持的视频类型"}
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "容器内未安装 ffmpeg，无法转码播放"}
+
+    # 限制同时最多 2 个 HLS 会话，超出时淘汰最旧的
+    with _ADULT_HLS_LOCK:
+        if len(_ADULT_HLS_SESSIONS) >= 2:
+            oldest = min(_ADULT_HLS_SESSIONS.items(), key=lambda kv: kv[1].get("ts") or 0)[0]
+        else:
+            oldest = None
+    if oldest:
+        _adult_hls_kill(oldest)
+
+    sid = secrets.token_hex(8)
+    sdir = os.path.join(_ADULT_HLS_ROOT, sid)
+    os.makedirs(sdir, exist_ok=True)
+    m3u8 = os.path.join(sdir, "index.m3u8")
+    seg_pat = os.path.join(sdir, "seg%04d.ts")
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.2f}"]
+    cmd += [
+        "-i", fpath,
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-vf", "scale='min(1920,iw)':-2",
+        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+        "-f", "hls",
+        "-hls_time", "3",
+        "-hls_list_size", "0",
+        "-hls_playlist_type", "event",
+        "-hls_flags", "independent_segments",
+        "-hls_segment_filename", seg_pat,
+        m3u8,
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except Exception as exc:  # noqa: BLE001
+        shutil.rmtree(sdir, ignore_errors=True)
+        return {"ok": False, "error": f"启动转码失败：{exc}"}
+
+    with _ADULT_HLS_LOCK:
+        _ADULT_HLS_SESSIONS[sid] = {"proc": proc, "dir": sdir, "ts": time.time()}
+
+    # 等待首片生成（最多 10 秒），确保播放器拿到 m3u8 时立刻有画面
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if os.path.isfile(m3u8) and os.path.getsize(m3u8) > 0:
+            try:
+                if any(fn.endswith(".ts") for fn in os.listdir(sdir)):
+                    return {"ok": True, "sid": sid, "url": f"/api/adult/hls/{sid}/index.m3u8"}
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+
+    err_msg = ""
+    if proc.poll() is not None and proc.stderr:
+        try:
+            err_msg = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
+        except Exception:
+            pass
+    _adult_hls_kill(sid)
+    return {"ok": False, "error": f"转码启动超时或失败{('：' + err_msg) if err_msg else ''}"}
+
+
+def _adult_movies_scan_job(responder):
+    """后台递归扫描 adult/movies 中尚未刮削的番号目录并补写 movie.nfo + 封面。"""
+    try:
+        dirs = _adult_resolve_dirs("movies")
+        if not dirs:
+            responder._json({"ok": True, "scraped": 0, "skipped": 0, "failed": 0,
+                             "msg": "未找到 adult/movies 目录"})
+            return
+        targets = []
+        for root in dirs:
+            for cur_dir, sub_dirs, file_names in os.walk(root):
+                sub_dirs[:] = [d for d in sub_dirs if not d.startswith(".")]
+                rel_sub = os.path.relpath(cur_dir, root)
+                if rel_sub == ".":
+                    continue
+                if rel_sub.count(os.sep) + 1 > 5:
+                    sub_dirs[:] = []
+                    continue
+                nfo_hit = "movie.nfo" if "movie.nfo" in file_names else next(
+                    (fn for fn in sorted(file_names) if fn.lower().endswith(".nfo") and not fn.startswith(".")),
+                    "",
+                )
+                if nfo_hit and jav_meta.parse_nfo(os.path.join(cur_dir, nfo_hit)):
+                    sub_dirs[:] = []
+                    continue
+                vids = [fn for fn in sorted(file_names)
+                        if not fn.startswith(".") and os.path.splitext(fn)[1].lower() in _ADULT_VIDEO_EXTS]
+                if 1 <= len(vids) <= 3:
+                    targets.append((os.path.basename(cur_dir), cur_dir, vids))
+
+        if not targets:
+            responder._json({"ok": True, "scraped": 0, "skipped": 0, "failed": 0,
+                             "msg": "所有番号目录都已刮削完成，无需补刮"})
+            return
+
+        scraped = 0
+        skipped = 0
+        failed = 0
+        total = len(targets)
+        for idx, (nm, dpath, vids) in enumerate(targets, 1):
+            code = jav_meta.extract_code(nm)
+            if not code:
+                for fn in vids:
+                    code = jav_meta.extract_code(os.path.splitext(fn)[0])
+                    if code:
+                        break
+            if not code:
+                skipped += 1
+                continue
+            responder._progress(f"正在刮削 {code}（{idx}/{total}）…")
+            jm = jav_meta.get_meta(code)
+            if not jm or not jm.get("title"):
+                failed += 1
+                continue
+            organizer._write_jav_nfo(dpath, code)
+            if os.path.isfile(os.path.join(dpath, "movie.nfo")):
+                scraped += 1
+            else:
+                failed += 1
+
+        if scraped > 0:
+            _adult_movies_cache_invalidate()
+            threading.Thread(
+                target=lambda: organizer.notify_jellyfin(force=True),
+                daemon=True,
+            ).start()
+        msg = f"补刮完成：成功 {scraped} 部"
+        if skipped:
+            msg += f"，跳过非番号/合集 {skipped} 个"
+        if failed:
+            msg += f"，未命中 {failed} 个"
+        responder._json({"ok": True, "scraped": scraped, "skipped": skipped, "failed": failed, "msg": msg})
+    except Exception as exc:  # noqa: BLE001
+        responder._err(exc)
+
+
+_ADULT_PROTECTED_ROOTS = {"movies", "里番"}
+
+
+def _adult_delete_job(responder, rels):
+    """后台批量删除成人库文件或目录（安全校验路径，阻止删除顶层结构目录）。"""
+    try:
+        items = []
+        seen = set()
+        for raw in (rels or []):
+            clean = _adult_clean_rel(raw)
+            if clean is None or clean in seen:
+                continue
+            seen.add(clean)
+            items.append(clean)
+
+        if not items:
+            responder._json({"ok": False, "error": "未提供有效的删除路径"}, 400)
+            return
+
+        roots = []
+        for root in organizer.kind_dirs("adult"):
+            if os.path.isdir(root):
+                roots.append(os.path.realpath(root))
+
+        deleted = 0
+        skipped = 0
+        failed = 0
+        deleted_paths = []
+        total = len(items)
+
+        for idx, clean in enumerate(items, 1):
+            if not clean or clean in _ADULT_PROTECTED_ROOTS or clean.lower() in _ADULT_PROTECTED_ROOTS:
+                skipped += 1
+                continue
+            responder._progress(f"正在删除（{idx}/{total}）{os.path.basename(clean)}…")
+            hit = False
+            err_flag = False
+            for base in roots:
+                try:
+                    target = os.path.realpath(os.path.join(base, clean))
+                except OSError:
+                    continue
+                if target == base or not target.startswith(base + os.sep):
+                    continue
+                if not os.path.lexists(target):
+                    continue
+                hit = True
+                try:
+                    if os.path.islink(target) or os.path.isfile(target):
+                        os.unlink(target)
+                    elif os.path.isdir(target):
+                        shutil.rmtree(target)
+                    else:
+                        continue
+                    deleted_paths.append(target)
+                    # 若删除的是 movies/<女优>/<番号> 下的最后一部，顺手清理空的女优目录
+                    parent = os.path.dirname(target)
+                    movies_root = os.path.join(base, "movies")
+                    if parent != movies_root and parent.startswith(movies_root + os.sep):
+                        try:
+                            if os.path.isdir(parent) and not os.listdir(parent):
+                                os.rmdir(parent)
+                        except OSError:
+                            pass
+                except OSError as exc:
+                    print(f"[find-helper] 成人库删除失败 {target}: {exc}")
+                    err_flag = True
+            if hit and not err_flag:
+                deleted += 1
+            elif err_flag:
+                failed += 1
+            else:
+                skipped += 1
+
+        # 顺手清理 organized.json 中已失效的成人记录
+        if deleted_paths:
+            _adult_movies_cache_invalidate()
+            try:
+                snap = organizer.snapshot(limit=_LIB_MAX_ROWS, slim=False)
+                for rec in (snap.get("recent") or []):
+                    tgt = rec.get("target") or ""
+                    src = rec.get("src") or ""
+                    if not tgt or not src:
+                        continue
+                    rtgt = os.path.realpath(tgt) if os.path.exists(tgt) else tgt
+                    for dp in deleted_paths:
+                        if rtgt == dp or rtgt.startswith(dp + os.sep):
+                            organizer.forget_record(src)
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+            threading.Thread(
+                target=lambda: organizer.notify_jellyfin(force=True),
+                daemon=True,
+            ).start()
+
+        msg = f"已删除 {deleted} 项"
+        if skipped:
+            msg += f"，跳过 {skipped} 项"
+        if failed:
+            msg += f"，失败 {failed} 项"
+        responder._json({
+            "ok": deleted > 0 or (failed == 0 and skipped > 0),
+            "deleted": deleted,
+            "skipped": skipped,
+            "failed": failed,
+            "msg": msg,
+        })
+    except Exception as exc:  # noqa: BLE001
+        responder._err(exc)
+
+
+def _adult_jav_scrape_batch_job(responder, rels):
+    """后台批量刮削/重刮指定的成人库目录列表。"""
+    try:
+        items = []
+        seen = set()
+        for raw in (rels or []):
+            clean = _adult_clean_rel(raw)
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            items.append(clean)
+
+        if not items:
+            responder._json({"ok": False, "error": "未提供有效的目录路径"}, 400)
+            return
+
+        scraped = 0
+        skipped = 0
+        failed = 0
+        total = len(items)
+
+        for idx, clean in enumerate(items, 1):
+            dirs = _adult_resolve_dirs(clean)
+            if not dirs:
+                skipped += 1
+                continue
+            target_dir = dirs[0]
+            code = jav_meta.extract_code(os.path.basename(target_dir))
+            if not code:
+                try:
+                    for fn in sorted(os.listdir(target_dir)):
+                        if os.path.splitext(fn)[1].lower() in _ADULT_VIDEO_EXTS:
+                            code = jav_meta.extract_code(os.path.splitext(fn)[0])
+                            if code:
+                                break
+                except OSError:
+                    pass
+            if not code:
+                skipped += 1
+                continue
+            responder._progress(f"正在刮削 {code}（{idx}/{total}）…")
+            jm = jav_meta.get_meta(code, refresh=True)
+            if not jm or not jm.get("title"):
+                failed += 1
+                continue
+            organizer._write_jav_nfo(target_dir, code, refresh=True)
+            if os.path.isfile(os.path.join(target_dir, "movie.nfo")):
+                scraped += 1
+            else:
+                failed += 1
+
+        if scraped > 0:
+            _adult_movies_cache_invalidate()
+            threading.Thread(
+                target=lambda: organizer.notify_jellyfin(force=True),
+                daemon=True,
+            ).start()
+        msg = f"批量刮削完成：成功 {scraped} 部"
+        if skipped:
+            msg += f"，跳过无番号 {skipped} 项"
+        if failed:
+            msg += f"，未命中 {failed} 项"
+        responder._json({
+            "ok": scraped > 0 or failed == 0,
+            "scraped": scraped,
+            "skipped": skipped,
+            "failed": failed,
+            "msg": msg,
+        })
+    except Exception as exc:  # noqa: BLE001
+        responder._err(exc)
+
+
+def _reidentify_batch_job(responder, srcs):
+    """后台批量重新识别多条已入库记录。"""
+    try:
+        items = []
+        seen = set()
+        for s in (srcs or []):
+            s = str(s or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                items.append(s)
+        if not items:
+            responder._json({"ok": False, "error": "缺少 srcs"}, 400)
+            return
+
+        done = 0
+        failed = 0
+        total = len(items)
+        for idx, src in enumerate(items, 1):
+            responder._progress(f"正在重新识别（{idx}/{total}）{os.path.basename(src)}…")
+            try:
+                res = organizer.reidentify(src, sync=False)
+                if res.get("ok"):
+                    done += 1
+                else:
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[find-helper] 批量重新识别异常 {src}: {exc}")
+                failed += 1
+
+        if done > 0:
+            jf_forget()
+            threading.Thread(
+                target=lambda: organizer.notify_jellyfin(force=True),
+                daemon=True,
+            ).start()
+
+        msg = f"批量重新识别完成：成功 {done} 项"
+        if failed:
+            msg += f"，失败 {failed} 项"
+        responder._json({
+            "ok": done > 0 or failed == 0,
+            "done": done,
+            "failed": failed,
+            "msg": msg,
+        })
+    except Exception as exc:  # noqa: BLE001
+        responder._err(exc)
 
 
 def adult_video_thumb(rel, width=480):
@@ -5219,6 +6611,10 @@ def _disk_id_for_local(local_path):
     return "d1"
 
 
+_JF_EP_EXT_CACHE = {}
+_JF_EP_PATH_CACHE = {}
+
+
 def _jf_library_snapshot(force=False):
     """从 Jellyfin API 拉取电影/剧集清单并逐条核验真实磁盘存在性（20s 缓存）。
 
@@ -5312,6 +6708,7 @@ def _jf_library_snapshot_locked(now):
         disks = []
         eps_set = set()
         seasons_map = {}
+        ep_ids_map = {}
         file_cnt = 1
         if itype == "Series":
             ep_rows = ep_by_series.get(jf_id) or []
@@ -5326,10 +6723,18 @@ def _jf_library_snapshot_locked(now):
                             snum = int(m_se.group(1))
                         if not isinstance(idx, int):
                             idx = int(m_se.group(2))
+                ep_jid = str(ep.get("Id") or "").strip()
+                if ep_jid and ep_local:
+                    _JF_EP_PATH_CACHE[ep_jid] = ep_local
+                    e0 = os.path.splitext(ep_local)[1].lower()
+                    if e0 in (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi", ".wmv"):
+                        _JF_EP_EXT_CACHE[ep_jid] = e0
                 if isinstance(idx, int) and idx > 0:
                     eps_set.add(idx)
                     s_key = snum if (isinstance(snum, int) and 0 <= snum <= 100) else 1
                     seasons_map.setdefault(s_key, set()).add(idx)
+                    if ep_jid:
+                        ep_ids_map.setdefault(s_key, {})[str(idx)] = ep_jid
                 dk = _disk_id_for_local(ep_local or local_p)
                 if dk not in disks:
                     disks.append(dk)
@@ -5347,9 +6752,19 @@ def _jf_library_snapshot_locked(now):
         else:
             if local_p:
                 disks.append(_disk_id_for_local(local_p))
+                if jf_id:
+                    _JF_EP_PATH_CACHE[jf_id] = local_p
+                e0 = os.path.splitext(local_p)[1].lower()
+                if jf_id and e0 in (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi", ".wmv"):
+                    _JF_EP_EXT_CACHE[jf_id] = e0
         # 正片季（S01..Sn）在前，特别篇（S00）在后
         seasons_list = [
-            {"season": s, "eps": sorted(es), "count": len(es)}
+            {
+                "season": s,
+                "eps": sorted(es),
+                "count": len(es),
+                "ep_ids": ep_ids_map.get(s) or {},
+            }
             for s, es in sorted(seasons_map.items(), key=lambda kv: (kv[0] == 0, kv[0]))
         ]
         n_eps_total = sum(x["count"] for x in seasons_list) if seasons_list else len(eps_set)
@@ -5384,7 +6799,43 @@ def _jf_library_snapshot_locked(now):
     return list(out)
 
 
-def library_payload(include_adult=True):
+_LIB_SWR_CACHE = {}   # include_adult -> {"ts": float, "data": dict, "refreshing": bool}
+_LIB_SWR_LOCK = threading.Lock()
+_LIB_SWR_TTL = 60.0
+
+
+def _lib_swr_invalidate():
+    with _LIB_SWR_LOCK:
+        _LIB_SWR_CACHE.clear()
+
+
+def library_payload(include_adult=True, force=False):
+    """片库主列表（带内存快照 + 后台静默刷新 SWR，命中缓存 <10ms 秒回）。"""
+    key = bool(include_adult)
+    now = time.time()
+    with _LIB_SWR_LOCK:
+        entry = _LIB_SWR_CACHE.get(key)
+        if not force and entry and entry.get("data") is not None:
+            if now - entry["ts"] >= _LIB_SWR_TTL and not entry.get("refreshing"):
+                entry["refreshing"] = True
+                def _bg():
+                    try:
+                        fresh = _library_payload_uncached(include_adult=key)
+                        with _LIB_SWR_LOCK:
+                            _LIB_SWR_CACHE[key] = {"ts": time.time(), "data": fresh, "refreshing": False}
+                    except Exception:  # noqa: BLE001
+                        with _LIB_SWR_LOCK:
+                            if key in _LIB_SWR_CACHE:
+                                _LIB_SWR_CACHE[key]["refreshing"] = False
+                threading.Thread(target=_bg, daemon=True).start()
+            return entry["data"]
+    fresh = _library_payload_uncached(include_adult=key)
+    with _LIB_SWR_LOCK:
+        _LIB_SWR_CACHE[key] = {"ts": time.time(), "data": fresh, "refreshing": False}
+    return fresh
+
+
+def _library_payload_uncached(include_adult=True):
     """入库页数据：把片库聚成「卡片」。
 
     数据源分工（方案 A）：
@@ -5402,10 +6853,29 @@ def library_payload(include_adult=True):
     org_by_tmdb = {}
     org_by_path = []
     for r in rows:
-        kind = r.get("root_kind") or "other"
+        kind = r.get("root_kind") or ""
+        cat_s = str(r.get("category") or "").strip().lower()
+        tgt = str(r.get("target") or "").strip()
+        if not kind or kind == "other":
+            if (
+                cat_s == "adult"
+                or cat_s.startswith("adult/")
+                or "/adult/" in tgt.replace("\\", "/").lower()
+                or any(
+                    "/adult/" in str((c or {}).get("to") or "").replace("\\", "/").lower()
+                    for c in (r.get("conflicts") or [])
+                    if isinstance(c, dict)
+                )
+            ):
+                kind = "adult"
+            elif cat_s == "movies" or cat_s.startswith("movies/"):
+                kind = "movies"
+            elif cat_s == "tv" or cat_s.startswith("tv/"):
+                kind = "tv"
+            else:
+                kind = kind or "other"
         if kind == "adult" and not include_adult:
             continue
-        tgt = str(r.get("target") or "").strip()
         if tgt and not os.path.exists(tgt):
             continue
         meta = r.get("meta")
@@ -5543,8 +7013,39 @@ def library_payload(include_adult=True):
             poster = "/api/jf/poster?id=%s" % urllib.parse.quote(ji["jf_id"])
             card_key = "jf:%s" % ji["jf_id"]
 
-        seasons = ji.get("seasons") or []
-        n_eps_val = int(ji.get("n_eps") or 0) or len(eps)
+        # 将 Jellyfin 扫到的分季与 organizer 已落盘的真实文件分季取并集：
+        # 刚入库完、Jellyfin 还在异步逐集扫描时（如只扫完 S01E01），也能立刻展示全部已入库集数。
+        merged_seasons = {}
+        merged_ep_ids = {}
+        for s_obj in (ji.get("seasons") or []):
+            s_num = int(s_obj.get("season", 1))
+            merged_seasons.setdefault(s_num, set()).update(s_obj.get("eps") or [])
+            if isinstance(s_obj.get("ep_ids"), dict):
+                merged_ep_ids.setdefault(s_num, {}).update(s_obj["ep_ids"])
+        org_file_cnt = 0
+        _season_re = re.compile(r"(?i)(?:^|[/\\])season\s*(\d{1,2})(?:[/\\]|$)|S(\d{1,2})(?:E\d+|\b)")
+        for it in matched_items:
+            it_eps = it.get("episodes") or []
+            org_file_cnt += max(len(it_eps), int(it.get("file_count") or 0), 1 if it.get("target") else 0)
+            if it.get("seasons"):
+                for s_obj in it["seasons"]:
+                    s_num = int(s_obj.get("season", 1))
+                    merged_seasons.setdefault(s_num, set()).update(s_obj.get("eps") or [])
+            elif it_eps:
+                m_s = _season_re.search(str(it.get("target") or "")) or _season_re.search(str(it.get("src") or ""))
+                s_num = int(m_s.group(1) or m_s.group(2)) if m_s else 1
+                merged_seasons.setdefault(s_num, set()).update(it_eps)
+        seasons = [
+            {
+                "season": s,
+                "eps": sorted(es),
+                "count": len(es),
+                "ep_ids": merged_ep_ids.get(s) or {},
+            }
+            for s, es in sorted(merged_seasons.items(), key=lambda kv: (kv[0] == 0, kv[0]))
+        ]
+        n_eps_val = sum(x["count"] for x in seasons) if seasons else (int(ji.get("n_eps") or 0) or len(eps))
+        files_cnt = max(int(ji.get("files") or 0), n_eps_val, org_file_cnt, len(matched_items))
         out.append({
             "key": card_key,
             "kind": ji["kind"],
@@ -5562,7 +7063,7 @@ def library_payload(include_adult=True):
             "n_eps": n_eps_val,
             "seasons": seasons,
             "n_seasons": len(seasons),
-            "files": ji["files"] or len(matched_items),
+            "files": files_cnt,
             "count": len(matched_items),
             "ts": ts,
             "failed": failed,
@@ -5758,6 +7259,8 @@ def jf_forget():
     """
     _JF_ITEM.clear()
     _JF_LIB_CACHE.update(ts=0.0, items=[])
+    _lib_swr_invalidate()
+    _sub_status_cache_clear()
 
 
 def jf_find_item(title, year=""):
@@ -6153,7 +7656,74 @@ def _search_lanes(only=None):
     return lanes
 
 
-def search_stream(q, only=None, cancel=None):
+_TMDB_ID_RESOLVE_CACHE = {}   # (kind, tid) -> (ts, resolved_dict, lanes_extra, imdb_id)
+_TMDB_ID_RESOLVE_LOCK = threading.Lock()
+
+
+def _resolve_by_tmdb_id(tmdb_id, kind="movie"):
+    """按精确 tmdb_id 查询中/英/日片名与 imdb_id（10 分钟缓存），供发现页智能挑种与搜片精确匹配。"""
+    tid = str(tmdb_id or "").strip()
+    if not tid or not tid.isdigit() or not organizer.TMDB_API_KEY:
+        return None, [], ""
+    mt = "tv" if str(kind or "movie").lower() in ("tv", "series", "anime") else "movie"
+    ckey = (mt, tid)
+    now = time.time()
+    with _TMDB_ID_RESOLVE_LOCK:
+        hit = _TMDB_ID_RESOLVE_CACHE.get(ckey)
+        if hit and now - hit[0] < 600.0:
+            return hit[1], list(hit[2]), hit[3]
+
+    zh_name = en_name = ja_name = imdb_id = ""
+    try:
+        d, _ = organizer._tmdb_get_json(
+            f"/{mt}/{tid}?{organizer._tmdb_qs({'append_to_response': 'external_ids'})}"
+        )
+        if isinstance(d, dict):
+            zh_name = str(d.get("title") or d.get("name") or "").strip()
+            orig = str(d.get("original_title") or d.get("original_name") or "").strip()
+            olang = str(d.get("original_language") or "").lower()
+            if olang == "ja" and orig:
+                ja_name = orig
+            elif orig and not has_cjk(orig):
+                en_name = orig
+            ext = d.get("external_ids") or {}
+            raw_imdb = str(ext.get("imdb_id") or "").strip()
+            m_im = re.search(r"(tt\d{6,9})", raw_imdb, re.I)
+            if m_im:
+                imdb_id = m_im.group(1).lower()
+        if not en_name or not imdb_id:
+            d_en, _ = organizer._tmdb_get_json(
+                f"/{mt}/{tid}?api_key={urllib.parse.quote(organizer.TMDB_API_KEY)}&language=en-US&append_to_response=external_ids"
+            )
+            if isinstance(d_en, dict):
+                if not en_name:
+                    cand = str(d_en.get("title") or d_en.get("name") or "").strip()
+                    if cand and not has_cjk(cand):
+                        en_name = cand
+                if not imdb_id:
+                    ext2 = d_en.get("external_ids") or {}
+                    m_im2 = re.search(r"(tt\d{6,9})", str(ext2.get("imdb_id") or ""), re.I)
+                    if m_im2:
+                        imdb_id = m_im2.group(1).lower()
+    except Exception:          # noqa: BLE001
+        pass
+
+    resolved = {"zh": zh_name, "en": en_name, "ja": ja_name, "imdb_id": imdb_id, "tmdb_id": tid, "kind": mt}
+    lanes_extra = []
+    if en_name and len(re.sub(r"[^0-9A-Za-z]", "", en_name)) >= 3:
+        lanes_extra.append(("en", en_name))
+    if ja_name and ja_name != en_name and ja_name != zh_name and len(ja_name) >= 2:
+        lanes_extra.append(("ja", ja_name))
+    # 只有拿到有效结果（至少有 imdb_id 或中文名）才缓存，避免网络偶发失败被缓存 10 分钟
+    if imdb_id or zh_name:
+        with _TMDB_ID_RESOLVE_LOCK:
+            _TMDB_ID_RESOLVE_CACHE[ckey] = (time.time(), resolved, list(lanes_extra), imdb_id)
+            if len(_TMDB_ID_RESOLVE_CACHE) > 256:
+                _TMDB_ID_RESOLVE_CACHE.clear()
+    return resolved, lanes_extra, imdb_id
+
+
+def search_stream(q, only=None, cancel=None, tmdb_id=None, kind=None):
     """逐源并行检索，谁先返回就把谁的结果推给前端。
 
     `cancel`：一个 `threading.Event`。前端断开（关标签、换关键词）时由
@@ -6178,10 +7748,11 @@ def search_stream(q, only=None, cancel=None):
       done    —— 全部结束
     """
     t0 = time.time()
-    # 「海贼王 500」「海贼王 1000-1020」这种输入：站点不做集号定位，所以自己拆成
-    # 剧名 + 区间，用剧名搜全量、再按集号求交集（覆盖该区间的合集包也算）。
-    q_title, want_rng = split_ep_query(q)
-    q_search = q_title if want_rng else q
+    # 「凡人修仙传 180-202 4K HDR」：先剥离独立画质/属性偏好词（避免把 4K 当死词漏搜 2160p），
+    # 再拆出剧名 + 集号区间，用剧名搜全量、再按集号与规格偏好精准匹配。
+    q_nospec, want_tags = split_query_specs(q)
+    q_title, want_rng = split_ep_query(q_nospec)
+    q_search = q_title if want_rng else q_nospec
     idxs = _search_lanes(only)
     # Prowlarr 是否可用，单独记一份：馒头能连通不代表公开站能连通，
     # 公开站全挂时仍然要跑 dmhy 直连兜底。
@@ -6196,15 +7767,29 @@ def search_stream(q, only=None, cancel=None):
         yield {"type": "done", "count": 0, "strong": 0, "elapsed": 0}
         return
 
+    # 若前端从发现页详情卡传入精确 tmdb_id，直接按 ID 解析出精确 imdb_id 与多语译名，
+    # 不再靠片名模糊猜测（避免同名异片/真人版串扰、漏搜英文/别名种子）。
+    exact_tmdb = str(tmdb_id).strip() if (tmdb_id and str(tmdb_id).strip().isdigit()) else ""
+    exact_imdb = ""
+    init_aliases = []
     meta_fut = None
-    if has_cjk(q_search):
+    if exact_tmdb:
+        res_id, lanes_id, exact_imdb = _resolve_by_tmdb_id(exact_tmdb, kind or "movie")
+        if res_id:
+            for _ak in ("zh", "en", "ja"):
+                _av = str(res_id.get(_ak) or "").strip()
+                if _av and _av not in init_aliases:
+                    init_aliases.append(_av)
+            meta_fut = _STREAM_META_POOL.submit(lambda r=res_id, l=lanes_id: (r, l))
+    elif has_cjk(q_search):
         meta_fut = _STREAM_META_POOL.submit(_resolve_for_stream, q_search)
 
     yield {"type": "meta", "query": q, "resolved": None,
            # want_ep 只为兼容旧前端（单集时给集号）；want_eps 是权威的 [起, 止]
            "want_ep": (want_rng[0] if want_rng and want_rng[0] == want_rng[1] else None),
            "want_eps": list(want_rng) if want_rng else None,
-           "q_title": q_title if want_rng else q,
+           "want_tags": want_tags,
+           "q_title": q_title if want_rng else q_nospec,
            "sources": [i["name"] for i in idxs],
            "lanes": [{"lane": "zh", "term": q_search}]}
 
@@ -6217,7 +7802,7 @@ def search_stream(q, only=None, cancel=None):
     # 别名打分：TMDB 解析出的中/英/日片名。馒头上架的是国际版命名
     # （「星际穿越」→ Interstellar 2014 …），用中文关键词算相似度恒为 0，
     # 整批会被压到列表末尾；拿到解析结果后用其它译名再算一次。
-    ctx = {"alias": []}
+    ctx = {"alias": list(init_aliases)}
     collected = []       # 累积所有去重后的结果，供收尾时预热识别缓存
 
     def harvest(rows, lane, term):
@@ -6230,6 +7815,31 @@ def search_stream(q, only=None, cancel=None):
                 or ("t:" + r["title"].lower())
             if key in seen["keys"]:
                 continue
+            # 若调用方指定了精确 tmdb_id → imdb_id，优先按精确 ID 剔除同名异片/无关影片
+            row_tmdb = str(r.get("tmdb_id") or "").strip()
+            if exact_tmdb and row_tmdb and row_tmdb != exact_tmdb:
+                continue
+            row_imdb_m = re.search(r"(tt\d{6,9})", str(r.get("imdb") or ""), re.I)
+            row_imdb = row_imdb_m.group(1).lower() if row_imdb_m else ""
+            if exact_imdb and row_imdb and row_imdb != exact_imdb:
+                continue
+            id_matched = bool(
+                (exact_imdb and row_imdb == exact_imdb)
+                or (exact_tmdb and row_tmdb == exact_tmdb)
+            )
+            # 先算标题匹配度（结合中/英/日译名），用于精确 tmdb_id 模式下的无关行拦截
+            # （例如搜「复仇者联盟5」时 YTS 剥离中文只搜「5」返回 Toy Story 5 且未带 ID，
+            #  若不拦截就会污染智能挑种 Top 5）
+            s = match_score(term, r.get("title"))
+            if ctx["alias"]:
+                alt = max(match_score(a, r.get("title")) for a in ctx["alias"])
+                if str(r.get("source") or "").startswith("馒头") or exact_tmdb:
+                    s = max(s, alt * 0.96)
+            if exact_tmdb and not id_matched:
+                cand_names = [term] + [a for a in ctx["alias"] if a != term]
+                best_rel = max((match_score(a, r.get("title")) for a in cand_names if a), default=0.0)
+                if best_rel < 0.45:
+                    continue
             # 定向搜集：明确是区间外的集直接丢（不然搜「海贼王 1000-1020」会把
             # 1179 集一起端上来）；认不出集号的留着 —— 可能是没标集号的整季包，
             # 前端按集数排序时它会排在最后，不碍事。
@@ -6243,11 +7853,9 @@ def search_stream(q, only=None, cancel=None):
                 if hit:
                     which_ep["found"].update(range(hit[0], hit[1] + 1))
             seen["keys"].add(key)
-            s = match_score(term, r.get("title"))
-            if s < STRONG_SCORE and str(r.get("source") or "").startswith("馒头") and ctx["alias"]:
-                alt = max(match_score(a, r.get("title")) for a in ctx["alias"])
-                s = max(s, alt * 0.96)     # 略微降权，原词命中仍排在前面
-            if lane in ("en", "ja"):
+            if id_matched:
+                s = max(s, 0.98)           # IMDb/TMDB 精确一致：无视中英文译名差异直接置顶
+            if lane in ("en", "ja") and not id_matched:
                 s *= 0.94
             r["score"] = round(s, 4)
             if r["score"] >= STRONG_SCORE:
@@ -6280,6 +7888,15 @@ def search_stream(q, only=None, cancel=None):
             if idx.get("id") == "mteam":
                 # 馒头的失败原因（密钥失效 / 限速 / 站点维护）只体现在 HTTP 层，
                 # 状态位只能给出 error/timeout，所以原因打到日志里备查。
+                if exact_imdb:
+                    mt_q_imdb = str(want_rng[0]) if (deep and exact) else ""
+                    mt_alt_imdb = "" if (deep and exact) else None
+                    return search_mteam(mt_q_imdb, per, mode="normal",
+                                        pages=pg,
+                                        want_rng=want_rng if deep else None,
+                                        stats=which_ep["pg"] if deep else None,
+                                        alt_query=mt_alt_imdb,
+                                        imdb=exact_imdb), None
                 return search_mteam(mt_term, per, mode="normal",
                                     pages=pg,
                                     want_rng=want_rng if deep else None,
@@ -7165,6 +8782,48 @@ class QB:
         ih = d.get("infohash_v1") or d.get("hash") or ""
         return name, files, ih
 
+    _SUBNAMES_CACHE = {}  # hash -> (ts, list[str])
+
+    @classmethod
+    def _qb_job_sub_names(cls, h_hex, content_path, save_path):
+        """缓存种子根目录下的前若干子目录名（如 ['水果派270-279']），供搜片页精准匹配合集包。"""
+        key = str(h_hex or "").strip().lower()
+        if not key:
+            return []
+        now = time.time()
+        hit = cls._SUBNAMES_CACHE.get(key)
+        if hit and now - hit[0] < 600.0:
+            return hit[1]
+        subs = []
+        root = content_path if (content_path and os.path.isdir(content_path)) else save_path
+        if root and os.path.isdir(root):
+            try:
+                for nm in sorted(os.listdir(root)):
+                    if nm.startswith("."):
+                        continue
+                    p = os.path.join(root, nm)
+                    if os.path.isdir(p):
+                        subs.append(nm)
+                        if len(subs) < 8:
+                            # 向下再看一层（处理 /vault/<hash>/水果派/水果派270-279/ 这种两层结构）
+                            try:
+                                for sub2 in sorted(os.listdir(p)):
+                                    if not sub2.startswith(".") and os.path.isdir(os.path.join(p, sub2)):
+                                        subs.append(sub2)
+                                        if len(subs) >= 12:
+                                            break
+                            except OSError:
+                                pass
+                    if len(subs) >= 12:
+                        break
+            except OSError:
+                pass
+        uniq = list(dict.fromkeys(subs))[:12]
+        if len(cls._SUBNAMES_CACHE) > 500:
+            cls._SUBNAMES_CACHE.clear()
+        cls._SUBNAMES_CACHE[key] = (now, uniq)
+        return uniq
+
     def jobs(self):
         raw = self.call("/api/v2/torrents/info?sort=added_on&reverse=true")
         try:
@@ -7189,10 +8848,13 @@ class QB:
             # （日番 / 国漫 / 华语电影 / Album …）。qB 的 category 字段在外部下载时
             # 可能是空的（它的下载器配置关了自动分类），所以以 save_path 反查为主。
             cat_key = organizer.cat_of_path(save_path) or (t.get("category") or "")
+            h_hex = t.get("hash", "")
+            cp_str = t.get("content_path", "")
+            sz_raw = int(t.get("size") or t.get("total_size") or 0)
             out.append({
-                "hash": t.get("hash", ""),
+                "hash": h_hex,
                 "name": t.get("name", ""),
-                "content_path": t.get("content_path", ""),
+                "content_path": cp_str,
                 "source": src,
                 "category": t.get("category") or "",
                 "cat_key": cat_key,
@@ -7203,7 +8865,9 @@ class QB:
                 "paused": t.get("state", "") in ("pausedDL", "pausedUP",
                                                  "stoppedDL", "stoppedUP"),
                 "progress": round((t.get("progress") or 0) * 100, 1),
-                "size": human_size(t.get("size") or 0),
+                "size": human_size(sz_raw),
+                "size_bytes": sz_raw,
+                "sub_names": self._qb_job_sub_names(h_hex, cp_str, save_path),
                 "dlspeed": human_size(t.get("dlspeed") or 0) + "/s",
                 "seeders": t.get("num_seeds") or 0,
                 "eta": t.get("eta"),
@@ -7806,6 +9470,12 @@ _JOBS_LOCK = threading.Lock()
 def jobs_invalidate():
     with _JOBS_LOCK:
         _JOBS_CACHE["data"] = None
+    with _SUB_QB_LOCK:
+        _SUB_QB_CACHE["ts"] = 0.0
+    _sub_qb_refresh_async()
+    with _SUB_LOCAL_LOCK:
+        _SUB_LOCAL_CACHE["ts"] = 0.0
+    _sub_local_refresh_async()
 
 
 def jobs_payload():
@@ -7842,15 +9512,50 @@ def jobs_payload():
         h = (j.get("hash") or "").lower()
         name = j.get("name") or ""
         cp = os.path.basename(j.get("content_path") or "")
-        if h in org or name in blocked or cp in blocked:
-            if (j.get("raw_state") or "") in QB_UPLOAD_STATES:
+        is_upload = (j.get("raw_state") or "") in QB_UPLOAD_STATES
+        known = h in org or name in blocked or cp in blocked
+        if known:
+            if is_upload:
+                # 已入库 且 做种中 → 隐藏（只是挂着做种，不是真正在下载）
                 continue
             j["topup"] = True
             j["src"] = org.get(h) or cp or name
             j.update(_topup_stat(h))
+        elif is_upload:
+            # 未入库 但 100% 完成且做种中 → 也隐藏。用户手动在 qB 添加的种子
+            # 下完后就是 stalledUP/uploading，永远挂在「下载与传输中」没有
+            # 意义——它们不会被入库，也没有进度变化要追踪。
+            continue
         out.append(j)
-    # 截断放在过滤之后：否则一堆已完成/做种中的会把真正在下的挤出去
-    data = out[:30]
+    # 排序：真正正在下载中的任务永远置顶（按下载速度/进度），其次排队中、其次暂停/其他；
+    # 上限从 30 提到 200，避免批量推送超过 30 个时把正在高速下载的老任务截断藏掉。
+    _ACTIVE_DL = {"downloading", "forcedDL", "metaDL", "checkingDL", "allocating", "moving"}
+    _QUEUED_DL = {"queuedDL", "stalledDL"}
+    def _parse_spd(val):
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val or "").strip().upper()
+        m = re.match(r"^([\d.]+)\s*([KMG]?B)/S$", s)
+        if not m:
+            return 0.0
+        num = float(m.group(1))
+        unit = m.group(2)
+        mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}.get(unit, 1)
+        return num * mult
+    def _job_rank(j):
+        st = j.get("raw_state") or ""
+        spd = _parse_spd(j.get("dlspeed"))
+        try:
+            prog = float(j.get("progress") or 0)
+        except (TypeError, ValueError):
+            prog = 0.0
+        if st in _ACTIVE_DL or spd > 0:
+            return (0, -spd, -prog)
+        if st in _QUEUED_DL:
+            return (1, -prog, 0.0)
+        return (2, -prog, 0.0)
+    out.sort(key=_job_rank)
+    data = out[:200]
     _JOBS_TOTAL["n"] = len(out)
     with _JOBS_LOCK:
         _JOBS_CACHE["data"] = data
@@ -8176,6 +9881,304 @@ class _JobResponder:
         _job_finish(self.jid, None, f"{type(exc).__name__}: {exc}")
 
 
+_SUB_VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv"}
+
+
+def _record_video_files(rec):
+    """从一条入库记录里挑出视频文件路径（字幕搜索只对这些跑）。"""
+    if not isinstance(rec, dict):
+        return []
+    out = []
+    for f in (rec.get("files") or []):
+        if not isinstance(f, dict):
+            continue
+        to = str(f.get("to") or "").strip()
+        if to and os.path.splitext(to)[1].lower() in _SUB_VIDEO_EXT:
+            out.append(to)
+    if not out:
+        tgt = str(rec.get("target") or "").strip()
+        if tgt and os.path.splitext(tgt)[1].lower() in _SUB_VIDEO_EXT:
+            out = [tgt]
+    return out
+
+
+_SUB_JF_CACHE = {"items": None, "ts": 0.0}
+_SUB_STATUS_CACHE = {}   # key -> (ts, resp_dict)
+_SUB_STATUS_LOCK = threading.Lock()
+_SUB_STATUS_TTL = 600.0  # 10 分钟记录级字幕汇总缓存（操作变更时主动清空）
+
+
+def _sub_status_cache_clear(src=None):
+    with _SUB_STATUS_LOCK:
+        if src is None:
+            _SUB_STATUS_CACHE.clear()
+        else:
+            for k in [k for k in _SUB_STATUS_CACHE if k[0] == src]:
+                _SUB_STATUS_CACHE.pop(k, None)
+
+
+def _sub_jf_cache_clear():
+    _SUB_JF_CACHE["items"] = None
+    _SUB_JF_CACHE["ts"] = 0.0
+    _sub_status_cache_clear()
+
+
+def _sub_jf_items(force=False):
+    """带缓存的 Jellyfin 条目列表（含 MediaStreams，用于判断内嵌中字）。
+
+    jf.items() 每次都会拉全量 Movie+Episode，弹层里多条入库源逐条查询会 N 次
+    重复拉取；这里 60 秒缓存一次，弹层内多条入库源共用一个快照。
+    """
+    import subtitle_fetch as _sf
+    now = time.time()
+    if not force and _SUB_JF_CACHE["items"] is not None and now - _SUB_JF_CACHE["ts"] < 60:
+        return _SUB_JF_CACHE["items"]
+    items = []
+    try:
+        items = _sf.Jellyfin(organizer.JF_URL, organizer.JF_KEY).items()
+    except Exception:
+        pass
+    _SUB_JF_CACHE["items"] = items
+    _SUB_JF_CACHE["ts"] = now
+    return items
+
+
+def _subtitle_status(files, nocache=False, rec=None):
+    """统计一条入库记录下所有视频文件的中文字幕状态（外挂 + ffprobe/Jellyfin 内嵌），带记录级内存缓存。"""
+    cache_key = None
+    if not nocache and rec and files:
+        cache_key = (str(rec.get("src") or ""), len(files), str(files[0]), str(files[-1]))
+        with _SUB_STATUS_LOCK:
+            hit = _SUB_STATUS_CACHE.get(cache_key)
+            if hit and time.time() - hit[0] < _SUB_STATUS_TTL:
+                return dict(hit[1])
+    import subtitle_fetch as _sf
+    from pathlib import Path
+
+    has_creds = bool(_sf.has_credentials())
+    jf_conf = bool(organizer.JF_URL and organizer.JF_KEY)
+
+    # BDMV：入库记录里是一堆 BDMV/STREAM/*.m2ts，但 Jellyfin 把它当**一部**电影，
+    # 外挂字幕在电影目录里（`X/X.zh.srt`）。先归并成电影目录再统计，否则文件夹级
+    # 字幕永远检测不到、Jellyfin 条目也匹配不上（目录 vs .m2ts）。
+    _units = {}
+    for _f in files:
+        _u = _sf.movie_unit(Path(_f))
+        _units[_sf.norm_path(_u)] = _u
+    files = list(_units.values())
+
+    total = len(files)
+    sidecar_count = 0
+    embedded_count = 0
+    zh_count = 0
+    probed_count = 0
+    jf_matched = 0
+    sidecar_files = []
+    used_ffprobe = False
+    used_jf = False
+    has_zh_audio_any = False
+    need_jf = []
+    missing_eps = []
+
+    def _ep_short_label(p_obj):
+        stem = p_obj.stem if hasattr(p_obj, "stem") else os.path.splitext(os.path.basename(str(p_obj)))[0]
+        m = re.search(r"S(\d{1,2})E(\d{1,3})", stem, re.I)
+        if m:
+            return f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}"
+        return stem[-24:] if len(stem) > 24 else stem
+
+    can_ffprobe = _sf.ffprobe_available()
+    for _p in files:
+        _is_bdmv = (_p / "BDMV").is_dir()
+        _sc = _sf.sidecar_zh(_p, is_bdmv=_is_bdmv)
+        if _sc:
+            sidecar_count += 1
+            zh_count += 1
+            probed_count += 1
+            if len(sidecar_files) < 5:
+                sidecar_files.append(str(_sc))
+            continue
+        if can_ffprobe and _p.is_file():
+            pr = _sf.probe_subtitle_streams(_p)
+            if pr.get("ok"):
+                used_ffprobe = True
+                probed_count += 1
+                if pr.get("has_zh_audio"):
+                    has_zh_audio_any = True
+                if pr.get("has_zh"):
+                    embedded_count += 1
+                    zh_count += 1
+                else:
+                    missing_eps.append(_ep_short_label(_p))
+                continue
+        need_jf.append((_sf.norm_path(_p), _p))
+
+    if need_jf and jf_conf:
+        want_map = {k: p_obj for k, p_obj in need_jf}
+        matched_keys = set()
+        for _item in _sub_jf_items(force=nocache):
+            _lp = _sf.jf_to_local(_item.get("Path") or "")
+            if not _lp:
+                continue
+            key = _sf.norm_path(_lp)
+            if key not in want_map or key in matched_keys:
+                continue
+            matched_keys.add(key)
+            jf_matched += 1
+            used_jf = True
+            if _sf.jf_item_probed(_item):
+                probed_count += 1
+            if _sf.embedded_zh(_item):
+                embedded_count += 1
+                zh_count += 1
+            else:
+                missing_eps.append(_ep_short_label(want_map[key]))
+            if len(matched_keys) >= len(want_map):
+                break
+
+    if total == 0:
+        state = "no_files"
+    elif zh_count >= total:
+        state = "has_zh"
+    elif zh_count > 0:
+        state = "partial_zh"
+    elif probed_count >= total:
+        state = "no_zh"
+    else:
+        state = "pending_scan"
+
+    if used_ffprobe and used_jf:
+        probe_source = "mixed"
+    elif used_ffprobe:
+        probe_source = "ffprobe"
+    else:
+        probe_source = "jellyfin"
+
+    native_zh = _sf.is_native_zh_or_hardsub(
+        cat=(rec or {}).get("category") or "",
+        src=(rec or {}).get("src") or "",
+        probe_res={"has_zh_audio": has_zh_audio_any},
+    )
+
+    res_obj = {
+        "ok": True,
+        "has_creds": has_creds,
+        "sidecar_zh": sidecar_count > 0,
+        "embedded_zh": embedded_count > 0,
+        "has_zh": zh_count > 0,
+        "state": state,
+        "files": total,
+        "zh_files": zh_count,
+        "probed_files": probed_count,
+        "probe_source": probe_source,
+        "sidecar_files": sidecar_files,
+        "native_zh": native_zh,
+        "missing_eps": missing_eps[:20],
+        "missing_count": len(missing_eps),
+        "jf_configured": jf_conf,
+        "jf_matched": jf_matched,
+    }
+    if cache_key is not None:
+        with _SUB_STATUS_LOCK:
+            if len(_SUB_STATUS_CACHE) > 300:
+                _SUB_STATUS_CACHE.clear()
+            _SUB_STATUS_CACHE[cache_key] = (time.time(), res_obj)
+    return res_obj
+
+
+def _subtitle_refresh(files):
+    """清掉本地/Jellyfin 缓存并按需触发 Jellyfin 刷新（条目级 + 未索引全库级）。"""
+    import subtitle_fetch as _sf
+
+    _sub_jf_cache_clear()
+    _sf.invalidate_probe_cache(files)
+    jf_conf = bool(organizer.JF_URL and organizer.JF_KEY)
+    if not jf_conf and not _sf.ffprobe_available():
+        return {"ok": False, "error": "未配置 Jellyfin 且本地无 ffprobe"}
+
+    refreshed_items = 0
+    library_refresh = False
+    if jf_conf and files:
+        want = {_sf.norm_path(_sf.movie_unit(_f)) for _f in files}
+        matched_keys = set()
+        item_ids = []
+        for _item in _sub_jf_items(force=True):
+            _lp = _sf.jf_to_local(_item.get("Path") or "")
+            if not _lp:
+                continue
+            key = _sf.norm_path(_lp)
+            if key in want and key not in matched_keys:
+                matched_keys.add(key)
+                iid = _item.get("Id")
+                if iid:
+                    item_ids.append(str(iid))
+        for iid in item_ids[:20]:
+            r = organizer.jf_refresh_item(iid, wait=0.0)
+            if r.get("ok"):
+                refreshed_items += 1
+        if len(matched_keys) < len(want):
+            library_refresh = bool(organizer.notify_jellyfin(force=True))
+
+    if refreshed_items or library_refresh:
+        msg = "已触发 Jellyfin 扫描，请稍候数秒查看最新状态"
+    elif _sf.ffprobe_available():
+        msg = "已清除本地探测缓存，正在重新检查"
+    else:
+        return {"ok": False, "error": "通知 Jellyfin 刷新失败，请检查 Jellyfin 连接"}
+    return {
+        "ok": True,
+        "refreshed_items": refreshed_items,
+        "library_refresh": library_refresh,
+        "msg": msg,
+    }
+
+
+def _subtitle_search_job(responder, files):
+    """「搜索字幕」后台任务体：优先免 Key 射手/Stremio，已配 OpenSubtitles Key 时协同补全。"""
+    try:
+        import subtitle_fetch as sf
+        ok = 0
+        fail = 0
+        pending = []
+        if sf.has_credentials():
+            responder._progress("正在多源搜索中文字幕（OpenSubtitles + 免 Key 源）…")
+            res = sf.run(paths=files, wait_seconds=0,
+                         jf_base=organizer.JF_URL, jf_token=organizer.JF_KEY)
+            ok = int((res or {}).get("ok") or 0)
+            fail = int((res or {}).get("fail") or 0)
+            pending = (res or {}).get("pending") or []
+            if fail > 0 or pending:
+                kr = sf.auto_fill_keyless(files, jf_base=organizer.JF_URL, jf_token=organizer.JF_KEY)
+                ok += int(kr.get("ok") or 0)
+                if kr.get("ok"):
+                    fail = max(0, fail - int(kr.get("ok") or 0))
+        else:
+            responder._progress("正在免 Key 源（射手 Hash / Stremio 公共源）搜索中文字幕…")
+            kr = sf.auto_fill_keyless(files, jf_base=organizer.JF_URL, jf_token=organizer.JF_KEY)
+            ok = int(kr.get("ok") or 0)
+            fail = int(kr.get("fail") or 0)
+
+        if ok:
+            _sub_jf_cache_clear()
+            threading.Thread(
+                target=lambda: organizer.notify_jellyfin(force=True),
+                daemon=True,
+            ).start()
+            extra = ("（另有 %d 个未索引）" % len(pending)) if pending else ""
+            responder._json({"ok": True, "msg": "已补上 %d 个中文字幕%s" % (ok, extra)})
+        elif pending:
+            responder._json({"ok": False,
+                             "msg": "Jellyfin 还没索引到这些文件，稍后再试（%d 个未索引）"
+                                    % len(pending)})
+        elif fail:
+            responder._json({"ok": False,
+                             "msg": "未匹配到合适的中文字幕（%d 个文件未成功，可尝试手动输入英文片名搜索）" % fail})
+        else:
+            responder._json({"ok": True, "msg": "这些文件已有中文字幕，无需再补"})
+    except Exception as exc:  # noqa: BLE001
+        responder._err(exc)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "FindHelper/1.0"
 
@@ -8414,6 +10417,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[find-helper] 删除事件清账本失败：{type(_exc).__name__}: {_exc}")
         paths_changed()      # 文件已删，别让「库内」再挂 20 秒
         jf_forget()               # 条目没了，缓存的 itemId 是死链
+        _adult_movies_cache_invalidate()  # 删成人片后立即失效 90s SWR 缓存，防止误报已存在
         _del = res.get("deleted") or []
         _failed = res.get("failed") or []
         # ★ 一条都没删掉时不能报 ok:true（第 9 轮评审）：原来只要 delete_entries
@@ -8610,18 +10614,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self):
         self._send(405, '{"ok": false, "error": "不支持的请求方法"}',
-                   extra={"Allow": "GET, POST, HEAD, DELETE"})
+                   extra={"Allow": "GET, POST, PATCH, HEAD, DELETE"})
 
     # 其它方法统一 405（默认实现会落到 501 + 一页带版本号的 HTML）。
     # ★ 2026-11-19 测试发现 PROPFIND 走的是默认 501：`BaseHTTPRequestHandler` 只
     #   有已定义的方法才进 do_*，其余落到 501。而 501 会被某些扫描器读成「服务器
     #   连这个方法都不认识」，和 405 的语义也不一样（TESTPLAN SEC-06 要求 405）。
-    do_PUT = do_PATCH = do_OPTIONS = do_TRACE = _method_not_allowed
+    do_PUT = do_OPTIONS = do_TRACE = _method_not_allowed
     do_PROPFIND = do_PROPPATCH = do_MKCOL = do_COPY = do_MOVE = _method_not_allowed
     do_LOCK = do_UNLOCK = do_CONNECT = do_REPORT = do_MKCALENDAR = _method_not_allowed
 
+    def do_PATCH(self):
+        if not self._guard():
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/subs/"):
+            sub_id = urllib.parse.unquote(parsed.path[len("/api/subs/"):]).strip("/")
+            if not sub_id or "/" in sub_id:
+                self._json({"ok": False, "error": "订阅 ID 非法"}, 400)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                self._json({"ok": False, "error": "Content-Length 非法"}, 400)
+                return
+            raw = self._read_body(max(0, min(length, 1 << 20)))
+            if raw is None:
+                return
+            try:
+                payload = json.loads((raw or b"{}").decode("utf-8") or "{}")
+            except ValueError:
+                payload = {}
+            out, code = subscribe.update_sub(sub_id, payload)
+            self._json(out, code)
+            return
+        self._method_not_allowed()
+
     def do_DELETE(self):
-        """只有播放会话支持 DELETE（P2）：DELETE /api/sessions/<sid>。
+        """支持播放会话 DELETE /api/sessions/<sid> 与订阅 DELETE /api/subs/<id>。
         其它路径回 405，别让默认实现吐 501 + HTML。"""
         if not self._guard():
             return
@@ -8629,6 +10659,14 @@ class Handler(BaseHTTPRequestHandler):
         if is_stream_path(parsed.path):
             self._t0 = time.time()
             self._proxy_stream()
+            return
+        if parsed.path.startswith("/api/subs/"):
+            sub_id = urllib.parse.unquote(parsed.path[len("/api/subs/"):]).strip("/")
+            if not sub_id or "/" in sub_id:
+                self._json({"ok": False, "error": "订阅 ID 非法"}, 400)
+                return
+            out, code = subscribe.delete_sub(sub_id)
+            self._json(out, code)
             return
         self._method_not_allowed()
 
@@ -8660,8 +10698,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if self.command in ("GET", "HEAD") and _play_ticket_ok(path, urllib.parse.parse_qs(parsed.query)):
             return True
-        # CSRF：Cookie 鉴权时，跨站发起的 POST 一律拒绝（SameSite=Lax 之外的第二道闸）
-        if self.command == "POST":
+        # CSRF：Cookie 鉴权时，跨站发起的写请求一律拒绝（SameSite=Lax 之外的第二道闸）
+        if self.command in ("POST", "PATCH", "DELETE"):
             origin = (self.headers.get("Origin") or "").strip()
             host = (self.headers.get("Host") or "").strip()
             if origin and host:
@@ -8787,7 +10825,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:    # noqa: BLE001
                 pass
 
-    def _stream_search(self, q, only=None):
+    def _stream_search(self, q, only=None, tmdb_id=None, kind=None):
         """SSE：逐源推进搜索结果。前端用 EventSource 接收，done 事件后自行关闭。
 
         `only` = 用户勾选的源 id 列表；None 表示全选。
@@ -8806,7 +10844,7 @@ class Handler(BaseHTTPRequestHandler):
         # 断开时置位：让 search_stream 别再开下一路（扩展词 lane / dmhy 兜底），
         # 也别让请求线程吊在这儿等那些已经发出去的请求跑完。
         cancel = threading.Event()
-        gen = search_stream(q, only, cancel=cancel)
+        gen = search_stream(q, only, cancel=cancel, tmdb_id=tmdb_id, kind=kind)
         try:
             for ev in gen:
                 send(ev)
@@ -9104,16 +11142,24 @@ class Handler(BaseHTTPRequestHandler):
             host, _hp = _split_host(raw_host)
             lan_jf = ("http://%s:%d" % (host, HOST_PORT_JELLYFIN)) if host else ""
             lan_qb = ("http://%s:%d" % (host, HOST_PORT_QB)) if host else ""
-            # 外网落点：显式配置优先；没配就按「进哪个域名就换最左一段」派生
-            #   （finder.example.com → jellyfin.example.com），换域名不用改 .env。
+            # 规则：
+            #   - 系统设置里填了自定义地址（非空）→ 局域网与外网均立即使用该地址；
+            #   - 清空留空 → 局域网默认同源 http://<当前IP>:<port>；
+            #     外网优先按域名派生，若访客是以「公网 IP + 端口」直接访问，则同样尝试 http://<公网IP>:<Jellyfin端口>。
             proto = _forwarded_proto(self)
-            pub_jf = JELLYFIN_PUBLIC_URL or public_from_host(raw_host, proto)
-            pub_qb = QB_PUBLIC_URL or public_from_host(raw_host, proto, LINK_SWAP_QB)
+            custom_jf = (JELLYFIN_PUBLIC_URL or "").strip().rstrip("/")
+            custom_qb = (QB_PUBLIC_URL or "").strip().rstrip("/")
+            ip_jf = ""
+            if host and _is_ip_literal(host):
+                host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+                ip_jf = "http://%s:%d" % (host_fmt, HOST_PORT_JELLYFIN)
+            pub_jf = custom_jf or public_from_host(raw_host, proto) or ip_jf
+            pub_qb = custom_qb or public_from_host(raw_host, proto, LINK_SWAP_QB)
             self._json({"jellyfin": HOST_PORT_JELLYFIN,
                         "qbittorrent": HOST_PORT_QB,
                         "streamer": HOST_PORT_STREAMER,
-                        "jellyfin_url": (pub_jf if pub else lan_jf),
-                        "qb_url": (pub_qb if pub else lan_qb),
+                        "jellyfin_url": (custom_jf or (pub_jf if pub else lan_jf)),
+                        "qb_url": (custom_qb or (pub_qb if pub else lan_qb)),
                         "scope_src": client_scope_detail(self)[1],
                         "stream_same": STREAM_VIA_FINDER,
                         "scope": scope, "ip": client_ip(self),
@@ -9126,6 +11172,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"v": int(st.st_mtime), "size": st.st_size})
             except OSError:
                 self._json({"v": 0, "size": 0})
+            return
+
+        if path == "/api/qb/prefs":
+            try:
+                raw_p = QB_CLIENT.call("/api/v2/app/preferences")
+                prefs = json.loads(raw_p or "{}") if raw_p else {}
+                raw_m = (QB_CLIENT.call("/api/v2/transfer/speedLimitsMode") or "0").strip()
+                def _to_mb(b):
+                    v = int(b or 0)
+                    return round(v / 1048576.0, 2) if v > 0 else 0
+                self._json({
+                    "ok": True,
+                    "prefs": {
+                        "dl_limit_mbps": _to_mb(prefs.get("dl_limit")),
+                        "up_limit_mbps": _to_mb(prefs.get("up_limit")),
+                        "alt_dl_limit_mbps": _to_mb(prefs.get("alt_dl_limit")),
+                        "alt_up_limit_mbps": _to_mb(prefs.get("alt_up_limit")),
+                        "alt_speed_on": raw_m == "1",
+                        "queueing_enabled": bool(prefs.get("queueing_enabled", True)),
+                        "max_active_downloads": int(prefs.get("max_active_downloads") or 0),
+                        "max_active_uploads": int(prefs.get("max_active_uploads") or 0),
+                        "max_active_torrents": int(prefs.get("max_active_torrents") or 0),
+                        "max_connec": int(prefs.get("max_connec") or 0),
+                        "max_connec_per_torrent": int(prefs.get("max_connec_per_torrent") or 0),
+                        "dht": bool(prefs.get("dht", False)),
+                        "pex": bool(prefs.get("pex", False)),
+                        "lsd": bool(prefs.get("lsd", False)),
+                        "incomplete_files_ext": bool(prefs.get("incomplete_files_ext", False)),
+                    },
+                })
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": f"读取 qB 配置失败：{type(exc).__name__}: {exc}"}, 502)
             return
 
         if path == "/api/settings":
@@ -9176,6 +11254,48 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/prowlarr_status":
             self._json(prowlarr_guard.status())
             return
+
+        if path == "/api/subs":
+            self._json(subscribe.list_subs())
+            return
+
+        if path == "/api/subs/status":
+            self._json({"ok": True, **subscribe.get_status_summary()})
+            return
+
+        if path == "/api/subs/local":
+            tid = (qs.get("tmdb_id") or [""])[0].strip()
+            k = (qs.get("type") or qs.get("kind") or ["tv"])[0].strip()
+            sn_raw = (qs.get("season") or [""])[0].strip()
+            t_str = (qs.get("title") or [""])[0].strip()
+            sn = None
+            if sn_raw:
+                try:
+                    sv = int(sn_raw)
+                    sn = sv if sv > 0 else None
+                except ValueError:
+                    sn = None
+            self._json(subscribe.query_local_owned(tmdb_id=tid or None, kind=k, season=sn, title=t_str))
+            return
+
+        if path.startswith("/api/subs/"):
+            rest = path[len("/api/subs/"):].strip("/")
+            parts = [urllib.parse.unquote(p) for p in rest.split("/") if p]
+            if len(parts) == 2 and parts[1] == "log":
+                try:
+                    lim = int((qs.get("limit") or ["80"])[0] or 80)
+                except ValueError:
+                    lim = 80
+                out, code = subscribe.get_logs(parts[0], limit=lim)
+                self._json(out, code)
+                return
+            if len(parts) == 1:
+                sub = subscribe.get_sub(parts[0])
+                if not sub:
+                    self._json({"ok": False, "error": "订阅不存在"}, 404)
+                else:
+                    self._json({"ok": True, "item": sub})
+                return
 
         if path == "/api/meta":
             t = (qs.get("t") or [""])[0].strip()
@@ -9238,6 +11358,41 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             return
 
+        if path == "/api/tmdb/search":
+            # 手动识别弹窗：按片名搜 TMDB 候选列表（电影/剧集）
+            q_str = (qs.get("q") or [""])[0].strip()
+            k_str = (qs.get("kind") or ["movie"])[0].strip().lower()
+            mt = "tv" if k_str in ("tv", "anime", "series") else "movie"
+            if not q_str:
+                self._json({"ok": True, "items": []})
+                return
+            try:
+                raw_res = organizer._tmdb_search(q_str, "zh-CN", mt) or []
+                if not raw_res:
+                    raw_res = organizer._tmdb_search(q_str, "en-US", mt) or []
+                items = []
+                for it in raw_res[:12]:
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    title = it.get("name") or it.get("title") or ""
+                    orig = it.get("original_name") or it.get("original_title") or ""
+                    d0 = it.get("first_air_date") or it.get("release_date") or ""
+                    poster = it.get("poster_path") or ""
+                    items.append({
+                        "tmdb_id": str(it["id"]),
+                        "kind": mt,
+                        "title": title,
+                        "original": orig if orig != title else "",
+                        "year": d0[:4] if d0 else "",
+                        "poster": f"/api/poster?u={urllib.parse.quote('https://image.tmdb.org/t/p/w185' + poster, safe='')}" if poster else "",
+                        "vote": round(float(it.get("vote_average") or 0), 1),
+                        "overview": (it.get("overview") or "")[:180],
+                    })
+                self._json({"ok": True, "items": items})
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/tmdb/detail":
             # 发现页详情：取一部片子的完整元数据（导演/演员/工作室/时长/横幅背景），
             # 供 Jellyfin 风格详情页。只读 TMDB，不碰入库状态。
@@ -9297,6 +11452,50 @@ class Handler(BaseHTTPRequestHandler):
                 files = ledger.get_file_tracks(rid)
                 self._json({"ok": True, "item": item, "files": files})
             except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
+        if path == "/api/resources/delete-preview":
+            rid = (qs.get("id") or [""])[0].strip()
+            if not rid:
+                self._json({"ok": False, "error": "缺少资源 ID"}, 400)
+                return
+            try:
+                ledger = resource_ledger.get_default_ledger()
+                plan = resource_sync.collect_delete_plan(ledger, rid, organizer_mod=organizer)
+                if not plan:
+                    self._json({"ok": False, "error": "找不到该资源"}, 404)
+                    return
+                item = plan["item"]
+                save_p = str(plan.get("save_path") or "")
+                vault_p = str(plan.get("vault_path") or "")
+                media_files = []
+                media_dirs = set()
+                for mf in (plan.get("media_files") or []):
+                    mp = str(mf.get("container_path") or "")
+                    if mp:
+                        media_dirs.add(to_host_path(os.path.dirname(mp)))
+                        media_files.append({
+                            "path": to_host_path(mp),
+                            "name": mf.get("name") or os.path.basename(mp),
+                            "size": int(mf.get("size") or 0),
+                            "exists": bool(mf.get("exists")),
+                        })
+                self._json({
+                    "ok": True,
+                    "name": item.get("display_name") or item.get("name") or rid,
+                    "qb_exists": bool(int(item.get("qb_exists") or 0)),
+                    "qb_name": item.get("name") or "",
+                    "total_size": int(item.get("total_size") or 0),
+                    "save_path": to_host_path(save_p) if save_p else "",
+                    "save_exists": bool(save_p and os.path.exists(save_p)),
+                    "vault_path": to_host_path(vault_p) if vault_p else "",
+                    "vault_exists": bool(vault_p and os.path.exists(vault_p)),
+                    "media_dirs": sorted(media_dirs)[:20],
+                    "media_count": len(media_files),
+                    "media_files": media_files[:60],
+                })
+            except Exception as exc:  # noqa: BLE001
                 self._err(exc)
             return
 
@@ -9452,6 +11651,38 @@ class Handler(BaseHTTPRequestHandler):
                     data = json.load(fh)
                 if not isinstance(data, dict):
                     data = {}
+                # 实时重算 level：坏扇区按「签收基线」(smart_ack.json) 判定，而不是累计值，
+                # 这样前端点「标记已处理」后不用等下一轮巡检就能当场变绿。
+                ack = {}
+                ack_fp = os.path.join(organizer.STATE_DIR, "smart_ack.json")
+                if os.path.isfile(ack_fp):
+                    try:
+                        with open(ack_fp, "r", encoding="utf-8-sig") as fh2:
+                            ack = json.load(fh2) or {}
+                    except (OSError, ValueError):
+                        ack = {}
+                for d in (data.get("disks") or []):
+                    bus = str(d.get("bus") or "")
+                    crit_t = 75 if bus == "NVMe" else 60
+                    warn_t = 68 if bus == "NVMe" else 55
+                    temp = d.get("temp")
+                    unc = int(d.get("read_err_unc") or 0)
+                    base = 0
+                    ent = ack.get(str(d.get("device_id") or ""))
+                    if isinstance(ent, dict):
+                        base = int(ent.get("acked_unc") or 0)
+                    elif isinstance(ent, (int, float)):
+                        base = int(ent)
+                    if (temp is not None and temp >= crit_t) or str(d.get("health") or "") != "Healthy":
+                        d["level"] = "crit"
+                    elif unc > base:
+                        d["level"] = "alert"
+                    elif temp is not None and temp >= warn_t:
+                        d["level"] = "warn"
+                    elif unc > 0:
+                        d["level"] = "handled"
+                    else:
+                        d["level"] = "ok"
                 data["ok"] = True
                 data["available"] = True
                 self._json(data)
@@ -9579,7 +11810,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "level": level}, 429)
                     return
                 strict_cnt = sum(1 for r in rows if r.get("strict", True))
-                self._json({"rows": rows, "count": len(rows), "strict_count": strict_cnt})
+                self._json({"rows": rows, "count": len(rows), "strict_count": strict_cnt,
+                            "pages": brush.pages_loaded()})
             except MteamThrottled as exc:
                 left, level = mteam_throttle_state()
                 self._json({"rows": [], "error": str(exc),
@@ -9709,8 +11941,145 @@ class Handler(BaseHTTPRequestHandler):
             if not ts:
                 self._json({"error": "缺少 t"}, 400)
                 return
+            want_jav = (qs.get("jav") or ["1"])[0].strip().lower() not in ("0", "false", "no")
             _c = threading.Event()
-            self._ndjson(meta_batch_stream(ts, cancel=_c), cancel=_c)
+            self._ndjson(meta_batch_stream(ts, cancel=_c, jav=want_jav), cancel=_c)
+            return
+
+        if path == "/api/jav/detail":
+            # 番号完整详情（供搜片 / 刷流 / 候选区二次打开弹窗用，命中本地 7 天缓存秒回）
+            raw_code = (qs.get("code") or [""])[0].strip().upper()
+            norm_code = jav_meta.extract_code(raw_code)
+            if not norm_code:
+                self._json({"ok": False, "error": "番号格式不对"}, 400)
+                return
+            try:
+                jm = jav_meta.get_meta(norm_code)
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+                return
+            if not jm or not jm.get("title"):
+                self._json({"ok": False, "error": f"未找到番号 {norm_code}"}, 404)
+                return
+            qcode = urllib.parse.quote(norm_code)
+            samples = [
+                f"/api/jav/sample?code={qcode}&i={i}"
+                for i in range(min(len(jm.get("samples") or []), 12))
+            ]
+            # 顺带核对是否已在 adult/movies 片库中
+            in_lib = False
+            lib_actress = ""
+            lib_rel = ""
+            try:
+                for it in (adult_movies_list().get("items") or []):
+                    if (it.get("code") or "").upper() == norm_code:
+                        in_lib = True
+                        acts0 = it.get("actresses") or []
+                        lib_actress = acts0[0] if acts0 else "未知"
+                        lib_rel = it.get("rel") or ""
+                        break
+            except Exception:
+                pass
+            self._json({
+                "ok": True,
+                "code": norm_code,
+                "title": jm.get("title") or norm_code,
+                "title_full": jm.get("title_full") or "",
+                "date": jm.get("date") or "",
+                "length": jm.get("length") or "",
+                "director": jm.get("director") or "",
+                "maker": jm.get("maker") or "",
+                "label": jm.get("label") or "",
+                "series": jm.get("series") or "",
+                "actresses": jm.get("actresses") or [],
+                "genres": jm.get("genres") or [],
+                "poster_url": f"/api/jav/poster?code={qcode}",
+                "fanart_url": f"/api/jav/fanart?code={qcode}",
+                "samples": samples,
+                "in_lib": in_lib,
+                "lib_actress": lib_actress,
+                "lib_rel": lib_rel,
+            })
+            return
+
+        if path == "/api/jav/fanart":
+            raw_code = (qs.get("code") or [""])[0].strip().upper()
+            norm_code = jav_meta.extract_code(raw_code)
+            if not norm_code:
+                self._send(400, "番号不对", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                p = jav_meta.get_fanart_path(norm_code)
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+                return
+            if not p:
+                self._send(404, "没有封面", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send(404, "读不到封面", "text/plain; charset=utf-8", cache="no-store")
+                return
+            self._send(200, data, _sniff_image_type(data), cache="public, max-age=604800, immutable")
+            return
+
+        if path == "/api/jav/sample":
+            raw_code = (qs.get("code") or [""])[0].strip().upper()
+            norm_code = jav_meta.extract_code(raw_code)
+            try:
+                idx = int((qs.get("i") or ["0"])[0])
+            except (TypeError, ValueError):
+                idx = -1
+            quality = (qs.get("q") or ["thumb"])[0].strip().lower()
+            if quality not in ("thumb", "full"):
+                quality = "thumb"
+            if not norm_code or idx < 0 or idx > 20:
+                self._send(400, "参数不对", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                p = jav_meta.get_sample_path(norm_code, idx, quality=quality)
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+                return
+            if not p:
+                self._send(404, "没有剧照", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send(404, "读不到剧照", "text/plain; charset=utf-8", cache="no-store")
+                return
+            self._send(200, data, _sniff_image_type(data), cache="public, max-age=604800, immutable")
+            return
+
+        if path == "/api/jav/poster":
+            # JAV 番号竖版海报：jav_meta 下载 JavBus 封面 → 裁右半 → 落盘缓存后直出。
+            # code 先过 extract_code 校验并归一化，只有合法番号才放行（顺带挡住路径穿越）。
+            raw_code = (qs.get("code") or [""])[0].strip().upper()
+            norm_code = jav_meta.extract_code(raw_code)
+            if not norm_code:
+                self._send(400, "番号不对", "text/plain; charset=utf-8", cache="no-store")
+                return
+            want_refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            try:
+                p = jav_meta.get_poster_path(norm_code, refresh=want_refresh)
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+                return
+            if not p:
+                self._send(404, "没有封面", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send(404, "读不到封面", "text/plain; charset=utf-8", cache="no-store")
+                return
+            cache_hdr = "no-store" if want_refresh else "public, max-age=604800, immutable"
+            self._send(200, data, _sniff_image_type(data), cache=cache_hdr)
             return
 
         if path == "/api/preview/status":
@@ -9783,7 +12152,9 @@ class Handler(BaseHTTPRequestHandler):
             only = None
             if raw_src and raw_src != "all":
                 only = [x for x in raw_src.split(",") if x.strip()]
-            self._stream_search(q, only)
+            tmdb_id = (qs.get("tmdb_id") or qs.get("tmdb") or [""])[0].strip() or None
+            kind = (qs.get("kind") or [""])[0].strip() or None
+            self._stream_search(q, only, tmdb_id=tmdb_id, kind=kind)
             return
 
         if path == "/api/torrents":
@@ -9905,10 +12276,10 @@ class Handler(BaseHTTPRequestHandler):
 
             raw_host = (self.headers.get("Host") or "").strip()
             scope = client_scope(self)
-            base_root = ""
-            if scope == "wan":
+            base_root = (JELLYFIN_PUBLIC_URL or "").strip().rstrip("/")
+            if not base_root and scope == "wan":
                 proto = _forwarded_proto(self)
-                base_root = (JELLYFIN_PUBLIC_URL or public_from_host(raw_host, proto) or "").rstrip("/")
+                base_root = (public_from_host(raw_host, proto) or "").rstrip("/")
             if not base_root:
                 host = raw_host
                 if ":" in raw_host and not raw_host.startswith("["):
@@ -9956,10 +12327,55 @@ class Handler(BaseHTTPRequestHandler):
                             "error": f"{type(exc).__name__}: {exc}"}, 500)
             return
 
-        if path == "/api/jf/stream":
+        if path.startswith("/api/jf/sub/"):
+            # 外挂字幕短时直链：供 Infuse / VLC / VidHub / SenPlayer 通过 sub= 参数加载最新外挂字幕。
+            pt = (qs.get("pt") or [""])[0].strip()
+            sub_path = ""
+            now = time.time()
+            with _PLAY_TICKET_LOCK:
+                rec = _PLAY_TICKETS.get(pt)
+                if rec and rec[0] == "sub" and rec[2] > now:
+                    sub_path = rec[1]
+            if not sub_path or not os.path.isfile(sub_path):
+                self._send(404, "找不到字幕文件", "text/plain; charset=utf-8", cache="no-store")
+                return
+            ext_l = os.path.splitext(sub_path)[1].lower()
+            ct = {
+                ".srt": "application/x-subrip; charset=utf-8",
+                ".ass": "text/x-ssa; charset=utf-8",
+                ".ssa": "text/x-ssa; charset=utf-8",
+                ".vtt": "text/vtt; charset=utf-8",
+            }.get(ext_l, "text/plain; charset=utf-8")
+            try:
+                with open(sub_path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send(404, "读取字幕失败", "text/plain; charset=utf-8", cache="no-store")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.end_headers()
+            if not getattr(self, "_head", False):
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+
+        if path == "/api/jf/stream" or path.startswith("/api/jf/stream/"):
             # 原画直连流代理：供 iOS 外部播放器（Infuse / VidHub / SenPlayer / VLC）通过短时票据直拉原画，
-            # 完整透传 Range / 206 / Content-Range，不向客户端暴露 Jellyfin API Key。
+            # 支持 /api/jf/stream/<id>/<filename>.<ext>?pt=...（带扩展名路径对 Infuse/VidHub/SenPlayer 更友好），
+            # 完整透传 Range / 206 / Content-Range / Accept-Ranges，不向客户端暴露 Jellyfin API Key。
             jid = (qs.get("id") or [""])[0].strip()
+            url_fname = ""
+            if path.startswith("/api/jf/stream/"):
+                rest_parts = path[len("/api/jf/stream/"):].strip("/").split("/", 1)
+                if not jid and rest_parts:
+                    jid = rest_parts[0].strip()
+                if len(rest_parts) > 1:
+                    url_fname = urllib.parse.unquote(rest_parts[1]).strip()
             if not re.match(r"^[0-9a-fA-F]{16,64}$", jid) or not organizer.JF_KEY:
                 self._send(404, "找不到视频", "text/plain; charset=utf-8", cache="no-store")
                 return
@@ -9984,11 +12400,32 @@ class Handler(BaseHTTPRequestHandler):
                 conn.request(method, f"/Videos/{jid}/stream?static=true", headers=hdrs)
                 r = conn.getresponse()
                 self.send_response(r.status, r.reason)
-                for hname in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
+                ct = (r.getheader("Content-Type") or "").strip()
+                if (not ct or ct.lower() == "application/octet-stream") and url_fname:
+                    ext_l = os.path.splitext(url_fname)[1].lower()
+                    ct = {
+                        ".mkv": "video/x-matroska",
+                        ".mp4": "video/mp4",
+                        ".m4v": "video/mp4",
+                        ".mov": "video/quicktime",
+                        ".webm": "video/webm",
+                        ".ts": "video/mp2t",
+                        ".m2ts": "video/mp2t",
+                        ".avi": "video/x-msvideo",
+                        ".wmv": "video/x-ms-wmv",
+                    }.get(ext_l, ct or "application/octet-stream")
+                if ct:
+                    self.send_header("Content-Type", ct)
+                has_accept_ranges = False
+                for hname in ("Content-Length", "Content-Range", "Accept-Ranges",
                               "Content-Disposition", "ETag", "Last-Modified"):
                     hv = r.getheader(hname)
                     if hv:
+                        if hname == "Accept-Ranges":
+                            has_accept_ranges = True
                         self.send_header(hname, hv)
+                if not has_accept_ranges:
+                    self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Cache-Control", "private, no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -10092,6 +12529,24 @@ class Handler(BaseHTTPRequestHandler):
                            "text/plain; charset=utf-8")
             return
 
+        if path == "/api/owned/map":
+            seeding = []
+            try:
+                ledger = resource_ledger.get_default_ledger()
+                for it in (ledger.list_resources(status="all", include_ignored=True).get("items") or []):
+                    if int(it.get("qb_exists") or 0) == 1 and float(it.get("qb_progress") or 0.0) >= 0.9999:
+                        seeding.append({
+                            "hash": str(it.get("info_hash") or "").strip().lower(),
+                            "name": str(it.get("name") or ""),
+                            "display_name": str(it.get("display_name") or ""),
+                            "size_bytes": int(it.get("total_size") or 0),
+                            "state": str(it.get("qb_state") or "uploading"),
+                        })
+            except Exception:
+                pass
+            self._json({"ok": True, "map": _torrent_map_load(), "seeding": seeding})
+            return
+
         if path == "/api/library/detail":
             # 入库弹层里那一小段简介/评分/风格（按 tmdb_id 直查，不走片名搜索）
             k = (qs.get("k") or [""])[0]
@@ -10123,6 +12578,13 @@ class Handler(BaseHTTPRequestHandler):
                        cache="public, max-age=3600")
             return
 
+        if path == "/api/adult/movies":
+            try:
+                self._json(adult_movies_list())
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/adult/fs":
             # 真实磁盘目录结构浏览成人库（按文件夹原样呈现视频、同名封面、图片/GIF）
             rel = (qs.get("rel") or [""])[0]
@@ -10149,8 +12611,113 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, jpg, "image/jpeg", cache="public, max-age=86400")
             return
 
-        if path == "/api/adult/file":
-            # 直接读取成人库里的图片 / GIF / 视频（支持 HTTP Range 分段流式播放）
+        if path == "/api/adult/stream":
+            # 成人视频实时转码流（fragmented MP4: H.264 + AAC），解决 WMV/MKV/AVI/HEVC 网页播放黑屏。
+            rel = (qs.get("rel") or [""])[0]
+            try:
+                start_sec = max(0.0, float((qs.get("t") or ["0"])[0] or 0))
+            except (TypeError, ValueError):
+                start_sec = 0.0
+            fpath = _adult_resolve_file(rel)
+            if not fpath:
+                self._send(404, "文件不存在", "text/plain; charset=utf-8", cache="no-store")
+                return
+            ext = os.path.splitext(fpath)[1].lower()
+            if ext not in _ADULT_VIDEO_EXTS:
+                self._send(403, "不支持的视频类型", "text/plain; charset=utf-8", cache="no-store")
+                return
+            if not shutil.which("ffmpeg"):
+                self._send(503, "容器未安装 ffmpeg", "text/plain; charset=utf-8", cache="no-store")
+                return
+            if not _ADULT_TRANSCODE_SEM.acquire(timeout=5):
+                self._send(503, "当前转码任务已满，请稍后再试", "text/plain; charset=utf-8", cache="no-store")
+                return
+            proc = None
+            try:
+                try:
+                    self.connection.settimeout(STREAM_PROXY_TIMEOUT)
+                except OSError:
+                    pass
+                cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+                if start_sec > 0:
+                    cmd += ["-ss", f"{start_sec:.2f}"]
+                cmd += [
+                    "-i", fpath,
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p",
+                    "-vf", "scale='min(1920,iw)':-2",
+                    "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                    "-f", "mp4",
+                    "pipe:1",
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                _ADULT_TRANSCODE_SEM.release()
+            return
+
+        if path.startswith("/api/adult/hls/"):
+            # 读取成人视频 HLS 转码切片（index.m3u8 / segXXXX.ts）
+            parts = path[len("/api/adult/hls/"):].split("/")
+            if len(parts) != 2:
+                self._send(404, "not found", "text/plain; charset=utf-8", cache="no-store")
+                return
+            sid, fname = parts
+            if not re.match(r"^[0-9a-f]{16}$", sid) or not re.match(r"^(index\.m3u8|seg\d+\.ts)$", fname):
+                self._send(400, "bad hls path", "text/plain; charset=utf-8", cache="no-store")
+                return
+            with _ADULT_HLS_LOCK:
+                sess = _ADULT_HLS_SESSIONS.get(sid)
+                if sess:
+                    sess["ts"] = time.time()
+                    sdir = sess["dir"]
+                else:
+                    sdir = ""
+            if not sdir:
+                self._send(404, "session expired", "text/plain; charset=utf-8", cache="no-store")
+                return
+            fp = os.path.join(sdir, fname)
+            if not os.path.isfile(fp):
+                self._send(404, "segment not ready", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                with open(fp, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send(404, "read failed", "text/plain; charset=utf-8", cache="no-store")
+                return
+            if fname.endswith(".m3u8"):
+                self._send(200, data, "application/vnd.apple.mpegurl", cache="no-store")
+            else:
+                self._send(200, data, "video/mp2t", cache="public, max-age=600")
+            return
+
+        if path == "/api/adult/file" or path.startswith("/api/adult/file/"):
+            # 直接读取成人库里的图片 / GIF / 视频（支持 HTTP Range 分段流式播放及带扩展名路径）
             rel = (qs.get("rel") or [""])[0]
             f = _adult_resolve_file(rel)
             if not f:
@@ -10463,6 +13030,113 @@ class Handler(BaseHTTPRequestHandler):
             # 同样是「无响应」。统一当成空对象，由各路由自己报缺参数。
             payload = {}
 
+        if parsed.path == "/api/subs":
+            out, code = subscribe.create_sub(payload)
+            self._json(out, code)
+            return
+
+        if parsed.path == "/api/brush/candidates/more":
+            mode = (payload.get("mode") or "normal").strip()
+            res = brush.candidates_more(mode)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if parsed.path == "/api/subs/dryrun":
+            self._json(subscribe.dryrun_preview(payload))
+            return
+
+        if parsed.path == "/api/subs/read":
+            self._json(subscribe.mark_all_read())
+            return
+
+        if parsed.path.startswith("/api/subs/"):
+            rest = parsed.path[len("/api/subs/"):].strip("/")
+            parts = [urllib.parse.unquote(p) for p in rest.split("/") if p]
+            if len(parts) == 2 and parts[1] == "check":
+                res = subscribe.run_check_for_sub(parts[0], dryrun=False, channel="manual")
+                self._json(res, 200 if res.get("ok") else 400)
+                return
+            if len(parts) == 2 and parts[1] == "dryrun":
+                res = subscribe.run_check_for_sub(parts[0], dryrun=True, channel="manual")
+                self._json(res, 200 if res.get("ok") else 400)
+                return
+
+        if parsed.path == "/api/health/smart/ack":
+            # 「标记已处理」：把该盘当前 read_err_unc 记成签收基线写进 smart_ack.json。
+            # GET /api/health/smart 会据此实时重算 level，让 UI 当场变绿（已处理）。
+            try:
+                did = str(payload.get("device_id") or "").strip()
+                if not did:
+                    self._json({"ok": False, "error": "缺少 device_id"}, 400)
+                    return
+                fp = os.path.join(organizer.STATE_DIR, "smart_health.json")
+                unc = 0
+                found = False
+                if os.path.isfile(fp):
+                    with open(fp, "r", encoding="utf-8-sig") as fh:
+                        cur = json.load(fh) or {}
+                    for d in (cur.get("disks") or []):
+                        if str(d.get("device_id") or "") == did:
+                            unc = int(d.get("read_err_unc") or 0)
+                            found = True
+                            break
+                if not found:
+                    self._json({"ok": False, "error": "找不到该设备"}, 404)
+                    return
+                ack_fp = os.path.join(organizer.STATE_DIR, "smart_ack.json")
+                ack = {}
+                if os.path.isfile(ack_fp):
+                    try:
+                        with open(ack_fp, "r", encoding="utf-8-sig") as fh:
+                            ack = json.load(fh) or {}
+                    except (OSError, ValueError):
+                        ack = {}
+                ack[did] = {"acked_unc": unc, "acked_at": int(time.time())}
+                tmp = ack_fp + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(ack, fh, ensure_ascii=False)
+                os.replace(tmp, ack_fp)
+                self._json({"ok": True, "acked_unc": unc})
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/qb/prefs":
+            try:
+                qb_patch = {}
+                for mb_key, qb_key in (
+                    ("dl_limit_mbps", "dl_limit"),
+                    ("up_limit_mbps", "up_limit"),
+                    ("alt_dl_limit_mbps", "alt_dl_limit"),
+                    ("alt_up_limit_mbps", "alt_up_limit"),
+                ):
+                    if mb_key in payload and payload[mb_key] is not None:
+                        val = max(0.0, float(payload[mb_key]))
+                        qb_patch[qb_key] = int(round(val * 1048576)) if val > 0 else 0
+                for int_key in (
+                    "max_active_downloads",
+                    "max_active_uploads",
+                    "max_active_torrents",
+                    "max_connec",
+                    "max_connec_per_torrent",
+                ):
+                    if int_key in payload and payload[int_key] is not None:
+                        qb_patch[int_key] = max(-1, int(payload[int_key]))
+                for bool_key in ("queueing_enabled", "dht", "pex", "lsd", "incomplete_files_ext"):
+                    if bool_key in payload and payload[bool_key] is not None:
+                        qb_patch[bool_key] = bool(payload[bool_key])
+                if qb_patch:
+                    QB_CLIENT.call("/api/v2/app/setPreferences", {"json": json.dumps(qb_patch)})
+                if "alt_speed_on" in payload and payload["alt_speed_on"] is not None:
+                    want_alt = bool(payload["alt_speed_on"])
+                    cur_alt = (QB_CLIENT.call("/api/v2/transfer/speedLimitsMode") or "0").strip() == "1"
+                    if want_alt != cur_alt:
+                        QB_CLIENT.call("/api/v2/transfer/toggleSpeedLimitsMode", {})
+                self._json({"ok": True, "msg": "qBittorrent 设置已更新并立即生效"})
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": f"更新 qB 配置失败：{type(exc).__name__}: {exc}"}, 502)
+            return
+
         if parsed.path == "/api/settings":
             try:
                 snap = settings_store.update_settings(payload, STATE_DIR)
@@ -10490,6 +13164,216 @@ class Handler(BaseHTTPRequestHandler):
                 res = settings_store.test_connection(target, draft=draft, override_state_dir=STATE_DIR)
                 self._json(res, 200 if res.get("ok") else 200)
             except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/hls":
+            try:
+                rel = str(payload.get("rel") or "").strip()
+                try:
+                    t = max(0.0, float(payload.get("t") or 0))
+                except (TypeError, ValueError):
+                    t = 0.0
+                self._json(_adult_hls_start(rel, start_sec=t))
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/hls/stop":
+            try:
+                sid = str(payload.get("sid") or "").strip()
+                if sid:
+                    _adult_hls_kill(sid)
+                self._json({"ok": True})
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/movies/scan":
+            try:
+                if payload.get("async"):
+                    job = _job_start("jav_scan", "扫描补刮番号",
+                                     lambda jid: _adult_movies_scan_job(_JobResponder(jid)))
+                    self._json({"ok": True, "async": True, "job": job})
+                    return
+                _adult_movies_scan_job(self)
+            except Exception as exc:            # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/jav_scrape":
+            try:
+                rel = str(payload.get("rel") or "").strip()
+                raw_code = str(payload.get("code") or "").strip()
+                clean = _adult_clean_rel(rel)
+                if not clean:
+                    self._json({"ok": False, "error": "请指定具体的子目录路径"}, 400)
+                    return
+                dirs = _adult_resolve_dirs(clean)
+                if not dirs:
+                    self._json({"ok": False, "error": "目录不存在"}, 404)
+                    return
+                target_dir = dirs[0]
+                code = jav_meta.extract_code(raw_code) or (raw_code.upper() if raw_code else None)
+                if not code:
+                    code = jav_meta.extract_code(os.path.basename(target_dir))
+                if not code:
+                    try:
+                        for fn in sorted(os.listdir(target_dir)):
+                            if os.path.splitext(fn)[1].lower() in _ADULT_VIDEO_EXTS:
+                                code = jav_meta.extract_code(os.path.splitext(fn)[0])
+                                if code:
+                                    break
+                    except OSError:
+                        pass
+                if not code:
+                    self._json({"ok": False, "error": "未能从目录或文件名提取番号，请手动输入番号（如 SSIS-001）"}, 200)
+                    return
+                jm = jav_meta.get_meta(code, refresh=True)
+                if not jm or not jm.get("title"):
+                    self._json({"ok": False, "error": f"JavBus 未找到番号 {code}"}, 200)
+                    return
+                organizer._write_jav_nfo(target_dir, code, refresh=True)
+                _adult_movies_cache_invalidate()
+                threading.Thread(
+                    target=lambda: organizer.notify_jellyfin(force=True),
+                    daemon=True,
+                ).start()
+                parsed_jav = jav_meta.parse_nfo(os.path.join(target_dir, "movie.nfo")) or {
+                    "code": code,
+                    "title": jm.get("title") or code,
+                    "date": jm.get("date") or "",
+                    "studio": jm.get("maker") or "",
+                    "actresses": jm.get("actresses") or [],
+                    "genres": jm.get("genres") or [],
+                }
+                self._json({"ok": True, "jav": parsed_jav, "msg": f"已写入 {code} 元数据与封面"})
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/jav_scrape_batch":
+            try:
+                rels = payload.get("rels") or []
+                if not isinstance(rels, list) or not rels:
+                    self._json({"ok": False, "error": "请至少选择一个目录"}, 400)
+                    return
+                if payload.get("async"):
+                    job = _job_start("jav_scrape_batch", f"批量刮削 {len(rels)} 项",
+                                     lambda jid: _adult_jav_scrape_batch_job(_JobResponder(jid), rels))
+                    self._json({"ok": True, "async": True, "job": job})
+                    return
+                _adult_jav_scrape_batch_job(self, rels)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/adult/delete":
+            try:
+                rels = payload.get("rels")
+                if rels is None and payload.get("rel"):
+                    rels = [payload.get("rel")]
+                if not isinstance(rels, list) or not rels:
+                    self._json({"ok": False, "error": "请至少选择一项要删除的文件或目录"}, 400)
+                    return
+                if payload.get("async"):
+                    job = _job_start("adult_delete", f"删除 {len(rels)} 项",
+                                     lambda jid: _adult_delete_job(_JobResponder(jid), rels))
+                    self._json({"ok": True, "async": True, "job": job})
+                    return
+                _adult_delete_job(self, rels)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/library/subtitle":
+            # 片库「搜索字幕」：按条目 src 对其视频文件补中文字幕。
+            # action=status  → 查询字幕状态（外挂 + ffprobe/Jellyfin 内嵌，区分已探测/待扫描）；
+            # action=refresh → 清缓存并触发 Jellyfin 条目/库刷新；
+            # action=search  → 后台任务跑 OpenSubtitles（内部自动跳过已有中字的）。
+            try:
+                src = (payload.get("src") or "").strip()
+                action = (payload.get("action") or "status").strip()
+                if not src:
+                    self._json({"ok": False, "error": "缺少 src"}, 200)
+                    return
+                if action not in ("status", "search", "refresh", "files", "candidates", "download"):
+                    self._json({"ok": False, "error": "未知 action"}, 200)
+                    return
+                import subtitle_fetch as _sf
+                rec = None
+                for r in (organizer.snapshot(limit=_LIB_MAX_ROWS, slim=False).get("recent") or []):
+                    if r.get("src") == src:
+                        rec = r
+                        break
+                if not rec:
+                    self._json({"ok": False, "error": "找不到该条目的入库记录"}, 200)
+                    return
+                files = _record_video_files(rec)
+                if action == "status":
+                    self._json(_subtitle_status(files, nocache=bool(payload.get("nocache")), rec=rec))
+                    return
+                if action == "refresh":
+                    self._json(_subtitle_refresh(files))
+                    return
+                if action == "files":
+                    from pathlib import Path as _P
+                    flist = []
+                    for fp in files:
+                        p = _P(fp)
+                        m_se = re.search(r"S(\d{1,2})E(\d{1,3})", p.stem, re.I)
+                        ep_lbl = f"S{int(m_se.group(1)):02d}E{int(m_se.group(2)):02d}" if m_se else ""
+                        sc = bool(_sf.sidecar_zh(p, is_bdmv=(p / "BDMV").is_dir()))
+                        flist.append({"path": fp, "name": p.name, "ep": ep_lbl, "has_sidecar": sc})
+                    self._json({"ok": True, "files": flist})
+                    return
+                if action == "candidates":
+                    target_file = str(payload.get("file") or (files[0] if files else "")).strip()
+                    if not target_file or target_file not in files:
+                        self._json({"ok": False, "error": "无效的视频文件路径"}, 200)
+                        return
+                    q_custom = str(payload.get("query") or "").strip()
+                    res = _sf.search_candidates(
+                        target_file, query=q_custom,
+                        jf_base=organizer.JF_URL, jf_token=organizer.JF_KEY,
+                        force=bool(payload.get("force")),
+                    )
+                    self._json(res)
+                    return
+                if action == "download":
+                    target_file = str(payload.get("file") or (files[0] if files else "")).strip()
+                    fid = payload.get("file_id")
+                    dl_url = str(payload.get("url") or "").strip()
+                    ext = str(payload.get("ext") or "srt").strip()
+                    lang = str(payload.get("lang") or "zh").strip()
+                    if not target_file or target_file not in files or (not fid and not dl_url):
+                        self._json({"ok": False, "error": "缺少目标文件或字幕下载参数"}, 200)
+                        return
+                    res = _sf.download_candidate(
+                        target_file,
+                        file_id=int(fid) if fid else None,
+                        lang=lang,
+                        url=dl_url,
+                        ext=ext,
+                    )
+                    if res.get("ok"):
+                        _sub_jf_cache_clear()
+                        threading.Thread(
+                            target=lambda: organizer.notify_jellyfin(force=True),
+                            daemon=True,
+                        ).start()
+                    self._json(res)
+                    return
+                if not files:
+                    self._json({"ok": False, "error": "该条目没有可处理的视频文件"}, 200)
+                    return
+                if payload.get("async"):
+                    job = _job_start("subtitle", "搜索字幕",
+                                     lambda jid: _subtitle_search_job(_JobResponder(jid), files))
+                    self._json({"ok": True, "async": True, "job": job})
+                    return
+                _subtitle_search_job(self, files)
+            except Exception as exc:            # noqa: BLE001
                 self._err(exc)
             return
 
@@ -10769,7 +13653,7 @@ class Handler(BaseHTTPRequestHandler):
             #   cat_path 是前端带来的叶子分类（dmhy 给「国漫/日番」直接用；
             #   Prowlarr 只给「未分类」，此时 dl_target 会调一次 TMDB 识别补齐）。
             # 返回值一定在分类注册表里，绝不会落 media/other。
-            cls_name = (meta.get("title") or "").strip()
+            cls_name = name_hint if cat_key == "adult" else (meta.get("title") or "").strip()
             if not cls_name and name_hint:
                 # 用清洗后的剧名（去掉 [组名]、S01E187、2160p、编码等噪声）去
                 # 查 TMDB，原始文件名直接搜基本搜不到。
@@ -10778,6 +13662,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:      # noqa: BLE001
                     cls_name = name_hint
             target = organizer.dl_target(cat_key, payload.get("cat_path"), cls_name)
+            disk_id = (payload.get("disk") or "").strip() or None
             try:
                 # 馒头：mteam:<id> → 自己取种后**把 .torrent 字节直接上传**给 qB。
                 # 不把带签名的临时地址丢给 qB 去抓——那条链路上 qB 不做重试，
@@ -10791,23 +13676,28 @@ class Handler(BaseHTTPRequestHandler):
                         or (torrent_name(raw_tor) or "finder") + ".torrent"
                     if not fname.lower().endswith(".torrent"):
                         fname += ".torrent"
-                    ok = QB_CLIENT.add_file(raw_tor, fname, target, info_hash=tor_hash)
+                    ok = QB_CLIENT.add_file(raw_tor, fname, target, info_hash=tor_hash, disk_id=disk_id)
                 elif url.startswith("mteam:"):
                     tid = url[len("mteam:"):]
                     try:
                         mt = mteam_torrent(tid)
                         _preview_clear_hash(mt["info_hash"])
                         ok = QB_CLIENT.add_file(mt["raw"], mt["name"] + ".torrent",
-                                                target, info_hash=mt["info_hash"])
+                                                target, info_hash=mt["info_hash"], disk_id=disk_id)
+                    except MteamBizError as exc:
+                        # 业务/限流错误绝不再二次撞接口降级给 qB 抓，直接把真实原因返回前端
+                        print(f"[find-helper] 馒头取种业务拒绝 tid={tid}：{exc}", flush=True)
+                        self._json({"ok": False, "error": f"馒头接口限流/拒绝：{exc}"}, 200)
+                        return
                     except Exception as exc:  # noqa: BLE001
                         print(f"[find-helper] 馒头取种失败，降级交给 qB 抓："
                               f"{type(exc).__name__}: {exc}", flush=True)
-                        ok = QB_CLIENT.add(mteam_dl_url(tid), target)
+                        ok = QB_CLIENT.add(mteam_dl_url(tid), target, disk_id=disk_id)
                 else:
                     _ih0 = btih_of(url)
                     if _ih0:
                         _preview_clear_hash(_ih0)
-                    ok = QB_CLIENT.add(url, target)
+                    ok = QB_CLIENT.add(url, target, disk_id=disk_id)
                 # 用户在详情卡确认过片名，把元数据记下来，入库时据此建目录 + 写 nfo
                 if ok and meta.get("title"):
                     organizer.set_pending_meta(name_hint, {
@@ -11187,6 +14077,12 @@ class Handler(BaseHTTPRequestHandler):
                                              f"已取消删除，请稍后重试"}, 502)
                         return
                     _bank_drop(hlist)        # 种子没了，仓库那份备份也别留着
+                    # 立即从订阅 qB 缓存移除并通知订阅引擎（跳过 120s 宽限期，UI 秒同步）
+                    with _SUB_QB_LOCK:
+                        if isinstance(_SUB_QB_CACHE.get("torrents"), dict):
+                            for _dh in hlist:
+                                _SUB_QB_CACHE["torrents"].pop(str(_dh).lower(), None)
+                    subscribe.notify_qb_deleted(hlist)
                     # 第 3 步：清媒体库硬链接 + 入库记录 + qB 没管到的残留
                     res = {"deleted": [], "failed": []}
                     if srcs:
@@ -11224,8 +14120,16 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/reidentify":
-            # 重新识别一条已入库记录：重跑识别链、修正目录与 nfo，再摘掉旧的平铺文件。
-            # 只读下载源、不碰种子，所以不需要像删除那样先给 qB 探活。
+            # 重新识别已入库记录：支持单条 src（同步）或批量 srcs（可 async）。
+            srcs = payload.get("srcs")
+            if isinstance(srcs, list) and srcs:
+                if payload.get("async"):
+                    job = _job_start("reidentify", f"重新识别 {len(srcs)} 项",
+                                     lambda jid: _reidentify_batch_job(_JobResponder(jid), srcs))
+                    self._json({"ok": True, "async": True, "job": job})
+                    return
+                _reidentify_batch_job(self, srcs)
+                return
             src = (payload.get("src") or "").strip()
             if not src:
                 self._json({"ok": False, "error": "缺少 src"}, 400)
@@ -11771,25 +14675,184 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if parsed.path == "/api/jav/check-exists":
+            titles = payload.get("titles") or []
+            if not isinstance(titles, list):
+                titles = []
+            # 1) 提取待查标题里的规范番号
+            title_to_code = {}
+            wanted_codes = set()
+            for t in titles[:200]:
+                ts = str(t or "").strip()
+                if not ts:
+                    continue
+                code = jav_meta.extract_code(ts) if jav_meta else None
+                if code:
+                    cu = code.upper()
+                    title_to_code[ts] = cu
+                    wanted_codes.add(cu)
+            if not wanted_codes:
+                self._json({"ok": True, "matches": {}})
+                return
+
+            # 2) 查成人影片墙（走内存 SWR 缓存，毫秒级）
+            lib_by_code = {}
+            try:
+                am = adult_movies_list()
+                for it in (am.get("items") or []):
+                    c = str(it.get("code") or "").strip().upper()
+                    if c in wanted_codes:
+                        vids = [
+                            {"name": str(v.get("name") or ""), "size": int(v.get("size") or 0)}
+                            for v in (it.get("videos") or [])
+                        ]
+                        lib_by_code[c] = {
+                            "actor": ((it.get("actresses") or [""])[0] or "").strip(),
+                            "files": vids,
+                        }
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 3) 查 qBittorrent 当前队列/做种任务（防止重复推送正在下载的番号）
+            qb_by_code = {}
+            try:
+                for j in (QB_CLIENT.jobs() or []):
+                    jn = str(j.get("name") or "").strip()
+                    if not jn:
+                        continue
+                    jc = jav_meta.extract_code(jn) if jav_meta else None
+                    if jc and jc.upper() in wanted_codes:
+                        qb_by_code.setdefault(jc.upper(), []).append(jn)
+            except Exception:  # noqa: BLE001
+                pass
+
+            matches = {}
+            for ts, cu in title_to_code.items():
+                lib_hit = lib_by_code.get(cu)
+                qb_hits = qb_by_code.get(cu) or []
+                if lib_hit or qb_hits:
+                    matches[ts] = {
+                        "code": cu,
+                        "in_library": bool(lib_hit),
+                        "in_qb": bool(qb_hits),
+                        "actor": (lib_hit or {}).get("actor") or "",
+                        "files": (lib_hit or {}).get("files") or [],
+                        "qb_names": qb_hits[:3],
+                    }
+            self._json({"ok": True, "matches": matches})
+            return
+
         if parsed.path == "/api/media/play-ticket":
             kind = str(payload.get("kind") or "").strip().lower()
             if kind == "adult":
                 rel = str(payload.get("rel") or "").strip()
-                if not rel or not _adult_resolve_file(rel):
+                fpath = _adult_resolve_file(rel)
+                if not rel or not fpath:
                     self._json({"ok": False, "error": "视频文件不存在"}, 404)
                     return
                 tok = _issue_play_ticket("adult", rel)
-                url = "/api/adult/file?rel=%s&pt=%s" % (urllib.parse.quote(rel, safe="/"), tok)
-                self._json({"ok": True, "ticket": tok, "url": url})
+                ext = os.path.splitext(fpath)[1].lower() or ".mp4"
+                safe_fn = urllib.parse.quote(f"video{ext}", safe=".")
+                url = "/api/adult/file/%s?rel=%s&pt=%s" % (safe_fn, urllib.parse.quote(rel, safe="/"), tok)
+                resp = {"ok": True, "ticket": tok, "url": url}
+                sub_p = _find_sidecar_sub_for_video(fpath)
+                if sub_p:
+                    sub_ext = os.path.splitext(sub_p)[1].lower() or ".srt"
+                    sub_tok = _issue_play_ticket("sub", sub_p)
+                    resp["sub_url"] = "/api/jf/sub/adult/sub%s?pt=%s" % (sub_ext, sub_tok)
+                self._json(resp)
                 return
             if kind == "jf":
                 jid = str(payload.get("id") or "").strip()
                 if not re.match(r"^[0-9a-fA-F]{16,64}$", jid):
                     self._json({"ok": False, "error": "无效的 Jellyfin 条目 ID"}, 400)
                     return
+                season_arg = payload.get("season")
+                episode_arg = payload.get("episode")
+                if season_arg is not None and episode_arg is not None:
+                    try:
+                        s_want = int(season_arg)
+                        e_want = int(episode_arg)
+                    except (TypeError, ValueError):
+                        self._json({"ok": False, "error": "无效的季/集号"}, 400)
+                        return
+                    resolved_ep = ""
+                    try:
+                        for it in (_jf_library_snapshot() or []):
+                            if str(it.get("jf_id") or "") == jid:
+                                for s_obj in (it.get("seasons") or []):
+                                    if int(s_obj.get("season", -1)) == s_want:
+                                        resolved_ep = str((s_obj.get("ep_ids") or {}).get(str(e_want)) or "")
+                                        break
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not resolved_ep:
+                        try:
+                            eqs = urllib.parse.urlencode({
+                                "Season": str(s_want),
+                                "Fields": "Path,ParentIndexNumber,IndexNumber",
+                            })
+                            ed = _jf_api_get(f"/Shows/{urllib.parse.quote(jid)}/Episodes?{eqs}", timeout=6)
+                            for ep in (ed or {}).get("Items") or []:
+                                if ep.get("IndexNumber") == e_want:
+                                    resolved_ep = str(ep.get("Id") or "").strip()
+                                    ep_p = str(ep.get("Path") or "")
+                                    e0 = os.path.splitext(ep_p)[1].lower()
+                                    if resolved_ep and e0 in (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi", ".wmv"):
+                                        _JF_EP_EXT_CACHE[resolved_ep] = e0
+                                    break
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not resolved_ep:
+                        self._json({"ok": False, "error": f"Jellyfin 尚未索引 S{s_want:02d}E{e_want:02d}，请先刷新媒体库"}, 404)
+                        return
+                    jid = resolved_ep
+
+                ext = _JF_EP_EXT_CACHE.get(jid) or ""
+                local_p = _JF_EP_PATH_CACHE.get(jid) or ""
+                if not ext or not local_p:
+                    try:
+                        for it in (_jf_library_snapshot() or []):
+                            if str(it.get("jf_id") or "") == jid:
+                                p0 = str(it.get("local_path") or "")
+                                if p0:
+                                    local_p = p0
+                                    _JF_EP_PATH_CACHE[jid] = p0
+                                e0 = os.path.splitext(p0)[1].lower()
+                                if e0 in (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi", ".wmv"):
+                                    ext = e0
+                                    _JF_EP_EXT_CACHE[jid] = e0
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not ext or not local_p:
+                    try:
+                        it_d = _jf_api_get(f"/Items?Ids={urllib.parse.quote(jid)}&Fields=Path", timeout=4)
+                        it0 = ((it_d or {}).get("Items") or [{}])[0]
+                        jf_p0 = str(it0.get("Path") or "")
+                        if jf_p0 and not local_p:
+                            lp0 = organizer._jf_path_to_local(jf_p0)
+                            if lp0:
+                                local_p = lp0
+                                _JF_EP_PATH_CACHE[jid] = lp0
+                        e0 = os.path.splitext(jf_p0)[1].lower()
+                        if e0 in (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi", ".wmv"):
+                            ext = e0
+                            _JF_EP_EXT_CACHE[jid] = e0
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not ext:
+                    ext = ".mkv"
                 tok = _issue_play_ticket("jf", jid)
-                url = "/api/jf/stream?id=%s&pt=%s" % (urllib.parse.quote(jid), tok)
-                self._json({"ok": True, "ticket": tok, "url": url})
+                url = "/api/jf/stream/%s/video%s?pt=%s" % (urllib.parse.quote(jid), ext, tok)
+                resp = {"ok": True, "ticket": tok, "url": url, "ep_id": jid}
+                sub_p = _find_sidecar_sub_for_video(local_p)
+                if sub_p:
+                    sub_ext = os.path.splitext(sub_p)[1].lower() or ".srt"
+                    sub_tok = _issue_play_ticket("sub", sub_p)
+                    resp["sub_url"] = "/api/jf/sub/%s/sub%s?pt=%s" % (urllib.parse.quote(jid), sub_ext, sub_tok)
+                self._json(resp)
                 return
             self._json({"ok": False, "error": "不支持的播放源类型"}, 400)
             return
@@ -11879,7 +14942,7 @@ class Handler(BaseHTTPRequestHandler):
                 _op_lbl = {"relink": "换链去重", "fill": "补齐文件", "recheck": "排队校验",
                            "readd": "重加种子", "fix_seeding": "重建会话",
                            "restore_files": "补齐缺失文件", "ignore_files": "更新忽略状态",
-                           "migrate_vault": "迁入做种锚点"}.get(
+                           "migrate_vault": "迁入做种锚点", "delete": "移除资源"}.get(
                     str(payload.get("op") or ""), "执行资源操作")
                 job = _job_start("res-act", _op_lbl,
                                  lambda jid, p=dict(payload): _do_act(_JobResponder(jid), p))
@@ -13180,17 +16243,21 @@ def main():
                 ledger = resource_ledger.get_default_ledger()
                 disk_roots = [d["root"] for d in (organizer.DISKS or [])
                               if isinstance(d, dict) and d.get("root")]
-                if disk_roots:
-                    r = _fv.reconcile_all(
-                        ledger, qb_client=QB_CLIENT, disk_roots=disk_roots,
-                        organizer_mod=organizer, seedguard_mod=seedguard,
-                        apply_mode_a=True,
-                    )
-                    s = (r or {}).get("summary") or {}
-                    if any(s.get(k) for k in ("auto_moved", "seed_healed", "mode_a_deleted", "cross_disk", "auto_vaulted")):
-                        print(f"[file-vault] Mode A 巡检：移动追踪 {s.get('auto_moved', 0)}，"
-                              f"自动入锚点 {s.get('auto_vaulted', 0)}，做种自愈 {s.get('seed_healed', 0)}，"
-                              f"跨盘 {s.get('cross_disk', 0)}，主动删除跳过 {s.get('mode_a_deleted', 0)}", flush=True)
+                if disk_roots and ledger.try_start_run("disk"):
+                    _t0 = time.time()
+                    try:
+                        r = _fv.reconcile_all(
+                            ledger, qb_client=QB_CLIENT, disk_roots=disk_roots,
+                            organizer_mod=organizer, seedguard_mod=seedguard,
+                            apply_mode_a=True,
+                        )
+                        s = (r or {}).get("summary") or {}
+                        if any(s.get(k) for k in ("auto_moved", "seed_healed", "mode_a_deleted", "cross_disk", "auto_vaulted")):
+                            print(f"[file-vault] Mode A 巡检：移动追踪 {s.get('auto_moved', 0)}，"
+                                  f"自动入锚点 {s.get('auto_vaulted', 0)}，做种自愈 {s.get('seed_healed', 0)}，"
+                                  f"跨盘 {s.get('cross_disk', 0)}，主动删除跳过 {s.get('mode_a_deleted', 0)}", flush=True)
+                    finally:
+                        ledger.finish_run("disk", int((time.time() - _t0) * 1000))
             except Exception as exc:  # noqa: BLE001
                 print(f"[file-vault] 后台巡检异常：{type(exc).__name__}: {exc}", flush=True)
             time.sleep(interval)
@@ -13244,6 +16311,30 @@ def main():
                   f"（默认{'开' if brush.config().get('enabled') else '关'}，"
                   f"与影视入库完全隔离：不在 downloads 下，不会进媒体库）")
 
+    # 订阅引擎（详见 tools/subscribe.py）：独立守护线程，共用馒头限流与加种逻辑。
+    subscribe.configure(
+        mteam_latest=mteam_latest_search if MTEAM_API_KEY else None,
+        search_source=_sub_search_source,
+        add_torrent=_sub_add_torrent,
+        qb_hashes=_sub_qb_hashes,
+        qb_info=_sub_qb_info,
+        ledger_hashes=_sub_ledger_hashes,
+        throttle_state=mteam_throttle_state,
+        req_stats=mteam_req_stats,
+        disk_choices=brush.disk_choices,
+        episode_info=episode_info,
+        sub_info=sub_info,
+        tmdb_enrich=_sub_tmdb_enrich,
+        local_owned=_sub_local_owned,
+        mteam_throttled_cls=MteamThrottled,
+    )
+    if subscribe.start():
+        _sub_qb_refresh_async()
+        _sub_local_refresh_async()
+        _sst = subscribe.get_status_summary()
+        print(f"[find-helper] 订阅引擎已启动：共 {_sst['total']}/{_sst['max_subs']} 条订阅"
+              f"（运行 {_sst['active']} · 暂停 {_sst['paused']} · 完结 {_sst['done']}）")
+
     # 馒头账号保活（详见 tools/mteam_login.py）：馒头「40 天不活跃删号」只认
     # 网页登录，刷流天天打 API 也不算活动（实测 lastLogin 停在 10-29，而
     # lastBrowse 每天都在动）。这里每天真登录一次，纯粹为了不让账号被判死。
@@ -13276,6 +16367,31 @@ def main():
         threading.Thread(target=_seedbank_loop, name="seedbank", daemon=True).start()
         print(f"[find-helper] 种子仓库已启动：每 {seedguard.SYNC_SEC} 秒同步一次 → "
               f"{seedguard.bank_dir()}", flush=True)
+
+    # 自动做种锚点守护：每 300 秒检查一次新下完的活跃种子并自动硬链迁入 .seed_vault 保险箱，
+    # 彻底消除「刚下完还没手动点迁入、用户在片库改名/移动误伤做种」的空窗期。
+    def _auto_vault_loop():
+        time.sleep(90)
+        while True:
+            try:
+                ledger = resource_ledger.get_default_ledger()
+                resource_sync.sync_qb(ledger, qb_client=QB_CLIENT, organizer_mod=organizer)
+                if ledger.try_start_run("disk"):
+                    _t0 = time.time()
+                    try:
+                        res = resource_sync.migrate_all_to_vault(
+                            ledger, qb_client=QB_CLIENT, organizer_mod=organizer, seedguard_mod=seedguard,
+                        )
+                        if isinstance(res, dict) and int(res.get("migrated") or 0) > 0:
+                            print(f"[auto-vault] 自动迁入做种锚点 {res.get('migrated')} 条", flush=True)
+                    finally:
+                        ledger.finish_run("disk", int((time.time() - _t0) * 1000))
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(300)
+
+    threading.Thread(target=_auto_vault_loop, name="auto-vault", daemon=True).start()
+    print("[find-helper] 自动做种锚点守护已启用（每 300 秒自动迁入新完成的活跃种子）", flush=True)
 
     if bool(os.environ.get("JELLYFIN_API_KEY")):
         # 第 4 边影子核对（tools/shadow_check.py）：定时比一次「Jellyfin 眼里的库」

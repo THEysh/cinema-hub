@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Check, Film, Star } from 'lucide-react'
 import { posterUrl, type TmdbItem } from '@/lib/api'
+import { useOwnedStatus } from '@/lib/ownedStatus'
 import { cn } from '@/lib/utils'
 
 interface PosterCardProps {
@@ -12,6 +13,8 @@ interface PosterCardProps {
 
 export function PosterCard({ item, rank, onClick, className }: PosterCardProps) {
   const [imgErr, setImgErr] = useState(false)
+  const { matchMedia } = useOwnedStatus()
+  const owned = matchMedia(item.id, item.kind, item.in_lib)
   const src = item.poster ? posterUrl(item.poster, 'w342') : ''
 
   return (
@@ -61,7 +64,7 @@ export function PosterCard({ item, rank, onClick, className }: PosterCardProps) 
         )}
 
         {/* In library pill */}
-        {item.in_lib && (
+        {owned && (
           <span className="absolute right-2 top-2 inline-flex items-center gap-0.5 rounded-md bg-emerald-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950 shadow backdrop-blur-sm">
             <Check className="h-3 w-3 stroke-[2.5]" />
             已在库

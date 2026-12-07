@@ -1,0 +1,593 @@
+# -*- coding: utf-8 -*-
+"""JAV 番号元数据刮削层（工具模块）。
+
+职责单一：「番号 → 元数据」。识别种子/文件名里的番号，从 JavBus 抓取
+片名/演员/分类/封面/发行日期等，按番号缓存到本地 JSON。
+
+不做的：写 NFO / 写封面文件 / 改 organized.json —— 这些由 server.py、
+organizer.py 按需调用本模块后自己落盘（保持与现有分层一致）。
+
+数据源：JavBus（www.javbus.com）。2026-11-30 在 finder 容器内实测直连
+HTTP 200 / 1.43s（无需代理）；JavDB 在容器内 SSL 被重置，暂不接。
+"""
+from __future__ import annotations
+
+import html as _html
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+JAVBUS = "https://www.javbus.com"
+STATE_DIR = os.environ.get("STATE_DIR", "/data/.finder")
+CACHE_DIR = os.path.join(STATE_DIR, "jav")
+
+# ---------------------------------------------------------------- 番号识别
+# 常见后缀（-C 字幕版 / -UC 无码版 / 4K / HD 等），识别前剥离（支持叠加如 -4K-C）
+_VIDEO_EXT_RE = re.compile(r"\.(?:mp4|mkv|avi|wmv|mov|ts|m2ts|flv|iso|rmvb|webm)$", re.I)
+_SUFFIX = re.compile(r"(?:[-_ ](?:C|UC|U|4K|HD|FHD|CH|LEAK|LEAKED|UNCENSORED))+$", re.I)
+_FC2 = re.compile(r"\bFC2[-_ ]?PPV[-_ ]?(\d{6,8})\b", re.I)
+# 无码日期型：1PONDO-010120_001 / Caribbean-010120-001 / 10musume-010120_01
+_DATED = re.compile(r"^([A-Z0-9]{2,10})-(\d{6})-(\d{1,4})$")
+# 普通型：SSIS-001 / IPX123 / MIDV-001 / HEYZO-1234
+_NORMAL = re.compile(r"^([A-Z]{2,6})-?(\d{2,6})$")
+_BAD_PREFIX = {
+    "HD", "SD", "BD", "DVD", "FHD", "UHD", "DL", "ISO", "VR", "MKV", "MP4",
+    "HDR", "SDR", "DV", "EP", "OVA", "OAD", "SP", "VOL", "CH", "PT",
+    "DD", "DDP", "AAC", "DTS", "AC", "FLAC", "FPS", "AVC", "HEVC",
+    "AV", "VP", "CD", "DISC", "PART", "VER", "REV", "NO", "ID",
+    "TV", "WEB", "CAM", "TS", "TC", "SCR", "MP", "RM", "WMV", "AVI", "FLV", "MOV",
+}
+
+
+_SITE_PREFIX_RE = re.compile(r"[a-z0-9.\-]+\.(?:com|net|org|tv|cc|me|xyz|club|site|la|io)@", re.I)
+_HYPHEN_CODE_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{2,6})-(\d{2,5})(?![0-9])")
+
+
+def extract_code(text):
+    """从任意字符串提取规范番号；认不出返回 None。
+
+    返回统一大写、连字符拼接的规范形式（SSIS-001 / FC2-PPV-1234567 /
+    1PONDO-010120-001）。只在高置信度时返回，避免把普通片名误判成番号。
+    """
+    if not text:
+        return None
+    s = _VIDEO_EXT_RE.sub("", str(text).strip())
+    m = _FC2.search(s)
+    if m:
+        return f"FC2-PPV-{m.group(1)}"
+    # 剥离常见网站前缀（如 489155.com@ABW-366-UC / hhd800.com@SSIS-001）
+    s = _SITE_PREFIX_RE.sub(" ", s)
+    s = re.sub(r"[【】\[\]()（）《》@]", " ", s)
+    s_tok = re.sub(r"[._/]", "-", s)
+    for tok in s_tok.split():
+        tok = _SUFFIX.sub("", tok.upper())
+        m = _DATED.match(tok)
+        if m and re.search(r"[A-Z]", m.group(1)):
+            return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        m = _NORMAL.match(tok)
+        if m:
+            letters, digits = m.group(1), m.group(2)
+            if letters in _BAD_PREFIX:
+                continue
+            return f"{letters}-{digits}"
+    # 兜底：处理无空格拼接文件名（如 ABF-399_restoredLTX / MXGS-1398-U.2026.1080p.DMM.WEB-DL...）
+    # 仅匹配显式带连字符的 `LETTERS-DIGITS`（避免误判 H.264 / X265 / S01E01）
+    upper = re.sub(r"[._/]", " ", s).upper()
+    for m in _HYPHEN_CODE_RE.finditer(upper):
+        letters, digits = m.group(1), m.group(2)
+        if letters in _BAD_PREFIX:
+            continue
+        return f"{letters}-{digits}"
+    return None
+
+
+# ---------------------------------------------------------------- JavBus 抓取
+def _http_get(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+_MAX_IMG_BYTES = 15 * 1024 * 1024
+_PROXY_FIRST_DOMAINS = ("mgstage.com", "dmm.co.jp", "dmm.com")
+
+
+def _proxy_url():
+    """读取容器已配置的代理地址（优先 TMDB_PROXY / HTTP_PROXY，再兜底 PROWLARR_PROXY_HOST:PORT）。"""
+    for k in ("JAV_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "TMDB_PROXY"):
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            return v if "://" in v else f"http://{v}"
+    host = (os.environ.get("PROWLARR_PROXY_HOST") or "").strip()
+    port = (os.environ.get("PROWLARR_PROXY_PORT") or "").strip()
+    if host and port:
+        return f"http://{host}:{port}"
+    return ""
+
+
+def _is_image_bytes(head: bytes) -> bool:
+    if not head or len(head) < 4:
+        return False
+    return (
+        head.startswith(b"\xff\xd8\xff")               # JPEG
+        or head.startswith(b"\x89PNG\r\n\x1a\n")       # PNG
+        or head.startswith(b"GIF8")                    # GIF
+        or (head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WEBP")
+    )
+
+
+def _http_download(url, path, timeout=20, use_proxy=False):
+    """下载二进制图片到文件（JavBus 封面要带 Referer 才放行），校验图片魔数与大小上限。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Referer": JAVBUS + "/",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    })
+    if use_proxy:
+        px = _proxy_url()
+        if not px:
+            raise RuntimeError("no proxy configured")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(_MAX_IMG_BYTES + 1)
+    else:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(_MAX_IMG_BYTES + 1)
+    if len(data) > _MAX_IMG_BYTES or not _is_image_bytes(data[:16]):
+        raise ValueError("invalid or oversized image payload")
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def _field(html, label):
+    """取 info 块里某个 <span class="header">label:</span> 后面的文本。"""
+    m = re.search(re.escape(label) + r":</span>\s*([\s\S]*?)</p>", html)
+    if not m:
+        return None
+    val = re.sub(r"<[^>]+>", " ", m.group(1))
+    val = _html.unescape(val).replace("\xa0", " ")
+    return re.sub(r"\s+", " ", val).strip()
+
+
+def _abs(url):
+    return url if url.startswith("http") else JAVBUS + url
+
+
+def scrape_javbus(code):
+    """抓取单个番号的元数据；页面不存在返回 None；网络错误抛异常。"""
+    html = _http_get(f"{JAVBUS}/{urllib.parse.quote(code)}")
+    m = re.search(r"<h3>([\s\S]*?)</h3>", html)
+    if not m:
+        return None
+    h3 = re.sub(r"\s+", " ", _html.unescape(m.group(1)).replace("\xa0", " ")).strip()
+    title = re.sub(r"^" + re.escape(code) + r"\s*", "", h3, flags=re.I).strip() or h3
+
+    cm = re.search(r'class="bigImage"[^>]*>\s*<img[^>]+src="([^"]+)"', html)
+    cover = _abs(cm.group(1)) if cm else None
+
+    acts = re.findall(r'class="avatar-box"[^>]*>[\s\S]*?title="([^"]+)"', html)
+    if not acts:
+        acts = re.findall(r'class="avatar-box"[^>]*>[\s\S]*?<span>([^<]+)</span>', html)
+    acts = [_html.unescape(a).strip() for a in acts if a.strip()]
+
+    genres = [_html.unescape(g).strip() for g in re.findall(r'href="[^"]*?/genre/\d+"[^>]*>([^<]+)</a>', html) if g.strip()]
+    samples = []
+    sample_thumbs = []
+    for box in re.findall(r'<a[^>]*class="sample-box"[^>]*>[\s\S]*?</a>', html):
+        hm = re.search(r'href="([^"]+)"', box)
+        im = re.search(r'<img[^>]+src="([^"]+)"', box)
+        href_u = _abs(hm.group(1)) if hm else ""
+        img_u = _abs(im.group(1)) if im else ""
+        if href_u or img_u:
+            samples.append(href_u or img_u)
+            sample_thumbs.append(img_u or href_u)
+
+    return {
+        "code": code,
+        "title": title,
+        "title_full": h3,
+        "actresses": acts,
+        "genres": genres,
+        "date": _field(html, "發行日期"),
+        "length": _field(html, "長度"),
+        "director": _field(html, "導演"),
+        "maker": _field(html, "製作商"),
+        "label": _field(html, "發行商"),
+        "series": _field(html, "系列"),
+        "cover": cover,
+        "samples": samples,
+        "sample_thumbs": sample_thumbs,
+        "source": "javbus",
+        "fetched_at": int(time.time()),
+    }
+
+
+# ---------------------------------------------------------------- 缓存
+_META_LOCK = threading.Lock()
+_INFLIGHT: dict[str, threading.Event] = {}
+_NEG_CACHE: dict[str, float] = {}
+_NEG_TTL = 300.0
+
+
+def _cache_path(code):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", code)
+    return Path(CACHE_DIR) / (safe + ".json")
+
+
+def get_meta(code, refresh=False, ttl=7 * 24 * 3600):
+    """番号 → 元数据；先读缓存，过期/缺失再抓（单飞去重 + 原子落盘 + 5 分钟负缓存）。"""
+    key = (code or "").strip().upper()
+    if not key:
+        return None
+    p = _cache_path(key)
+    while True:
+        if not refresh:
+            if p.exists():
+                try:
+                    d = json.loads(p.read_text("utf-8"))
+                    if time.time() - d.get("fetched_at", 0) < ttl:
+                        return d
+                except Exception:
+                    pass
+            with _META_LOCK:
+                neg_ts = _NEG_CACHE.get(key)
+                if neg_ts is not None and time.time() - neg_ts < _NEG_TTL:
+                    return None
+                waiter = _INFLIGHT.get(key)
+                if waiter is None:
+                    ev = threading.Event()
+                    _INFLIGHT[key] = ev
+                    break
+            waiter.wait(timeout=20)
+            continue
+        else:
+            with _META_LOCK:
+                _NEG_CACHE.pop(key, None)
+                waiter = _INFLIGHT.get(key)
+                if waiter is None:
+                    ev = threading.Event()
+                    _INFLIGHT[key] = ev
+                    break
+            waiter.wait(timeout=20)
+            refresh = False
+
+    try:
+        try:
+            d = scrape_javbus(key)
+        except Exception:
+            d = None
+        if not d:
+            with _META_LOCK:
+                if len(_NEG_CACHE) > 2048:
+                    _NEG_CACHE.clear()
+                _NEG_CACHE[key] = time.time()
+            return None
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), "utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+        with _META_LOCK:
+            _NEG_CACHE.pop(key, None)
+        return d
+    finally:
+        with _META_LOCK:
+            done_ev = _INFLIGHT.pop(key, None)
+            if done_ev is not None:
+                done_ev.set()
+
+
+# ---------------------------------------------------------------- NFO 与封面
+def build_nfo(meta):
+    """生成 Jellyfin/Kodi 标准 movie NFO 文本（存成 movie.nfo）。"""
+    code = meta.get("code") or ""
+    title = meta.get("title") or code
+
+    def esc(s):
+        return (str(s or "").replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+
+    lines = ['<?xml version="1.0" encoding="utf-8" standalone="yes"?>', "<movie>"]
+    lines.append(f"  <title>{esc(title)}</title>")
+    lines.append(f"  <originaltitle>{esc(meta.get('title_full') or title)}</originaltitle>")
+    lines.append(f'  <uniqueid type="jav" default="true">{esc(code)}</uniqueid>')
+    if meta.get("date"):
+        lines.append(f"  <premiered>{esc(meta['date'])}</premiered>")
+    if meta.get("director"):
+        lines.append(f"  <director>{esc(meta['director'])}</director>")
+    if meta.get("maker"):
+        lines.append(f"  <studio>{esc(meta['maker'])}</studio>")
+    for a in meta.get("actresses", []):
+        lines.append(f"  <actor><name>{esc(a)}</name><role>Actress</role></actor>")
+    for g in meta.get("genres", []):
+        lines.append(f"  <genre>{esc(g)}</genre>")
+    if meta.get("series"):
+        lines.append(f"  <tag>系列:{esc(meta['series'])}</tag>")
+    lines.append(f"  <tag>{esc(code)}</tag>")
+    lines.append("</movie>")
+    return "\n".join(lines) + "\n"
+
+
+_UNCENSORED_CODE_RE = re.compile(
+    r"^(?:FC2|1PONDO|HEYZO|CARIB|CARIBBEAN|10MUSUME|PACO|PACOPACOMAMA|TOKYO[-_]?HOT|GACHINCO|LAFORET|C0930|H0930|H4610|KI0)",
+    re.I,
+)
+_UNCENSORED_NAME_RE = re.compile(
+    r"(?:[-_ .](?:UC|U|UNCENSORED|LEAK|LEAKED)\b|无码|無碼|破解|流出)",
+    re.I,
+)
+_CENSOR_GENRE_SET = {"无码", "無碼", "有码", "有碼", "uncensored", "censored"}
+
+
+def _is_genuinely_uncensored(code: str, nfo_path) -> bool:
+    """结合番号规则与目录/视频文件名判断是否为真正的无码片（防止 JavSP 旧 NFO 误标）。"""
+    if code and _UNCENSORED_CODE_RE.match(code):
+        return True
+    p = Path(nfo_path).parent
+    cands = [p.name]
+    try:
+        for fn in os.listdir(p):
+            if os.path.splitext(fn)[1].lower() in (".mp4", ".mkv", ".wmv", ".avi", ".mov", ".ts", ".m2ts"):
+                cands.append(os.path.splitext(fn)[0])
+    except OSError:
+        pass
+    return any(_UNCENSORED_NAME_RE.search(c) for c in cands)
+
+
+def parse_nfo(nfo_path):
+    """解析本地 movie.nfo 里的 JAV 元数据；兼容本站 / JavSP / MDC / AVDC / MetaTube 格式。"""
+    try:
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(str(nfo_path))
+        root = tree.getroot()
+    except Exception:
+        return None
+    if root.tag != "movie":
+        return None
+    code = ""
+    # 1. 优先读 <uniqueid type="jav|num|av|javbus|javdb|dmm">
+    for uid in root.findall("uniqueid"):
+        utype = (uid.attrib.get("type") or "").strip().lower()
+        utxt = (uid.text or "").strip()
+        if utxt and utype in ("jav", "num", "av", "javbus", "javdb", "dmm", ""):
+            code = extract_code(utxt) or utxt.upper()
+            break
+    # 2. 回落 <num> / <id>（MDC / AVDC / JavSP 常用标签）
+    if not code:
+        for tag in ("num", "id"):
+            val = (root.findtext(tag) or "").strip()
+            if val:
+                code = extract_code(val) or val.upper()
+                break
+    # 3. 再从 <title> 或父目录名提取番号（仅当不是 TMDB 电影）
+    if not code:
+        has_tmdb = any((u.attrib.get("type") or "").lower() in ("tmdb", "imdb") for u in root.findall("uniqueid"))
+        if not has_tmdb:
+            code = extract_code(root.findtext("title") or "") or extract_code(Path(nfo_path).parent.name) or ""
+    if not code:
+        return None
+    title = (root.findtext("title") or "").strip() or code
+    # 去掉标题开头重复的番号前缀（如 "JUR-568 标题" → "标题"），让卡片更清爽
+    clean_title = re.sub(r"^(?:\[)?" + re.escape(code) + r"(?:\])?\s*[-:]?\s*", "", title, flags=re.I).strip()
+    if clean_title:
+        title = clean_title
+    date = (root.findtext("premiered") or root.findtext("releasedate") or "").strip()
+    studio = (root.findtext("studio") or root.findtext("maker") or "").strip()
+    actresses = []
+    seen_act = set()
+    for act in root.findall("actor"):
+        nm = (act.findtext("name") or "").strip()
+        if nm and nm not in seen_act:
+            seen_act.add(nm)
+            actresses.append(nm)
+    truly_uc = _is_genuinely_uncensored(code, nfo_path)
+    genres = []
+    seen_g = set()
+    for g in root.findall("genre"):
+        gt = (g.text or "").strip()
+        # 跳过 JavSP 生成的逗号拼接整行重复标签
+        if not gt or "," in gt or "，" in gt:
+            continue
+        # 过滤旧 JavSP NFO 误标的「无码」标签（仅当番号/文件名确证为无码时才保留）
+        if gt.lower() in _CENSOR_GENRE_SET and not truly_uc:
+            continue
+        if gt not in seen_g:
+            seen_g.add(gt)
+            genres.append(gt)
+    return {
+        "code": code,
+        "title": title,
+        "date": date,
+        "studio": studio,
+        "actresses": actresses,
+        "genres": genres,
+    }
+
+
+def crop_poster(src_path, dst_path, target_ratio=2.0 / 3.0):
+    """把 JavBus 的 800×538 横版双面图裁成竖版海报（取右半，再按 2:3 收窄）。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with Image.open(src_path) as img:
+            w, h = img.size
+            out = img
+            if w > h:
+                right = img.crop((w // 2, 0, w, h))
+                tw = int(h * target_ratio)
+                if tw <= right.width:
+                    right = right.crop((right.width - tw, 0, right.width, h))
+                out = right
+            if out.mode not in ("RGB", "L"):
+                out = out.convert("RGB")
+            out.save(dst_path, format="JPEG", quality=90)
+        return True
+    except Exception:
+        return False
+
+
+POSTER_DIR = os.path.join(CACHE_DIR, "poster")
+
+
+def _safe_name(code):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", code)
+
+
+def get_poster_path(code, refresh=False):
+    """下载并裁出竖版海报，返回本地文件路径；失败返回 None。
+
+    缓存到 STATE_DIR/jav/poster/<番号>.jpg，命中秒回；拉取/裁剪失败不缓存
+    错误（下次重试）。JavBus 封面是 800×538 横版双面图，取右半再收成 2:3。
+    """
+    if not code:
+        return None
+    p = os.path.join(POSTER_DIR, _safe_name(code) + ".jpg")
+    if not refresh and os.path.exists(p) and os.path.getsize(p) > 0:
+        return p
+    meta = get_meta(code, refresh=refresh)
+    if not meta or not meta.get("cover"):
+        return None
+    tid = threading.get_ident()
+    tmp = f"{p}.{tid}.tmp"
+    cropped_tmp = f"{p}.{tid}.crop.jpg"
+    try:
+        os.makedirs(POSTER_DIR, exist_ok=True)
+        _http_download(meta["cover"], tmp)
+        if crop_poster(tmp, cropped_tmp):
+            os.replace(cropped_tmp, p)
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        else:
+            # 无 PIL（或裁剪失败）：原图兜底（已校验图片魔数），别让卡片空着。
+            os.replace(tmp, p)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return p
+        return None
+    except Exception:
+        for f in (tmp, cropped_tmp):
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        return None
+
+
+FANART_DIR = os.path.join(CACHE_DIR, "fanart")
+SAMPLE_DIR = os.path.join(CACHE_DIR, "samples")
+
+
+def get_sample_path(code, index, quality="thumb"):
+    """下载并缓存第 index 张剧照预览图，返回本地路径；失败或越界返回 None。
+
+    双清晰度分流：
+    - quality="thumb"（缩略图网格）：优先直取 JavBus 自托管 /pics/sample/（5~15KB，秒开极稳）；
+    - quality="full"（点击放大看大图）：按需拉高清原图；若原图在已知被墙域（mgstage.com）
+      或超时失败，立刻回落到已缓存的 thumb，保证绝不裂图。
+    """
+    if not code or index < 0 or index > 30:
+        return None
+    is_thumb = str(quality or "thumb").lower() != "full"
+    suffix = "_t.jpg" if is_thumb else ".jpg"
+    p = os.path.join(SAMPLE_DIR, f"{_safe_name(code)}_{index}{suffix}")
+    if os.path.exists(p) and os.path.getsize(p) > 0:
+        return p
+
+    meta = get_meta(code)
+    if meta and "sample_thumbs" not in meta and meta.get("samples"):
+        # 兼容旧缓存（未存 sample_thumbs）：单飞刷新一次补齐自托管缩略图地址
+        meta = get_meta(code, refresh=True) or meta
+    samples = (meta or {}).get("samples") or []
+    thumbs = (meta or {}).get("sample_thumbs") or []
+    if index >= len(samples) and index >= len(thumbs):
+        return None
+    full_u = samples[index] if index < len(samples) else ""
+    thumb_u = thumbs[index] if index < len(thumbs) else ""
+
+    if is_thumb:
+        urls = [u for u in (thumb_u, full_u) if u]
+    else:
+        urls = [u for u in (full_u, thumb_u) if u]
+
+    seen_u = []
+    for u in urls:
+        if u not in seen_u:
+            seen_u.append(u)
+    tmp = f"{p}.{threading.get_ident()}.tmp"
+    os.makedirs(SAMPLE_DIR, exist_ok=True)
+    has_proxy = bool(_proxy_url())
+    for u in seen_u:
+        # 缩略图（JavBus 自托管）直连最快；高清原图若在已知被墙域（mgstage/dmm）优先走代理，否则先直连后代理
+        proxy_first = (not is_thumb) and has_proxy and any(dom in u for dom in _PROXY_FIRST_DOMAINS)
+        attempts = [True, False] if proxy_first else ([False, True] if (not is_thumb and has_proxy) else [False])
+        for use_px in attempts:
+            try:
+                _http_download(u, tmp, timeout=10 if is_thumb else 12, use_proxy=use_px)
+                os.replace(tmp, p)
+                if os.path.exists(p) and os.path.getsize(p) > 0:
+                    return p
+            except Exception:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+    if not is_thumb:
+        return get_sample_path(code, index, quality="thumb")
+    return None
+
+
+def get_fanart_path(code, refresh=False):
+    """下载横版封面原图（不做裁剪），返回本地路径；失败返回 None。"""
+    if not code:
+        return None
+    p = os.path.join(FANART_DIR, _safe_name(code) + ".jpg")
+    if not refresh and os.path.exists(p) and os.path.getsize(p) > 0:
+        return p
+    meta = get_meta(code, refresh=refresh)
+    if not meta or not meta.get("cover"):
+        return None
+    tmp = f"{p}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(FANART_DIR, exist_ok=True)
+        _http_download(meta["cover"], tmp)
+        os.replace(tmp, p)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return p
+        return None
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return None
+
+
+if __name__ == "__main__":
+    import sys
+    for arg in sys.argv[1:]:
+        code = extract_code(arg)
+        print(f"[{arg}] -> {code}")
+        if code:
+            m = get_meta(code, refresh=True)
+            if m:
+                print(f"   title     : {m.get('title')}")
+                print(f"   actresses : {m.get('actresses')}")
+                print(f"   genres    : {m.get('genres', [])[:6]}")
+                print(f"   date/length/maker/label/series: {m.get('date')} / {m.get('length')} / {m.get('maker')} / {m.get('label')} / {m.get('series')}")
+                print(f"   cover     : {m.get('cover')}")
+                nfo = build_nfo(m)
+                print(f"   NFO head  : {nfo.splitlines()[1:4]}")
+            else:
+                print("   -> 未命中/抓取失败")

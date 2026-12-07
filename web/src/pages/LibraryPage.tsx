@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
-import { Film, Lock, RefreshCw, Search, X } from 'lucide-react'
+import { Check, CheckSquare, Film, FolderOpen, LayoutGrid, Lock, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiUrl, resolvePortalUrls } from '@/lib/api'
+import { api, apiUrl, resolvePortalUrls, waitAsyncJob } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -11,6 +11,9 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { LibraryDetailModal } from '@/components/library/LibraryDetailModal'
 import { AdultFolderBrowser } from '@/components/library/AdultFolderBrowser'
+import { AdultMovieWall } from '@/components/library/AdultMovieWall'
+import { BatchActionBar } from '@/components/shared/BatchActionBar'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 const MEDIA_KINDS = [
   ['all', '全部影视'],
@@ -25,17 +28,67 @@ export function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const qc = useQueryClient()
 
-  // Completely isolated spaces: TMDB Media Library vs Directory-based Adult Zone
-  const [section, setSection] = useState<'media' | 'adult'>('media')
+  // Completely isolated spaces: TMDB Media Library vs Adult Zone (Poster Wall + Directory Browser)
+  // Synced with URL searchParams so iOS left-edge swipe back & browser back step cleanly through levels!
+  const section: 'media' | 'adult' = searchParams.get('sec') === 'adult' ? 'adult' : 'media'
+  const adultView: 'wall' | 'fs' = searchParams.get('view') === 'fs' ? 'fs' : 'wall'
+  const adultActress = searchParams.get('actress') || ''
+  const adultRel = searchParams.get('rel') || ''
+
+  const pushNav = (patch: Record<string, string | null>, replace = false) => {
+    const next = new URLSearchParams(searchParams)
+    for (const [k, v] of Object.entries(patch)) {
+      if (!v) next.delete(k)
+      else next.set(k, v)
+    }
+    setSearchParams(next, { replace })
+  }
+
+  const setSection = (sec: 'media' | 'adult') => {
+    if (sec === 'media') {
+      pushNav({ sec: null, view: null, actress: null, rel: null })
+    } else {
+      pushNav({ sec: 'adult' })
+    }
+  }
+
+  const setAdultView = (v: 'wall' | 'fs') => {
+    if (v === 'wall') {
+      pushNav({ sec: 'adult', view: null, rel: null })
+    } else {
+      pushNav({ sec: 'adult', view: 'fs', actress: null })
+    }
+  }
+
   const [kind, setKind] = useState<string>('all')
   const [q, setQ] = useState(searchParams.get('q') || '')
   const [sortBy, setSortBy] = useState<'recent' | 'title' | 'year' | 'eps'>('recent')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
+  const [batchConfirm, setBatchConfirm] = useState<'delete' | 'reidentify' | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+
+  const exitBatch = () => {
+    setBatchMode(false)
+    setSelectedKeys(new Set())
+    setBatchConfirm(null)
+  }
+
+  const toggleSelectKey = (key: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   const libQ = useQuery({
     queryKey: ['library'],
     queryFn: api.library,
-    staleTime: 30_000,
+    staleTime: 180_000,
+    placeholderData: (prev) => prev,
   })
   const portalQ = useQuery({
     queryKey: ['portal'],
@@ -89,6 +142,67 @@ export function LibraryPage() {
 
   const portalUrls = resolvePortalUrls(portalQ.data)
 
+  const selectedGroups = useMemo(
+    () => filteredMedia.filter((g) => selectedKeys.has(g.key)),
+    [filteredMedia, selectedKeys],
+  )
+
+  const batchSummary = useMemo(() => {
+    const srcSet = new Set<string>()
+    let skippedGroups = 0
+    for (const g of selectedGroups) {
+      const valid = (g.items || []).filter((it) => it.src && !it.manual)
+      if (valid.length === 0) {
+        skippedGroups += 1
+      } else {
+        for (const it of valid) srcSet.add(it.src)
+      }
+    }
+    return { srcs: Array.from(srcSet), skippedGroups }
+  }, [selectedGroups])
+
+  const runBatchAction = async (action: 'delete' | 'reidentify') => {
+    if (batchSummary.srcs.length === 0) {
+      toast.error('所选条目均为直读盘/手动条目，没有可操作的入库源记录')
+      setBatchConfirm(null)
+      return
+    }
+    setBatchBusy(true)
+    const tid = toast.loading(
+      action === 'delete'
+        ? `正在批量删除 ${batchSummary.srcs.length} 条入库记录…`
+        : `正在批量重新识别 ${batchSummary.srcs.length} 条入库记录…`,
+    )
+    try {
+      const res =
+        action === 'delete'
+          ? await api.deleteLibraryEntries(batchSummary.srcs)
+          : await api.reidentifyBatch(batchSummary.srcs)
+      let finalMsg = res.msg
+      let ok = Boolean(res.ok)
+      if (res.async && res.job) {
+        const done = await waitAsyncJob(res.job, (progressText) => {
+          if (progressText) toast.loading(progressText, { id: tid })
+        })
+        ok = done.ok
+        finalMsg = done.msg || done.error
+      }
+      if (ok) {
+        toast.success(finalMsg || (action === 'delete' ? '批量删除完成' : '批量重新识别完成'), { id: tid })
+        setSelectedKeys(new Set())
+        setBatchConfirm(null)
+        if (action === 'delete') setBatchMode(false)
+        qc.invalidateQueries({ queryKey: ['library'] })
+      } else {
+        toast.error(finalMsg || '批量操作失败', { id: tid })
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量操作异常', { id: tid })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Header + Clean Space Separation */}
@@ -96,10 +210,14 @@ export function LibraryPage() {
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-white">
-              {section === 'adult' ? '成人目录浏览' : '媒体片库'}
+              {section === 'adult' ? (adultView === 'wall' ? '成人影片墙' : '成人目录浏览') : '媒体片库'}
             </h1>
             <Badge variant="default" className="tnum">
-              {section === 'adult' ? '真实磁盘目录浏览' : `${mediaGroups.length} 部影视`}
+              {section === 'adult'
+                ? adultView === 'wall'
+                  ? 'adult/movies 海报墙'
+                  : '真实磁盘目录浏览'
+                : `${mediaGroups.length} 部影视`}
             </Badge>
             {(libQ.data?.pending || 0) > 0 && (
               <Badge variant="warn" className="tnum">
@@ -109,7 +227,9 @@ export function LibraryPage() {
           </div>
           <p className="text-xs text-slate-500">
             {section === 'adult'
-              ? '直连磁盘按真实文件夹结构浏览 · 自动匹配同名封面或截取视频帧 · 支持图片与 GIF 动图渲染'
+              ? adultView === 'wall'
+                ? '番号影片 2:3 竖版海报墙 · 点击看详情、演员、网页直播或外部播放器原画'
+                : '直连磁盘按真实文件夹结构浏览 · 里番、合集与无番号目录原样呈现'
               : '电影 / 剧集 / 音乐 / 图书海报墙 · 点击查看详情、播放或重识别'}
           </p>
         </div>
@@ -138,7 +258,7 @@ export function LibraryPage() {
               )}
             >
               <Lock className="h-3.5 w-3.5" />
-              成人目录
+              成人区
             </button>
           </div>
 
@@ -178,6 +298,37 @@ export function LibraryPage() {
           </div>
         )}
 
+        {section === 'adult' && (
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAdultView('wall')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+                adultView === 'wall'
+                  ? 'bg-rose-600 text-white shadow'
+                  : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]',
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              番号影片墙
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdultView('fs')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+                adultView === 'fs'
+                  ? 'bg-rose-600 text-white shadow'
+                  : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]',
+              )}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              目录浏览
+            </button>
+          </div>
+        )}
+
         <div className="ml-auto flex items-center gap-2 w-full sm:w-auto">
           <div className="relative flex-1 sm:w-56">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
@@ -187,7 +338,13 @@ export function LibraryPage() {
                 setQ(e.target.value)
                 if (searchParams.get('q')) setSearchParams({})
               }}
-              placeholder={section === 'adult' ? '按目录名或文件名筛选…' : '搜索片名或目录…'}
+              placeholder={
+                section === 'adult'
+                  ? adultView === 'wall'
+                    ? '搜番号 / 片名 / 演员 / 标签…'
+                    : '按目录名、番号或文件名筛选…'
+                  : '搜索片名或目录…'
+              }
               className="h-9 pl-8 pr-8 text-xs"
             />
             {q && (
@@ -201,16 +358,26 @@ export function LibraryPage() {
             )}
           </div>
           {section === 'media' && (
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-              className="h-9 rounded-xl border border-white/[0.1] bg-[#111520] px-2.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="recent">最近入库</option>
-              <option value="title">片名排序</option>
-              <option value="year">年份最新</option>
-              <option value="eps">集数最多</option>
-            </select>
+            <>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                className="h-9 rounded-xl border border-white/[0.1] bg-[#111520] px-2.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="recent">最近入库</option>
+                <option value="title">片名排序</option>
+                <option value="year">年份最新</option>
+                <option value="eps">集数最多</option>
+              </select>
+              <Button
+                size="sm"
+                variant={batchMode ? 'default' : 'secondary'}
+                onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                {batchMode ? '完成' : '批量管理'}
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -226,26 +393,53 @@ export function LibraryPage() {
           ))}
         </div>
       ) : section === 'adult' ? (
-        <AdultFolderBrowser
-          searchQuery={q}
-          jellyfinUrl={portalUrls.jellyfin}
-        />
+        adultView === 'wall' ? (
+          <AdultMovieWall
+            searchQuery={q}
+            jellyfinUrl={portalUrls.jellyfin}
+            activeActress={adultActress}
+            onSelectActress={(act) => pushNav({ sec: 'adult', view: null, actress: act || null })}
+            onOpenFolder={(targetRel) => {
+              pushNav({ sec: 'adult', view: 'fs', actress: null, rel: targetRel || null })
+            }}
+          />
+        ) : (
+          <AdultFolderBrowser
+            searchQuery={q}
+            jellyfinUrl={portalUrls.jellyfin}
+            rel={adultRel}
+            onChangeRel={(nextRel) => pushNav({ sec: 'adult', view: 'fs', rel: nextRel || null })}
+          />
+        )
       ) : filteredMedia.length === 0 ? (
         <div className="rounded-3xl border border-dashed border-white/[0.1] py-16 text-center text-sm text-slate-400">
           当前分类下没有片库条目
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+        <div
+          className={cn(
+            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6',
+            batchMode && 'pb-24',
+          )}
+        >
           {filteredMedia.map((g) => {
             const img = g.poster ? apiUrl(g.poster) : ''
+            const checked = batchMode && selectedKeys.has(g.key)
             return (
               <button
                 key={g.key}
                 type="button"
-                onClick={() => setSelectedKey(g.key)}
+                onClick={() => (batchMode ? toggleSelectKey(g.key) : setSelectedKey(g.key))}
                 className="group flex flex-col text-left focus:outline-none cursor-pointer"
               >
-                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300 group-hover:-translate-y-1 group-hover:border-blue-400/40">
+                <div
+                  className={cn(
+                    'relative aspect-[2/3] w-full overflow-hidden rounded-xl border bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300',
+                    checked
+                      ? 'border-blue-400 ring-2 ring-blue-500/80'
+                      : 'border-white/[0.08] group-hover:-translate-y-1 group-hover:border-blue-400/40',
+                  )}
+                >
                   {img ? (
                     <img
                       src={img}
@@ -260,6 +454,19 @@ export function LibraryPage() {
                     </div>
                   )}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+
+                  {batchMode && (
+                    <span
+                      className={cn(
+                        'absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-lg border transition-all',
+                        checked
+                          ? 'border-blue-400 bg-blue-600 text-white shadow'
+                          : 'border-white/40 bg-black/55 text-transparent backdrop-blur-sm',
+                      )}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </span>
+                  )}
 
                   {g.failed ? (
                     <span className="absolute right-2 top-2 rounded-md bg-red-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white">
@@ -301,6 +508,78 @@ export function LibraryPage() {
         jellyfinUrl={portalUrls.jellyfin}
         onClose={() => setSelectedKey(null)}
       />
+
+      {section === 'media' && batchMode && (
+        <BatchActionBar
+          selectedCount={selectedGroups.length}
+          totalCount={filteredMedia.length}
+          onSelectAll={() => setSelectedKeys(new Set(filteredMedia.map((g) => g.key)))}
+          onClear={() => setSelectedKeys(new Set())}
+          onExit={exitBatch}
+          busy={batchBusy}
+        >
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={batchBusy || selectedGroups.length === 0}
+            onClick={() => setBatchConfirm('reidentify')}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            批量重新识别
+          </Button>
+          <Button
+            size="xs"
+            variant="danger"
+            disabled={batchBusy || selectedGroups.length === 0}
+            onClick={() => setBatchConfirm('delete')}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            批量删除
+          </Button>
+        </BatchActionBar>
+      )}
+
+      <ConfirmDialog
+        open={batchConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchBusy) setBatchConfirm(null)
+        }}
+        tone={batchConfirm === 'delete' ? 'danger' : 'default'}
+        title={
+          batchConfirm === 'delete'
+            ? `批量删除 ${selectedGroups.length} 部影视？`
+            : `批量重新识别 ${selectedGroups.length} 部影视？`
+        }
+        description={
+          batchConfirm === 'delete'
+            ? `将删除对应的 ${batchSummary.srcs.length} 条入库记录与硬链接文件（并同步清理已失联的种子任务）。`
+            : `将对对应的 ${batchSummary.srcs.length} 条入库源重跑识别链、修正目录与 NFO 并通知 Jellyfin 刷新。`
+        }
+        confirmLabel={batchConfirm === 'delete' ? '确认删除' : '开始重新识别'}
+        pending={batchBusy}
+        onConfirm={() => {
+          if (batchConfirm) void runBatchAction(batchConfirm)
+        }}
+      >
+        <div className="space-y-2 text-xs text-slate-300">
+          <ul className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5">
+            {selectedGroups.slice(0, 6).map((g) => (
+              <li key={g.key} className="truncate text-slate-200">
+                · {g.title}
+                {g.year ? <span className="ml-1 text-slate-500">({g.year})</span> : null}
+              </li>
+            ))}
+            {selectedGroups.length > 6 && (
+              <li className="text-slate-500">…及其他 {selectedGroups.length - 6} 部</li>
+            )}
+          </ul>
+          {batchSummary.skippedGroups > 0 && (
+            <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              提示：有 {batchSummary.skippedGroups} 部属于直读盘/手动整理条目，没有入库源记录，将自动跳过。
+            </p>
+          )}
+        </div>
+      </ConfirmDialog>
     </div>
   )
 }

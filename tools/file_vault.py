@@ -531,7 +531,15 @@ def migrate_torrent_to_vault(
                 "updated_at": now,
             })
         ledger.upsert_file_tracks(resource_id, new_tracks)
-        ledger.patch_resource(resource_id, {"vault_path": vdir, "save_path": vdir})
+        ledger.patch_resource(resource_id, {
+            "vault_path": vdir,
+            "save_path": vdir,
+            "disk_exists": 1,
+            "disk_status": "ok",
+            "disk_file_count": linked,
+            "missing_files": [],
+            "disk_sig": "",
+        })
         return {
             "ok": True,
             "vault_path": vdir,
@@ -625,10 +633,19 @@ def migrate_torrent_to_vault(
             _qb_resume(qb_client, ih)
 
     ledger.upsert_file_tracks(resource_id, new_tracks)
-    ledger.patch_resource(resource_id, {
+    patch_d: Dict[str, Any] = {
         "vault_path": vdir,
         "save_path": vdir,
-    })
+        "disk_sig": "",
+    }
+    if missing == 0 and linked > 0:
+        patch_d.update({
+            "disk_exists": 1,
+            "disk_status": "ok",
+            "disk_file_count": linked,
+            "missing_files": [],
+        })
+    ledger.patch_resource(resource_id, patch_d)
     extra = f"（其中 {reassembled} 个从打散/改名位置自动零空间拼回）" if reassembled else ""
     return {
         "ok": True,
@@ -963,6 +980,9 @@ def reconcile_all(
             else:
                 _qb_resume(qb_client, ih)
 
+        # 若并发期间该资源已被用户删除，绝不复活孤儿 track 行
+        if not ledger.get_resource(rid):
+            continue
         ledger.upsert_file_tracks(rid, updated_tracks)
 
         # 如果所有缺失文件都已被忽略或仅剩正常文件，同步修正资源行计数与状态

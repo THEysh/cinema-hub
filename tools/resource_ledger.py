@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS resources (
     moved_count        INTEGER DEFAULT 0,
     deleted_count      INTEGER DEFAULT 0,
     ignored_file_count INTEGER DEFAULT 0,
+    disk_sig           TEXT DEFAULT '',
     updated_at         INTEGER NOT NULL DEFAULT 0
 );
 
@@ -245,6 +246,7 @@ _RESOURCE_COLUMNS = (
     "moved_count",
     "deleted_count",
     "ignored_file_count",
+    "disk_sig",
     "updated_at",
 )
 
@@ -348,9 +350,17 @@ def compute_status(row: Dict[str, Any]) -> Tuple[str, str]:
         return STATUS_COMPLETE, "已标记为纯本地媒体"
 
     # 正在校验 / 移动路径：独立归入 STATUS_CHECKING（既不进「需处理」也不混进「下载中」）
-    if qb_exists and qb_state in QB_TRANSITIONAL_STATES:
+    # ★ 已迁入 .seed_vault 锚点的已完成种子，在批量迁入后会被 qB 排队等校验并临时标为 queuedDL（进度 0%），
+    #   它们实际是在排队重校验而非重新下载，必须归入「校验中」而非「下载中」。
+    _in_vault = bool(int(row.get("vault_migrated") or 0)) or "/.seed_vault/" in str(row.get("save_path") or "").replace("\\", "/")
+    if qb_exists and (qb_state in QB_TRANSITIONAL_STATES or (qb_state == "queuedDL" and _in_vault)):
         pct = round(qb_progress * 100, 1)
-        lbl = "正在移动路径" if qb_state == "moving" else "正在校验文件"
+        if qb_state == "moving":
+            lbl = "正在移动路径"
+        elif qb_state == "queuedDL":
+            lbl = "排队等待校验"
+        else:
+            lbl = "正在校验文件"
         return STATUS_CHECKING, f"qB {lbl}（{pct:.1f}%），完成后自动恢复做种"
 
     if qb_exists and qb_state in QB_DOWNLOADING_STATES:
@@ -443,6 +453,7 @@ _MIGRATE_COLUMNS = (
     ("moved_count", "INTEGER DEFAULT 0"),
     ("deleted_count", "INTEGER DEFAULT 0"),
     ("ignored_file_count", "INTEGER DEFAULT 0"),
+    ("disk_sig", "TEXT DEFAULT ''"),
 )
 
 
@@ -769,6 +780,7 @@ class ResourceLedger:
             "moved_count": 0,
             "deleted_count": 0,
             "ignored_file_count": 0,
+            "disk_sig": "",
         }
         for k, v in data.items():
             if k in _RESOURCE_COLUMNS and k not in ("status", "status_reason", "updated_at"):
@@ -826,8 +838,10 @@ class ResourceLedger:
                     "DELETE FROM resources WHERE resource_id = ?",
                     (resource_id,),
                 )
-                # 明细一起清：留着会变成孤儿行，日后按 resource_id 查会误以为还有文件
+                # 明细与 Mode A 追踪一起清：留着会变成孤儿行，重下同 hash 种子会误继承旧状态
                 conn.execute("DELETE FROM resource_files WHERE resource_id = ?",
+                             (resource_id,))
+                conn.execute("DELETE FROM resource_file_track WHERE resource_id = ?",
                              (resource_id,))
                 conn.commit()
                 return cur.rowcount > 0
@@ -981,10 +995,17 @@ class ResourceLedger:
         with self._lock:
             conn = self._connect()
             try:
-                cur = conn.execute(
-                    "DELETE FROM resources WHERE save_path = ? OR save_path LIKE ?",
+                rows = conn.execute(
+                    "SELECT resource_id FROM resources WHERE save_path = ? OR save_path LIKE ?",
                     (p, p.rstrip("/") + "/%"),
-                )
+                ).fetchall()
+                rids = [r[0] for r in rows]
+                if not rids:
+                    return 0
+                ph = ",".join("?" for _ in rids)
+                conn.execute(f"DELETE FROM resource_files WHERE resource_id IN ({ph})", rids)
+                conn.execute(f"DELETE FROM resource_file_track WHERE resource_id IN ({ph})", rids)
+                cur = conn.execute(f"DELETE FROM resources WHERE resource_id IN ({ph})", rids)
                 conn.commit()
                 return cur.rowcount or 0
             finally:
@@ -1287,10 +1308,7 @@ class ResourceLedger:
                 conn.close()
 
     def get_check_runs(self, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Dict[str, Any]]:
-        own = conn is None
-        if own:
-            conn = self._connect()
-        try:
+        if conn is not None:
             cur = conn.execute("SELECT * FROM check_runs")
             out: Dict[str, Dict[str, Any]] = {}
             for r in cur.fetchall():
@@ -1298,9 +1316,12 @@ class ResourceLedger:
                 d["summary"] = _decode_json(d.get("summary"), {})
                 out[d["layer"]] = d
             return out
-        finally:
-            if own:
-                conn.close()
+        with self._lock:
+            c = self._connect()
+            try:
+                return self.get_check_runs(conn=c)
+            finally:
+                c.close()
 
     def try_start_run(self, layer: str, stale_sec: int = RUN_STALE_SEC) -> bool:
         """原子标记某层检查开始；若已在运行则返回 False（防重入）。

@@ -101,6 +101,21 @@ export async function apiPost<T = unknown>(
   })
 }
 
+export async function apiPatch<T = unknown>(
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  return apiFetch<T>(path, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? '{}' : JSON.stringify(body),
+  })
+}
+
+export async function apiDelete<T = unknown>(path: string): Promise<T> {
+  return apiFetch<T>(path, { method: 'DELETE' })
+}
+
 /* -------------------- Typed Backend DTOs -------------------- */
 
 export interface PingResp {
@@ -174,6 +189,8 @@ export interface JobItem {
   hash: string
   name: string
   size: string | number
+  size_bytes?: number
+  sub_names?: string[]
   progress: number // 0..100 from backend jobs_payload()
   dlspeed: string | number
   upspeed?: string | number
@@ -240,7 +257,7 @@ export interface SmartDisk {
   read_err_unc: number
   err_delta: number
   power_on_hours: number
-  level: 'ok' | 'warn' | 'crit'
+  level: 'ok' | 'warn' | 'crit' | 'alert' | 'handled'
 }
 
 export interface HostVolume {
@@ -254,7 +271,7 @@ export interface HostVolume {
   health: string
   temp: number | null
   read_err_unc: number
-  level: 'ok' | 'warn' | 'crit'
+  level: 'ok' | 'warn' | 'crit' | 'alert' | 'handled'
   is_system: boolean
 }
 
@@ -367,6 +384,11 @@ export interface DiscoverResp {
 
 export function posterUrl(u?: string | null, size?: 'w185' | 'w342' | 'w500' | 'w780' | 'w1280'): string {
   if (!u) return ''
+  // 根相对本地端点（如 /api/jav/poster?code=...）直连本服务，不走 /api/poster 代理
+  // （那个代理只转发远程 URL，会把本地路径当远程地址请求）。
+  if (u.startsWith('/') && !u.startsWith('//')) {
+    return apiUrl(u)
+  }
   let target = u
   if (size) {
     target = target.replace(/\/t\/p\/[^/]+\//, `/t/p/${size}/`)
@@ -378,6 +400,7 @@ export interface SourceItem {
   id: string
   name: string
   private?: boolean
+  adult?: boolean
 }
 
 export interface SourcesResp {
@@ -391,7 +414,11 @@ export interface SearchRow {
   title: string
   url: string
   source: string
+  key?: string
+  info_hash?: string
   adult?: boolean
+  adult_tag?: string
+  labels?: string[]
   category?: string
   cat_key?: string
   cat_path?: string
@@ -427,6 +454,8 @@ export interface MetaItem {
   episode?: number | null
   overview?: string
   in_lib?: boolean
+  jav_code?: string
+  actresses?: string[]
 }
 
 export interface LibraryEntry {
@@ -446,6 +475,7 @@ export interface LibrarySeason {
   season: number
   eps: number[]
   count: number
+  ep_ids?: Record<string, string>
 }
 
 export interface LibraryGroup {
@@ -490,6 +520,63 @@ export interface LibraryDetailResp {
   year?: string
   runtime?: number
   tagline?: string
+}
+
+export interface SubtitleStatusResp {
+  ok?: boolean
+  has_creds?: boolean
+  sidecar_zh?: boolean
+  embedded_zh?: boolean
+  has_zh?: boolean
+  /** 四态：has_zh | partial_zh | no_zh | pending_scan | no_files */
+  state?: 'has_zh' | 'partial_zh' | 'no_zh' | 'pending_scan' | 'no_files'
+  files?: number
+  zh_files?: number
+  probed_files?: number
+  probe_source?: 'ffprobe' | 'jellyfin' | 'mixed'
+  native_zh?: string
+  missing_eps?: string[]
+  missing_count?: number
+  jf_configured?: boolean
+  jf_matched?: number
+  error?: string
+}
+
+export interface SubtitleFileItem {
+  path: string
+  name: string
+  ep?: string
+  has_sidecar?: boolean
+}
+
+export interface SubtitleCandidate {
+  id?: string
+  file_id?: number
+  source?: 'shooter' | 'stremio' | 'opensubtitles' | string
+  source_label?: string
+  url?: string
+  ext?: string
+  release: string
+  file_name: string
+  lang: string
+  downloads: number
+  uploader?: string
+  from_trusted?: boolean
+  ai_translated?: boolean
+  machine_translated?: boolean
+  hearing_impaired?: boolean
+  fps?: string | number
+}
+
+export interface TmdbSearchCandidate {
+  tmdb_id: string
+  kind: 'movie' | 'tv'
+  title: string
+  original?: string
+  year?: string
+  poster?: string
+  vote?: number
+  overview?: string
 }
 
 export type AsyncJobRef = string | { id: string }
@@ -655,6 +742,8 @@ export interface MteamAccountResp {
   leech_warn?: boolean
   donor?: boolean
   vip?: boolean
+  /** 后端读取站方数据的时刻（epoch 秒），用来在页面显示「这份数字是什么时候读的」 */
+  ts?: number
   error?: string
 }
 
@@ -679,6 +768,17 @@ export interface BrushStatusResp {
   frozen?: boolean
   qb_ok?: boolean
   net?: BrushNetCheck
+  upload_prio?: {
+    enabled?: boolean
+    mode?: 'off' | 'idle' | 'yielding' | string
+    summary?: string
+    brush_active?: number
+    throttled_count?: number
+    t1_count?: number
+    t2_count?: number
+    cap_mbps?: number
+    updated?: number
+  }
   active?: number
   paused_count?: number
   holds?: number
@@ -706,6 +806,8 @@ export interface BrushStatusResp {
     min_score?: number
     proxy_guard?: boolean
     expect_loc?: string
+    upload_prio_enabled?: boolean
+    upload_cap_mbps?: number
   }
   disks?: Array<{ id: string; free: number; quota: number; used: number }>
   items?: BrushItem[]
@@ -770,6 +872,33 @@ export interface BrushCandidate {
   fit?: boolean
   in_brush?: boolean
   quota_left_gb?: number | null
+  cat_key?: string
+  cat_label?: string
+  cat_path?: string
+  kind?: string
+  adult_tag?: string
+  sub_zh?: string
+  sub_label?: string
+  labels?: string[]
+  res?: string
+}
+
+export interface QbPrefs {
+  dl_limit_mbps: number
+  up_limit_mbps: number
+  alt_dl_limit_mbps: number
+  alt_up_limit_mbps: number
+  alt_speed_on: boolean
+  queueing_enabled: boolean
+  max_active_downloads: number
+  max_active_uploads: number
+  max_active_torrents: number
+  max_connec: number
+  max_connec_per_torrent: number
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+  incomplete_files_ext: boolean
 }
 
 export const api = {
@@ -777,6 +906,8 @@ export const api = {
   portal: () => apiFetch<PortalResp>('/api/portal'),
   jobs: () => apiFetch<JobsResp>('/api/jobs'),
   smart: () => apiFetch<SmartResp>('/api/health/smart'),
+  smartAck: (device_id: string) =>
+    apiPost<{ ok: boolean; acked_unc?: number; error?: string }>('/api/health/smart/ack', { device_id }),
   disks: () => apiFetch<DisksResp>('/api/disks'),
   diskDefault: (disk: string) => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/disks/default', { disk }),
   diskAdd: (payload: { host_path: string; label?: string }) =>
@@ -793,8 +924,39 @@ export const api = {
   jfPurgePreview: () => apiFetch<JfPurgeResp>('/api/jf/purge'),
   jfPurgeRun: () => apiPost<{ ok: boolean; msg?: string; deleted?: number; error?: string }>('/api/jf/purge', { confirm: true }),
 
-  createPlayTicket: (payload: { kind: 'adult'; rel: string } | { kind: 'jf'; id: string }) =>
-    apiPost<{ ok: boolean; ticket?: string; url?: string; error?: string }>('/api/media/play-ticket', payload),
+  ownedMap: () =>
+    apiFetch<{
+      ok: boolean
+      map: Record<string, string>
+      seeding?: Array<{
+        hash: string
+        name: string
+        display_name?: string
+        size_bytes: number
+        state?: string
+      }>
+    }>('/api/owned/map'),
+  javCheckExists: (titles: string[]) =>
+    apiPost<{
+      ok: boolean
+      matches?: Record<
+        string,
+        {
+          code: string
+          in_library: boolean
+          in_qb: boolean
+          actor?: string
+          files: { name: string; size?: number }[]
+          qb_names: string[]
+        }
+      >
+    }>('/api/jav/check-exists', { titles }),
+  createPlayTicket: (
+    payload:
+      | { kind: 'adult'; rel: string }
+      | { kind: 'jf'; id: string; season?: number; episode?: number },
+  ) =>
+    apiPost<{ ok: boolean; ticket?: string; url?: string; sub_url?: string; ep_id?: string; error?: string }>('/api/media/play-ticket', payload),
   seedBankSync: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/seed/bank', {}),
   resources: (params: { status?: string; site?: string; q?: string; limit?: number }) => {
     const sp = new URLSearchParams()
@@ -804,6 +966,22 @@ export const api = {
     sp.set('limit', String(params.limit || 200))
     return apiFetch<ResourcesResp>(`/api/resources?${sp.toString()}`)
   },
+  resourceDeletePreview: (id: string) =>
+    apiFetch<{
+      ok: boolean
+      name?: string
+      qb_exists?: boolean
+      qb_name?: string
+      total_size?: number
+      save_path?: string
+      save_exists?: boolean
+      vault_path?: string
+      vault_exists?: boolean
+      media_dirs?: string[]
+      media_count?: number
+      media_files?: { path: string; name: string; size: number; exists: boolean }[]
+      error?: string
+    }>(`/api/resources/delete-preview?id=${encodeURIComponent(id)}`),
   resourceSync: (layer: 'qb' | 'disk' | 'pt', force = true) => {
     const endpoint =
       layer === 'qb'
@@ -841,6 +1019,8 @@ export const api = {
     days?: number
     files?: string[]
     ignored?: boolean
+    delete_qb?: boolean
+    delete_files?: boolean
     async?: boolean
   }) =>
     apiPost<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
@@ -871,10 +1051,27 @@ export const api = {
     if (force) sp.set('force', '1')
     if (includeAll) sp.set('all', '1')
     const qs = sp.toString()
-    return apiFetch<{ rows?: BrushCandidate[]; count?: number; strict_count?: number; error?: string; retry_after?: number }>(
-      `/api/brush/candidates${qs ? `?${qs}` : ''}`,
-    )
+    return apiFetch<{
+      rows?: BrushCandidate[]
+      count?: number
+      strict_count?: number
+      pages?: Record<string, number>
+      error?: string
+      retry_after?: number
+    }>(`/api/brush/candidates${qs ? `?${qs}` : ''}`)
   },
+  brushCandidatesMore: (mode: 'normal' | 'adult' = 'normal') =>
+    apiPost<{
+      ok: boolean
+      mode?: string
+      page?: number
+      added?: number
+      pages?: Record<string, number>
+      rows?: BrushCandidate[]
+      count?: number
+      strict_count?: number
+      error?: string
+    }>('/api/brush/candidates/more', { mode }),
   brushConfig: (patch: Record<string, unknown>) =>
     apiPost<{ ok: boolean; changed?: string[]; config?: BrushStatusResp['config']; msg?: string; error?: string }>(
       '/api/brush/config',
@@ -903,7 +1100,85 @@ export const api = {
     apiFetch<LibraryDetailResp>(`/api/library/detail?k=${encodeURIComponent(k)}&id=${encodeURIComponent(id)}`),
   organizeNow: () => apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/organize', {}),
   reidentify: (src: string) => apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/reidentify', { src }),
+  reidentifyBatch: (srcs: string[]) =>
+    apiPost<{ ok?: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>('/api/reidentify', {
+      srcs,
+      async: true,
+    }),
+  tmdbSearch: (q: string, kind: 'movie' | 'tv') =>
+    apiFetch<{ ok?: boolean; items?: TmdbSearchCandidate[]; error?: string }>(
+      `/api/tmdb/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}`,
+    ),
+  subs: () => apiFetch<SubsListResp>('/api/subs'),
+  subStatus: () => apiFetch<SubStatusResp>('/api/subs/status'),
+  subGet: (id: string) => apiFetch<{ ok: boolean; item?: SubscriptionItem; error?: string }>(`/api/subs/${encodeURIComponent(id)}`),
+  subCreate: (payload: SubCreatePayload) =>
+    apiPost<{ ok: boolean; item?: SubscriptionItem; error?: string }>('/api/subs', payload),
+  subUpdate: (id: string, patch: Partial<SubCreatePayload> & { enabled?: boolean; mark_read?: boolean; reset_done?: boolean }) =>
+    apiPatch<{ ok: boolean; item?: SubscriptionItem; error?: string }>(`/api/subs/${encodeURIComponent(id)}`, patch),
+  subDelete: (id: string) =>
+    apiDelete<{ ok: boolean; id?: string; error?: string }>(`/api/subs/${encodeURIComponent(id)}`),
+  subCheck: (id: string) =>
+    apiPost<SubCheckResp>(`/api/subs/${encodeURIComponent(id)}/check`, {}),
+  subDryrun: (id: string) =>
+    apiPost<SubDryrunResp>(`/api/subs/${encodeURIComponent(id)}/dryrun`, {}),
+  subDryrunPreview: (payload: SubCreatePayload) =>
+    apiPost<SubDryrunResp>('/api/subs/dryrun', payload),
+  subLogs: (id: string, limit = 80) =>
+    apiFetch<{ ok: boolean; items: SubLogEntry[]; error?: string }>(`/api/subs/${encodeURIComponent(id)}/log?limit=${limit}`),
+  subMarkAllRead: () => apiPost<{ ok: boolean }>('/api/subs/read', {}),
+  subLocal: (params: { tmdb_id?: number | string | null; type?: 'movie' | 'tv'; season?: number | null; title?: string }) => {
+    const sp = new URLSearchParams()
+    if (params.tmdb_id != null && String(params.tmdb_id).trim()) sp.set('tmdb_id', String(params.tmdb_id))
+    if (params.type) sp.set('type', params.type)
+    if (params.season != null) sp.set('season', String(params.season))
+    if (params.title) sp.set('title', params.title)
+    return apiFetch<SubLocalOwnedResp>(`/api/subs/local?${sp.toString()}`)
+  },
+  manualMatch: (src: string, tmdb_id: string, kind: 'movie' | 'tv') =>
+    apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/library/match', { src, tmdb_id, kind }),
   deleteLibraryEntry: (src: string) => apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/delete', { src }),
+  deleteLibraryEntries: (srcs: string[]) =>
+    apiPost<{ ok?: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>('/api/delete', {
+      srcs,
+      async: true,
+    }),
+  librarySubtitleSearch: (src: string) =>
+    apiPost<{ ok?: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
+      '/api/library/subtitle',
+      { src, action: 'search', async: true },
+    ),
+  librarySubtitleStatus: (src: string) =>
+    apiPost<SubtitleStatusResp>('/api/library/subtitle', { src, action: 'status' }),
+  librarySubtitleRefresh: (src: string) =>
+    apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/library/subtitle', { src, action: 'refresh' }),
+  librarySubtitleFiles: (src: string) =>
+    apiPost<{ ok?: boolean; files?: SubtitleFileItem[]; error?: string }>('/api/library/subtitle', {
+      src,
+      action: 'files',
+    }),
+  librarySubtitleCandidates: (src: string, file: string, query?: string, force = false) =>
+    apiPost<{ ok?: boolean; cached?: boolean; candidates?: SubtitleCandidate[]; error?: string }>('/api/library/subtitle', {
+      src,
+      action: 'candidates',
+      file,
+      query: query || '',
+      force,
+    }),
+  librarySubtitleDownload: (
+    src: string,
+    file: string,
+    opts: { file_id?: number; url?: string; ext?: string; lang?: string },
+  ) =>
+    apiPost<{ ok?: boolean; msg?: string; error?: string }>('/api/library/subtitle', {
+      src,
+      action: 'download',
+      file,
+      file_id: opts.file_id,
+      url: opts.url || '',
+      ext: opts.ext || 'srt',
+      lang: opts.lang || 'zh',
+    }),
   hotBoard: (board: string, page = 1) =>
     apiFetch<HotBoardResp>(`/api/hot?board=${encodeURIComponent(board)}&page=${page}`),
   discover: (params: {
@@ -978,6 +1253,40 @@ export const api = {
     const qs = sp.toString()
     return apiFetch<AdultFsResp>(`/api/adult/fs${qs ? `?${qs}` : ''}`)
   },
+  adultJavScrape: (rel: string, code?: string) =>
+    apiPost<{ ok: boolean; jav?: AdultJavMeta; msg?: string; error?: string }>('/api/adult/jav_scrape', {
+      rel,
+      code: code || '',
+    }),
+  adultJavScrapeBatch: (rels: string[]) =>
+    apiPost<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
+      '/api/adult/jav_scrape_batch',
+      { rels, async: true },
+    ),
+  adultDelete: (rels: string[]) =>
+    apiPost<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
+      '/api/adult/delete',
+      { rels, async: true },
+    ),
+  adultMovies: () => apiFetch<AdultMoviesResp>('/api/adult/movies'),
+  adultMoviesScan: () =>
+    apiPost<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
+      '/api/adult/movies/scan',
+      { async: true },
+    ),
+  adultHlsStart: (rel: string, t = 0) =>
+    apiPost<{ ok: boolean; sid?: string; url?: string; error?: string }>('/api/adult/hls', { rel, t }),
+  adultHlsStop: (sid: string) =>
+    apiPost<{ ok: boolean }>('/api/adult/hls/stop', { sid }),
+  javDetail: (code: string) =>
+    apiFetch<JavDetailResp>(`/api/jav/detail?code=${encodeURIComponent(code)}`),
+  qbPrefs: () => apiFetch<{ ok: boolean; prefs?: QbPrefs; error?: string }>('/api/qb/prefs'),
+  saveQbPrefs: (patch: Partial<QbPrefs>) =>
+    apiFetch<{ ok: boolean; msg?: string; error?: string }>('/api/qb/prefs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
   settings: () => apiFetch<RuntimeSettingsResp>('/api/settings'),
   saveSettings: (payload: {
     values?: Record<string, string>
@@ -1046,6 +1355,16 @@ export interface FsBrowseResp {
   }>
 }
 
+export interface AdultJavMeta {
+  code: string
+  title: string
+  date?: string
+  studio?: string
+  actresses: string[]
+  genres: string[]
+  poster_url?: string
+}
+
 export interface AdultFsFolder {
   name: string
   rel: string
@@ -1055,6 +1374,7 @@ export interface AdultFsFolder {
   video_count: number
   image_count: number
   cover_url?: string
+  jav?: AdultJavMeta | null
 }
 
 export interface AdultFsVideo {
@@ -1093,11 +1413,67 @@ export interface AdultFsOther {
   ext: string
 }
 
+export interface JavDetailResp {
+  ok: boolean
+  code: string
+  title: string
+  title_full?: string
+  date?: string
+  length?: string
+  director?: string
+  maker?: string
+  label?: string
+  series?: string
+  actresses: string[]
+  genres: string[]
+  poster_url: string
+  fanart_url: string
+  samples: string[]
+  in_lib?: boolean
+  lib_actress?: string
+  lib_rel?: string
+  error?: string
+}
+
+export interface AdultMovieItem {
+  code: string
+  title: string
+  date?: string
+  studio?: string
+  actresses: string[]
+  genres: string[]
+  rel: string
+  name: string
+  host_path?: string
+  mtime: number
+  poster_url: string
+  fanart_url?: string
+  video_count: number
+  total_size: number
+  videos: Array<{
+    name: string
+    rel: string
+    size: number
+    ext: string
+    file_url: string
+    playable_native: boolean
+  }>
+}
+
+export interface AdultMoviesResp {
+  ok: boolean
+  items: AdultMovieItem[]
+  total: number
+  unscraped: number
+  error?: string
+}
+
 export interface AdultFsResp {
   ok: boolean
   error?: string
   rel: string
   host_path?: string
+  jav?: AdultJavMeta | null
   breadcrumbs: Array<{ name: string; rel: string }>
   folders: AdultFsFolder[]
   videos: AdultFsVideo[]
@@ -1121,12 +1497,27 @@ export async function waitAsyncJob(
 ): Promise<{ ok: boolean; msg?: string; error?: string }> {
   const jobId = jobIdOf(jobRef)
   if (!jobId) return { ok: true }
-  for (let i = 0; i < 180; i++) {
+  // 心跳续期机制：只要后端持续汇报新进度就重置空闲计数，彻底避免大库巡检「假超时」
+  let lastProg = ''
+  let idleTicks = 0
+  const MAX_IDLE_TICKS = 220 // 连续 ~154 秒无任何新进展才判定卡死
+  const MAX_TOTAL_TICKS = 900 // 最长 10.5 分钟硬上限
+  for (let i = 0; i < MAX_TOTAL_TICKS; i++) {
     await new Promise((r) => setTimeout(r, 700))
     const resp = await api.taskPoll(jobId)
     const j = resp.job
-    if (!j) continue
-    const prog = j.msg || j.progress || ''
+    if (!j) {
+      idleTicks++
+      if (idleTicks >= MAX_IDLE_TICKS) break
+      continue
+    }
+    const prog = String(j.msg || j.progress || '')
+    if (prog && prog !== lastProg) {
+      lastProg = prog
+      idleTicks = 0
+    } else {
+      idleTicks++
+    }
     if (prog && onProgress) onProgress(prog)
     const st = j.state || j.status || ''
     if (st === 'done' || st === 'error' || st === 'failed') {
@@ -1138,8 +1529,9 @@ export async function waitAsyncJob(
         error: res.error || j.error || (!isOk ? '后台任务执行失败' : undefined),
       }
     }
+    if (idleTicks >= MAX_IDLE_TICKS) break
   }
-  return { ok: false, error: '后台任务等待超时，请稍后刷新查看' }
+  return { ok: false, error: '后台任务长时间无响应，请稍后刷新查看' }
 }
 
 /**
@@ -1149,10 +1541,13 @@ export async function streamMetaBatch(
   titles: string[],
   onItem: (title: string, meta: MetaItem) => void,
   signal?: AbortSignal,
+  opts?: { jav?: boolean },
 ) {
   if (!titles.length) return
   const sp = new URLSearchParams()
   for (const t of titles.slice(0, 20)) sp.append('t', t)
+  if (opts?.jav === false) sp.set('jav', '0')
+  else if (opts?.jav === true) sp.set('jav', '1')
   const res = await fetch(apiUrl(`/api/meta/batch?${sp.toString()}`), {
     credentials: 'same-origin',
     cache: 'no-store',
@@ -1188,6 +1583,9 @@ export async function streamMetaBatch(
                 tmdb_id?: number | string
                 poster?: string
                 in_lib?: boolean
+                jav_code?: string
+                actresses?: string[]
+                genres?: string[]
               }
             }
           }
@@ -1207,6 +1605,8 @@ export async function streamMetaBatch(
               episode: p?.episode ?? null,
               overview: m.overview || '',
               in_lib: m.in_lib,
+              jav_code: m.jav_code,
+              actresses: m.actresses,
             })
           }
         } catch {
@@ -1249,4 +1649,211 @@ export function jfOpenUrl(params: {
   if (params.path) sp.set('path', params.path)
   const qs = sp.toString()
   return apiUrl(qs ? `/jf?${qs}` : '/jf')
+}
+
+/* -------------------- Subscription DTOs -------------------- */
+
+export interface SubTarget {
+  tmdb_id?: number | null
+  imdb_id?: string
+  type: 'movie' | 'tv'
+  title: string
+  original_title?: string
+  year?: number | null
+  season?: number | null
+  aliases: string[]
+  poster?: string
+  total_episodes?: number
+  aired_episodes?: number
+  air_dates?: Record<string, string>
+  tv_status?: string
+}
+
+export interface SubDest {
+  disk: string
+  cat_key: string
+  cat_path: string
+}
+
+export interface SubRule {
+  res: string[]
+  subtitle: 'any' | 'zh'
+  subtitle_loose: boolean
+  include: string[]
+  exclude: string[]
+  min_gb: number
+  max_gb: number
+  free_only: boolean
+  policy: 'strict' | 'wait'
+  wait_hours: number
+  backfill: boolean
+  start_episode: number
+}
+
+export interface SubQbProgress {
+  status: 'downloading' | 'paused' | 'stalled' | 'error' | 'pending_organize' | string
+  label: string
+  progress: number
+  state?: string
+}
+
+export interface SubGrabbedItem {
+  hash: string
+  key?: string
+  name: string
+  source?: string
+  res?: string
+  sub?: string
+  ep?: string
+  at: string
+  status?: 'qb' | 'library' | 'removed' | string
+  qb_status?: string
+  qb_label?: string
+  progress?: number
+}
+
+export interface SubEpisodeState {
+  got: string
+  hash?: string
+  title?: string
+  at?: string
+}
+
+export interface SubState {
+  tier: 'hot' | 'warm' | 'cold'
+  next_check_at: string
+  last_check_at: string
+  last_hit_at: string
+  last_error: string
+  disk_paused: boolean
+  alias_cursor: number
+  episodes: Record<string, SubEpisodeState>
+  grabbed: SubGrabbedItem[]
+  done: boolean
+  unread_hits: number
+}
+
+export interface SubscriptionItem {
+  id: string
+  enabled: boolean
+  created_at: string
+  target: SubTarget
+  dest: SubDest
+  sources: string[]
+  rule: SubRule
+  schedule: { hot_interval_min: number }
+  state: SubState
+  local_owned?: boolean
+  local_episodes?: number[]
+  ep_qb?: Record<string, SubQbProgress>
+  movie_qb?: SubQbProgress | null
+}
+
+export interface SubLocalOwnedResp {
+  ok: boolean
+  owned: boolean
+  episodes: number[]
+  count: number
+  max_ep: number
+  next_ep: number
+}
+
+export interface SubCreatePayload {
+  enabled?: boolean
+  target: Partial<SubTarget> & { title: string; type: 'movie' | 'tv' }
+  dest: Partial<SubDest>
+  sources: string[]
+  rule: Partial<SubRule>
+  schedule?: { hot_interval_min?: number }
+}
+
+export interface SubStatusSummary {
+  running: boolean
+  total: number
+  max_subs: number
+  active: number
+  paused: number
+  done: number
+  errored: number
+  unread_hits: number
+  tiers: { hot: number; warm: number; cold: number }
+  next_check_at: string
+  mteam_req_10m: number
+  mteam_per_min: number
+  throttle: { active: boolean; left_sec: number; level: number }
+  token_bucket: {
+    total_limit: number
+    total_used: number
+    channels: Record<string, { used: number; limit: number }>
+  }
+  feed: {
+    last_run_at: string
+    next_run_at: string
+    last_rows_normal: number
+    last_rows_adult: number
+    last_hits: number
+    last_error: string
+  }
+}
+
+export interface SubStatusResp extends SubStatusSummary {
+  ok: boolean
+}
+
+export interface SubsListResp {
+  ok: boolean
+  items: SubscriptionItem[]
+  max_subs: number
+  summary: SubStatusSummary
+}
+
+export interface SubCheckResp {
+  ok: boolean
+  query?: string
+  scanned?: number
+  grabbed?: string[]
+  errors?: string[]
+  error?: string
+}
+
+export interface SubDryrunItem {
+  title: string
+  small_descr?: string
+  source: string
+  url: string
+  size: string
+  size_bytes: number
+  seeders: number
+  free: boolean
+  discount?: string
+  res: string
+  sub_zh: boolean
+  sub_certain: string
+  sub_label: string
+  season?: number | null
+  ep_start?: number | null
+  ep_end?: number | null
+  is_pack: boolean
+  matched: boolean
+  match_reason: string
+  decision: 'download' | 'skip'
+  reason: string
+  score: number
+}
+
+export interface SubDryrunResp {
+  ok: boolean
+  query?: string
+  total?: number
+  would_download?: number
+  errors?: string[]
+  items?: SubDryrunItem[]
+  error?: string
+}
+
+export interface SubLogEntry {
+  at: string
+  kind: 'check' | 'hit' | 'filter' | 'add' | 'error' | 'info' | string
+  message: string
+  detail?: Record<string, unknown>
 }

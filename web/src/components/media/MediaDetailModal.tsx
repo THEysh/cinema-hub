@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import { Calendar, Check, Clock, Film, Search, Star, X } from 'lucide-react'
+import { BellRing, Calendar, Check, Clock, Film, Plus, Search, Star, X, Zap } from 'lucide-react'
 import { api, posterUrl, type TmdbItem } from '@/lib/api'
+import { loadSmartPickPrefs, smartPickSummaryLabel, type SmartPickPrefs } from '@/lib/smartPick'
+import { SmartPickPanel } from '@/components/media/SmartPickPanel'
+import { SubFormDrawer } from '@/components/subscriptions/SubFormDrawer'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -17,7 +20,18 @@ interface MediaDetailModalProps {
 
 export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
   const navigate = useNavigate()
+  const qc = useQueryClient()
   const [seasonNum, setSeasonNum] = useState<number | null>(null)
+  const [smartOpen, setSmartOpen] = useState(false)
+  const [smartPrefs, setSmartPrefs] = useState<SmartPickPrefs>(() => loadSmartPickPrefs())
+  const [subDrawerOpen, setSubDrawerOpen] = useState(false)
+
+  const subsQ = useQuery({
+    queryKey: ['subs'],
+    queryFn: api.subs,
+    enabled: !!item,
+    staleTime: 30_000,
+  })
 
   const detailQ = useQuery({
     queryKey: ['tmdb-detail', item?.kind, item?.id],
@@ -41,9 +55,10 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
     }
   }, [item, detailQ.data, seasonNum])
 
-  // Reset season when switching item
+  // Reset season & smart pick panel when switching item
   useEffect(() => {
     setSeasonNum(null)
+    setSmartOpen(false)
   }, [item?.id, item?.kind])
 
   const seasonQ = useQuery({
@@ -55,7 +70,12 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
 
   const goSearch = (q: string) => {
     onClose()
-    navigate(`/search?q=${encodeURIComponent(q)}`)
+    const sp = new URLSearchParams({ q })
+    if (detail?.id != null && String(detail.id).trim()) {
+      sp.set('tmdb_id', String(detail.id).trim())
+      sp.set('kind', detail.kind === 'tv' ? 'tv' : 'movie')
+    }
+    navigate(`/search?${sp.toString()}`)
   }
 
   const goLibrary = (q: string) => {
@@ -72,7 +92,18 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
   const runtime = detailQ.data?.detail?.runtime
   const episodes = seasonQ.data?.season?.episodes || []
 
+  const existingSub = (subsQ.data?.items || []).find((s) => {
+    if (!item) return false
+    const sameId = s.target.tmdb_id != null && String(s.target.tmdb_id) === String(item.id)
+    if (!sameId) return false
+    if (item.kind === 'tv') {
+      return s.target.season == null || s.target.season === (seasonNum ?? 1)
+    }
+    return s.target.type === 'movie'
+  }) || null
+
   return (
+    <>
     <ModalShell open={!!item} onOpenChange={(o) => !o && onClose()} maxWidthClass="md:max-w-3xl">
           <DialogPrimitive.Title className="sr-only">
             {detail?.title || '影片详情'}
@@ -170,9 +201,32 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
 
               {/* Action Bar */}
               <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                <Button size="lg" onClick={() => goSearch(detail?.title || '')}>
+                <Button size="lg" onClick={() => setSmartOpen((v) => !v)}>
+                  <Zap className="h-4 w-4" />
+                  智能挑种{detail?.kind === 'tv' && seasonNum ? ` 第${seasonNum}季` : ''}（{smartPickSummaryLabel(smartPrefs)}）
+                </Button>
+                <Button
+                  size="lg"
+                  variant={existingSub ? 'secondary' : 'outline'}
+                  className={existingSub ? 'text-emerald-300 border-emerald-500/35' : 'border-blue-500/40 text-blue-200 hover:bg-blue-500/15'}
+                  onClick={() => setSubDrawerOpen(true)}
+                >
+                  {existingSub ? (
+                    <>
+                      <Check className="h-4 w-4" />
+                      已订阅 ✓
+                    </>
+                  ) : (
+                    <>
+                      <BellRing className="h-4 w-4" />
+                      <Plus className="h-3.5 w-3.5 -ml-1" />
+                      订阅
+                    </>
+                  )}
+                </Button>
+                <Button size="lg" variant="secondary" onClick={() => goSearch(detail?.title || '')}>
                   <Search className="h-4 w-4" />
-                  搜索下载资源
+                  手动搜资源
                 </Button>
                 {detail?.original && detail.original !== detail.title && (
                   <Button size="lg" variant="secondary" onClick={() => goSearch(detail.original!)}>
@@ -186,6 +240,22 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
                   </Button>
                 )}
               </div>
+
+              {/* Inline Smart Pick Top 5 Panel */}
+              {smartOpen && detail && (
+                <SmartPickPanel
+                  title={detail.title || ''}
+                  original={detail.original}
+                  year={detail.year || (detail.date ? String(detail.date).slice(0, 4) : undefined)}
+                  kind={detail.kind === 'tv' ? 'tv' : 'movie'}
+                  tmdbId={detail.id}
+                  season={detail.kind === 'tv' ? seasonNum : null}
+                  prefs={smartPrefs}
+                  onPrefsChange={setSmartPrefs}
+                  onOpenSearchPage={goSearch}
+                  onCollapse={() => setSmartOpen(false)}
+                />
+              )}
 
               {/* Overview */}
               <div className="mt-6">
@@ -327,5 +397,29 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
             </div>
           </div>
     </ModalShell>
+
+    <SubFormDrawer
+      open={subDrawerOpen}
+      onClose={() => setSubDrawerOpen(false)}
+      editing={existingSub}
+      prefill={
+        detail
+          ? {
+              tmdb_id: detail.id,
+              type: detail.kind === 'tv' ? 'tv' : 'movie',
+              title: detail.title || '',
+              original_title: detail.original || '',
+              year: detail.year || (detail.date ? String(detail.date).slice(0, 4) : ''),
+              season: null,
+              poster: detail.poster || '',
+            }
+          : null
+      }
+      onSaved={() => {
+        qc.invalidateQueries({ queryKey: ['subs'] })
+        qc.invalidateQueries({ queryKey: ['sub-status'] })
+      }}
+    />
+    </>
   )
 }

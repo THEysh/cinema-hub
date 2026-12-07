@@ -1,6 +1,18 @@
 #!/bin/sh
-# Jellyfin 启动前置：把 ffmpeg 换成包装脚本（降探测体积，治拖动卡顿）。
+# Jellyfin 启动前置：
+# 1) 同步宿主机 /config/fonts 里的中文字体到系统字体目录，解决服务端烧录中文字幕变框框（□□□）；
+# 2) 把 ffmpeg 换成包装脚本（降探测体积，治拖动卡顿）。
 # 由 entrypoint 在 `exec /init` 之前调用，必须幂等（容器可能重启）。
+
+if [ -d /config/fonts ]; then
+    mkdir -p /usr/share/fonts/truetype/zh
+    for f in /config/fonts/*.ttf /config/fonts/*.ttc /config/fonts/*.otf; do
+        [ -f "$f" ] || continue
+        ln -sf "$f" "/usr/share/fonts/truetype/zh/$(basename "$f")"
+    done
+    command -v fc-cache >/dev/null 2>&1 && fc-cache -f >/dev/null 2>&1 || true
+    echo "[ffmpeg-setup] 已同步中文字体到 /usr/share/fonts/truetype/zh"
+fi
 
 SRC=/usr/lib/jellyfin-ffmpeg/ffmpeg
 REAL=/usr/lib/jellyfin-ffmpeg/ffmpeg.real

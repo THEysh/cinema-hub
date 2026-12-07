@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
-import { NavLink, Outlet, useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
+  BellRing,
   Compass,
   Download,
   ExternalLink,
@@ -10,30 +11,91 @@ import {
   HardDrive,
   PlayCircle,
   Search,
-  Settings,
   Sparkles,
 } from 'lucide-react'
 import { api, apiUrl, resolvePortalUrls } from '@/lib/api'
+import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
 import { DownloadDrawer } from '@/components/downloads/DownloadDrawer'
-import { ClientSettingsModal } from '@/components/shared/ClientSettingsModal'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { Badge } from '@/components/ui/badge'
 
 const NAV_ITEMS = [
   { to: '/discover', label: '发现', icon: Compass, desc: '影院热榜与探索' },
   { to: '/search', label: '搜片', icon: Search, desc: '全站资源聚合' },
+  { to: '/subscriptions', label: '订阅', icon: BellRing, desc: '自动追更与新片追踪' },
   { to: '/library', label: '片库', icon: Film, desc: '已入库媒体墙' },
   { to: '/admin', label: '管理', icon: HardDrive, desc: '磁盘 · 运维 · 刷流' },
 ] as const
 
 export function AppShell() {
   const navigate = useNavigate()
+  const location = useLocation()
+  const navType = useNavigationType()
   const toggleDownloads = useAppStore((s) => s.toggleDownloads)
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardAutoDismissed, setWizardAutoDismissed] = useState(false)
+
+  // Global SPA scroll position memory: restores previous scrollY on back/forward (POP)
+  const routeKey = `${location.pathname}${location.search}`
+  const prevPathRef = useRef(location.pathname)
+  const restoringRouteRef = useRef(false)
+
+  useEffect(() => {
+    try {
+      if ('scrollRestoration' in window.history) {
+        window.history.scrollRestoration = 'manual'
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    let timer = 0
+    const onScroll = () => {
+      if (restoringRouteRef.current) return
+      if (timer) return
+      timer = window.setTimeout(() => {
+        timer = 0
+        if (!restoringRouteRef.current) {
+          saveRouteScroll(routeKey, window.scrollY)
+        }
+      }, 120)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (timer) window.clearTimeout(timer)
+      window.removeEventListener('scroll', onScroll)
+    }
+  }, [routeKey])
+
+  useEffect(() => {
+    const prevPath = prevPathRef.current
+    prevPathRef.current = location.pathname
+    // AdultFolderBrowser handles its own exact data-ready scroll restore for view=fs
+    if (location.pathname === '/library' && location.search.includes('view=fs')) {
+      return
+    }
+    if (navType === 'POP') {
+      const saved = loadRouteScroll(routeKey)
+      if (saved != null && saved > 0) {
+        restoringRouteRef.current = true
+        const cancel = restoreScrollWhenReady(saved, 700)
+        const unlock = window.setTimeout(() => {
+          restoringRouteRef.current = false
+        }, 720)
+        return () => {
+          cancel()
+          window.clearTimeout(unlock)
+          restoringRouteRef.current = false
+        }
+      }
+    } else if (navType === 'PUSH' && prevPath !== location.pathname) {
+      return restoreScrollWhenReady(0)
+    }
+  }, [routeKey, location.pathname, location.search, navType])
 
   const pingQ = useQuery({ queryKey: ['ping'], queryFn: api.ping, staleTime: 60_000 })
   const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, staleTime: 300_000 })
@@ -58,6 +120,12 @@ export function AppShell() {
     refetchInterval: 8000,
     refetchIntervalInBackground: false,
   })
+  const subStQ = useQuery({
+    queryKey: ['sub-status'],
+    queryFn: api.subStatus,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  })
 
   // Global "/" shortcut to jump to Search
   useEffect(() => {
@@ -71,7 +139,8 @@ export function AppShell() {
     return () => window.removeEventListener('keydown', onKey)
   }, [navigate])
 
-  const smartHasAlert = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'warn')
+  const smartHasAlert = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'alert')
+  const subHasUnread = (subStQ.data?.unread_hits || 0) > 0
   const jobs = jobsQ.data?.jobs || jobsQ.data?.items || []
   const dlSpeed = brushStQ.data?.qb?.dl_speed || 0
   const activeCount = jobs.filter((j) => !(typeof j.done === 'boolean' ? j.done : (j.progress || 0) >= 99.99)).length
@@ -82,9 +151,14 @@ export function AppShell() {
     <div className="cinema-canvas min-h-screen text-slate-100 flex flex-col md:flex-row">
       {/* Desktop Cinema Sidebar */}
       <aside className="hidden md:flex md:w-[228px] md:shrink-0 md:flex-col border-r border-white/[0.06] bg-[#0B0E15]/90 backdrop-blur-xl sticky top-0 h-screen">
-        {/* Brand */}
-        <div className="flex items-center gap-3 px-5 py-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 shadow-lg shadow-blue-600/30">
+        {/* Brand (click to refresh page) */}
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          title="点击刷新当前页面"
+          className="group flex w-full items-center gap-3 px-5 py-5 text-left transition-opacity hover:opacity-90 cursor-pointer"
+        >
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 shadow-lg shadow-blue-600/30 transition-transform duration-300 group-hover:scale-105 group-active:rotate-180">
             <Sparkles className="h-4.5 w-4.5 text-white" />
           </div>
           <div className="min-w-0">
@@ -94,9 +168,11 @@ export function AppShell() {
                 v2
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 truncate">Cinema Media Hub</p>
+            <p className="text-[11px] text-slate-500 truncate group-hover:text-slate-400">
+              Cinema Media Hub · 点此刷新
+            </p>
           </div>
-        </div>
+        </button>
 
         {/* Main Navigation */}
         <nav className="flex-1 space-y-1 px-3 py-2">
@@ -121,6 +197,9 @@ export function AppShell() {
                   <Icon className={cn('h-4.5 w-4.5', isActive ? 'text-blue-400' : 'text-slate-400 group-hover:text-slate-200')} />
                   <span>{label}</span>
                   {to === '/admin' && smartHasAlert && (
+                    <span className="ml-auto h-2 w-2 rounded-full bg-red-500 shadow-[0_0_8px_#ef4444]" />
+                  )}
+                  {to === '/subscriptions' && subHasUnread && (
                     <span className="ml-auto h-2 w-2 rounded-full bg-red-500 shadow-[0_0_8px_#ef4444]" />
                   )}
                 </>
@@ -171,14 +250,6 @@ export function AppShell() {
               <ExternalLink className="h-3 w-3 opacity-60" />
             </a>
           )}
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
-          >
-            <Settings className="h-3.5 w-3.5 text-slate-400" />
-            播放器与客户端设置
-          </button>
         </div>
       </aside>
 
@@ -189,13 +260,18 @@ export function AppShell() {
           className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-white/[0.06] bg-[#090B10]/80 px-4 py-3 backdrop-blur-xl md:px-7"
           style={{ paddingTop: 'calc(12px + var(--safe-top))' }}
         >
-          {/* Mobile Brand */}
-          <div className="flex items-center gap-2 md:hidden">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600">
+          {/* Mobile Brand (click to refresh page) */}
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            title="点击刷新当前页面"
+            className="group flex items-center gap-2 md:hidden cursor-pointer"
+          >
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 transition-transform duration-300 group-active:rotate-180">
               <Sparkles className="h-3.5 w-3.5 text-white" />
             </div>
             <span className="text-sm font-semibold text-white">找片助手</span>
-          </div>
+          </button>
 
           {/* Quick Search Trigger */}
           <button
@@ -212,14 +288,6 @@ export function AppShell() {
 
           {/* Right controls: Mobile quick links + Scope + Global Download Drawer Pill */}
           <div className="ml-auto flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="客户端设置"
-              className="inline-flex md:hidden items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] p-1.5 text-slate-300 hover:bg-white/[0.08] hover:text-white cursor-pointer"
-            >
-              <Settings className="h-4 w-4" />
-            </button>
             <a
               href={apiUrl('/stream/')}
               target="_blank"
@@ -292,14 +360,15 @@ export function AppShell() {
             {to === '/admin' && smartHasAlert && (
               <span className="absolute right-3 top-1 h-2 w-2 rounded-full bg-red-500" />
             )}
+            {to === '/subscriptions' && subHasUnread && (
+              <span className="absolute right-3 top-1 h-2 w-2 rounded-full bg-red-500" />
+            )}
           </NavLink>
         ))}
       </nav>
 
       {/* Global Download Queue Drawer */}
       <DownloadDrawer />
-      {/* Client & External Player Settings Modal */}
-      <ClientSettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
       {/* First-run Setup Wizard Modal */}
       <SetupWizardModal
         open={wizardOpen}

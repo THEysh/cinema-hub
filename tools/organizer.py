@@ -45,6 +45,10 @@ import urllib.parse
 import urllib.request
 
 try:
+    import jav_meta
+except ImportError:
+    jav_meta = None
+try:
     import disk_manager
 except ImportError:
     disk_manager = None
@@ -328,7 +332,7 @@ def structural_roots():
                     cats.append(str(_c))
     except NameError:
         pass
-    for cat in dict.fromkeys(cats):
+    for cat in dict.fromkeys(cats + ["adult/movies", "adult/里番", "adult/OnlyFans", "adult/ShortVideo"]):
         parts = str(cat or "").strip("/").split("/")
         if len(parts) < 2 or parts[0] not in KIND_DIRS:
             continue
@@ -542,6 +546,8 @@ CATEGORY_TREE = {
     "tv/亚洲剧": "tv", "tv/未分类": "tv",
     "music/未分类": "music", "music/Album": "music",
     "music/Album/Compilation": "music", "music/EP": "music", "music/Single": "music",
+    "adult/movies": "adult", "adult/里番": "adult",
+    "adult/OnlyFans": "adult", "adult/ShortVideo": "adult",
 }
 
 # 运行时注册表：下载目录 → kind（None = 多种可能，按内容判）
@@ -3480,10 +3486,24 @@ def hardlink(src, dst, force=False, why=None):
         #   跨卷（EXDEV）是唯一「复制是对的」的情形；其余一律如实失败，
         #   由调用方回滚并报错 —— 让用户看见，比静默多占几十 GB 好。
         if getattr(exc, "errno", None) == errno.EXDEV or getattr(exc, "winerror", None) == 17:
-            print(f"[organizer] 跨卷（EXDEV），改用复制：{os.path.basename(src)} → "
+            print(f"[organizer] 跨卷（EXDEV），改用原子复制：{os.path.basename(src)} → "
                   f"{os.path.basename(dst)}（会多占一份空间）", flush=True)
-            shutil.copy2(src, dst)
-            return "copied"
+            tmp_dst = dst + ".part.tmp"
+            try:
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
+                return "copied"
+            except OSError as cexc:
+                try:
+                    if os.path.exists(tmp_dst):
+                        os.remove(tmp_dst)
+                except OSError:
+                    pass
+                print(f"[organizer] 跨卷复制失败 {os.path.basename(src)}: "
+                      f"{type(cexc).__name__}: {cexc}", flush=True)
+                if why is not None:
+                    why["error"] = f"{type(cexc).__name__}: {cexc}"
+                return "failed"
         print(f"[organizer] 建链接失败 {os.path.basename(src)}: "
               f"{type(exc).__name__}: {exc}", flush=True)
         if why is not None:
@@ -4942,13 +4962,38 @@ def classify_leaf(name, kind="tv"):
     return leaf
 
 
+_ADULT_ANIME_RE = re.compile(r"(?:里番|裏番|hentai|h[-_ ]?anime|动画|動畫|动漫|動漫|OVA)", re.I)
+_ADULT_OF_RE = re.compile(r"(?:onlyfans|fansly|myclub|myfans|fantia|candfans)", re.I)
+
+
+def classify_adult_leaf(name, source_cat=None):
+    """成人资源智能二级分类（零网络请求）：
+      1. 含合法番号 或 站内标签为有码/无码/AV → movies（进番号影片墙）
+      2. H-动漫 / 里番 → 里番
+      3. OnlyFans / Fansly / 写真 → OnlyFans
+      4. 其余 → 默认成人子目录（ShortVideo 等）
+    """
+    src = str(source_cat or "").strip()
+    title = str(name or "").strip()
+    if src in ("H-动漫", "里番", "动漫", "动画") or _ADULT_ANIME_RE.search(title):
+        return "里番"
+    if _ADULT_OF_RE.search(title) or src in ("写真影集", "写真图集", "OnlyFans"):
+        return "OnlyFans"
+    if src in ("有码", "无码", "AV", "movies"):
+        return "movies"
+    if jav_meta and title and jav_meta.extract_code(title):
+        return "movies"
+    return ADULT_DEFAULT_SUB or "ShortVideo"
+
+
 def dl_target(kind, leaf=None, name=None):
     """算出下载落点目录（downloads 下的相对路径）。
 
     规则（顺序不能改）：
-      ① 叶子缺失或只是「未分类/其他」→ 用 classify_leaf 识别补一次；
-      ② 拼出 kind/leaf，**必须已在分类注册表里**才用；
-      ③ 否则退回 kind（一层）。
+      ① 若 leaf 已带 `kind/` 前缀（如前端传 `adult/movies` / `tv/日番`），先剥离前缀；
+      ② 叶子缺失或只是「未分类/其他」→ 成人走 classify_adult_leaf，影视走 classify_leaf；
+      ③ 拼出 kind/leaf，**必须已在分类注册表里**才用；
+      ④ 否则退回 kind（一层）。
     ★ 任何情况下都不会返回未注册目录 —— 未注册会落到 media/other，
       Jellyfin 直接看不见，等于白下。这是硬约束。
     """
@@ -4956,10 +5001,17 @@ def dl_target(kind, leaf=None, name=None):
     if kind not in KIND_DIRS:
         return DEFAULT_KIND
     leaf = (leaf or "").strip().strip("/")
+    if leaf == kind:
+        leaf = ""
+    elif leaf.startswith(kind + "/"):
+        leaf = leaf[len(kind) + 1:].strip("/")
     if (not leaf) or leaf in ("未分类", "其他"):
-        got = classify_leaf(name, kind) if name else None
-        if got:
-            leaf = got
+        if kind == "adult":
+            leaf = classify_adult_leaf(name)
+        else:
+            got = classify_leaf(name, kind) if name else None
+            if got:
+                leaf = got
     if leaf and cat_kind(kind + "/" + leaf) is not None:
         return kind + "/" + leaf
     return kind
@@ -5416,6 +5468,59 @@ def _write_nfo(folder, meta):
         with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
     except OSError:
+        pass
+
+
+JAV_SCRAPE = (os.environ.get("JAV_SCRAPE") or "1").strip()
+
+
+def _extract_jav_code(name, files):
+    """从条目名/内部文件名提取番号；认不出返回 None（jav_meta 缺失也回 None）。"""
+    if not jav_meta:
+        return None
+    for cand in (name, os.path.basename(files[0]) if files else None):
+        if not cand:
+            continue
+        code = jav_meta.extract_code(os.path.splitext(cand)[0])
+        if code:
+            return code
+    return None
+
+
+def _write_jav_nfo(folder, code, refresh=False):
+    """成人番号条目：写 JAV movie.nfo + 竖版 poster + 横版 fanart（原子写）。失败静默。"""
+    if not jav_meta or not code:
+        return
+    try:
+        jm = jav_meta.get_meta(code, refresh=refresh)
+    except Exception:
+        return
+    if not jm:
+        return
+    try:
+        os.makedirs(folder, exist_ok=True)
+        nfo_p = os.path.join(folder, "movie.nfo")
+        tmp_nfo = nfo_p + ".tmp"
+        with open(tmp_nfo, "w", encoding="utf-8") as fh:
+            fh.write(jav_meta.build_nfo(jm))
+        os.replace(tmp_nfo, nfo_p)
+    except OSError:
+        return
+    try:
+        p = jav_meta.get_poster_path(code, refresh=refresh)
+        if p:
+            dst_p = os.path.join(folder, "poster.jpg")
+            shutil.copyfile(p, dst_p + ".tmp")
+            os.replace(dst_p + ".tmp", dst_p)
+    except Exception:
+        pass
+    try:
+        f = jav_meta.get_fanart_path(code, refresh=refresh)
+        if f:
+            dst_f = os.path.join(folder, "fanart.jpg")
+            shutil.copyfile(f, dst_f + ".tmp")
+            os.replace(dst_f + ".tmp", dst_f)
+    except Exception:
         pass
 
 
@@ -6143,11 +6248,14 @@ def _organize_entry_impl(path, cat, infer_kind=False):
             print(f"[organizer] 根目录条目「{name}」识别为 {kind}"
                   f"（{(meta or {}).get('title') or '—'}）→ {disk_media_root(disk_id, kind)}", flush=True)
     dest_root = disk_media_root(disk_id, kind)
-    # 成人区默认收进「里番/」子目录（两层结构见 KIND_DIRS 注释）。只影响
-    # 新入库的条目；已有记录 relocate 时 dest_root 仍是 adult 根，subdir
-    # 由调用方指定（如 "movies"）。
-    if kind == "adult" and ADULT_DEFAULT_SUB:
-        dest_root = os.path.join(dest_root, adult_sub_dir(dest_root))
+    if kind == "adult":
+        # 成人区带二级分类（adult/movies、adult/里番、adult/OnlyFans、adult/ShortVideo）时
+        # media 侧镜像保留该二级目录，避免因在 CATEGORY_TREE 中而退回默认 ShortVideo。
+        _cparts = [p for p in str(cat or "").strip("/").split("/") if p]
+        if len(_cparts) >= 2 and _cparts[0] == "adult":
+            dest_root = user_cat_media_root(cat, disk_id=disk_id)
+        elif ADULT_DEFAULT_SUB:
+            dest_root = os.path.join(dest_root, adult_sub_dir(dest_root))
     # 用户自建分类：media 侧保留分类层级（media/tv/日番/长篇连载/<剧名>/…）。
     # 放在 adult 默认子目录之后 —— 用户显式选的分类优先于「成人默认进里番」。
     if is_user_cat(cat):
@@ -6301,13 +6409,52 @@ def _organize_entry_impl(path, cat, infer_kind=False):
                         "original": tm.get("original") or "",
                         "tmdb_id": tm.get("tmdb_id") or "",
                         "kind": "movies"}
+        # JAV 番号识别（成人区）：番号在 TMDB 不存在（见上），改走 JavBus ——
+        # 确认番号存在才建「番号/」目录并写 JAV nfo+海报（渐进增强），
+        # 认不出/查不到维持原样平铺，绝不动普通成人条目。
+        # ★ 单文件与单/双视频文件夹（如 SSIS-001/SSIS-001.mp4 + sample）都支持；
+        #   多视频合集（>3 个视频，如月度合集）跳过，保持原样目录。
+        # ★ 成人番号优先识别：哪怕前面通用电影解析器从「ABP-159 片名...」里拆出了 title，
+        #   只要 kind == "adult" 且能抽出规范番号，必须优先走 JAV 刮削并归入 adult/movies/<女优>/<番号>/，
+        #   绝不能被普通电影标题拦截而掉进 ShortVideo！
+        if kind == "adult" and JAV_SCRAPE == "1" and not (meta and meta.get("jav")):
+            _av_vids = [p for p in files if os.path.splitext(p)[1].lower() in VIDEO_EXT]
+            if len(_av_vids) <= 3:
+                _jc = _extract_jav_code(name, _av_vids or files)
+                if _jc:
+                    _jm = None
+                    try:
+                        _jm = jav_meta.get_meta(_jc) if jav_meta else None
+                    except Exception:
+                        _jm = None
+                    if _jm and _jm.get("title"):
+                        _acts = [str(a).strip() for a in (_jm.get("actresses") or []) if str(a).strip()]
+                        _actor_dir = _safe_name(_acts[0]) if _acts else "未知"
+                        if not _actor_dir:
+                            _actor_dir = "未知"
+                    else:
+                        # 即使 JavBus 暂时超时/未收录，只要确认是番号片，也归入 adult/movies/未知/<番号>/
+                        # 供影片墙「扫描补刮」后续补齐，绝不丢进 ShortVideo
+                        _actor_dir = "未知"
+                    meta = {"title": _jc, "year": "", "kind": "adult",
+                            "jav": True, "jav_code": _jc, "jav_actor": _actor_dir}
         if meta and meta.get("title"):
             folder = meta["title"]
             recognized = True
             if meta.get("year"):
                 folder = f"{folder} ({meta['year']})"
             folder = _safe_name(folder)
-            dest_root = os.path.join(dest_root, folder)
+            if meta.get("jav") and meta.get("jav_actor"):
+                # 兜底纠偏：哪怕番号片被下在顶层 downloads/adult/ 或 downloads/adult/ShortVideo/，
+                # 只要确认是 JAV 番号片，整理时直接归入 media/adult/movies/<女优>/<番号>/，
+                # 不让它掉进 ShortVideo 导致影片墙扫不到。
+                cat_clean = _zs_clean(str(cat or "")).strip("/")
+                if cat_clean in ("adult", "adult/ShortVideo", "adult/短视频"):
+                    dest_root = os.path.join(disk_media_root(disk_id, "adult"), "movies")
+                    cat = "adult/movies"
+                dest_root = os.path.join(dest_root, meta["jav_actor"], folder)
+            else:
+                dest_root = os.path.join(dest_root, folder)
             # 视频主文件也改名成「片名 (年份).ext」。Jellyfin 本来靠目录名就能认，
             # 但规范文件名让「下载区 ↔ 媒体库」一眼对得上，也避免只读文件名的
             # 客户端把一串发布组标签当标题。
@@ -6480,11 +6627,14 @@ def _organize_entry_impl(path, cat, infer_kind=False):
                 nfo_dir = os.path.dirname(nfo_dir)
         else:
             nfo_dir = os.path.dirname(target) if target else dest_root
-        _write_nfo(nfo_dir, meta)
-        # 顺手落一张 poster.jpg：Jellyfin 的本地图片读取器会直接用它，不必等它
-        # 去 TMDB 的图片 CDN 慢慢下（那条链是异步的，这正是「海报晚几秒才出」
-        # 的原因）。失败静默 —— 图没有也能刮，不能让入库因为一张图失败。
-        _save_local_poster(nfo_dir, meta)
+        if meta.get("jav"):
+            _write_jav_nfo(nfo_dir, meta.get("jav_code") or meta["title"])
+        else:
+            _write_nfo(nfo_dir, meta)
+            # 顺手落一张 poster.jpg：Jellyfin 的本地图片读取器会直接用它，不必等它
+            # 去 TMDB 的图片 CDN 慢慢下（那条链是异步的，这正是「海报晚几秒才出」
+            # 的原因）。失败静默 —— 图没有也能刮，不能让入库因为一张图失败。
+            _save_local_poster(nfo_dir, meta)
 
     rec = {"src": name, "category": cat, "kind": kind, "target": target,
            "files": linked, "ts": time.time(), "ok": True,
@@ -6779,10 +6929,13 @@ def scan_once(force=False):
                 if name.lower() in _roots_low:
                     _warn_case_dir(dl_root, name, _roots_low[name.lower()])
                     continue
+                if name in _state["ignored"]:
+                    continue
                 path = os.path.join(dl_root, name)
                 if not os.path.isdir(path) and not os.path.isfile(path):
                     continue
-                if _scan_skip(path, _state["organized"].get(path)):
+                old_rec = _state["organized"].get(path)
+                if _scan_skip(path, old_rec):
                     continue
                 try:
                     rec = _organize_tracked(path, DEFAULT_CAT, infer_kind=True)
@@ -6792,8 +6945,12 @@ def scan_once(force=False):
                            "next_try": time.time() + RETRY_GAP}
                 if not rec:
                     continue
+                # 好记录保护：不要用瞬时失败覆盖已成功的入库记录
+                if isinstance(old_rec, dict) and old_rec.get("ok") and not rec.get("ok"):
+                    continue
                 _state["organized"][path] = rec
-                added.append(rec)
+                if rec.get("ok"):
+                    added.append(rec)
         if added:
             _save_state()
     if added:
@@ -6989,9 +7146,18 @@ def queue_subtitles(recs):
     skip_roots = tuple(os.path.abspath(r).rstrip("/") + "/"
                        for k in ("adult", "other") for r in kind_dirs(k))
     n = 0
+    skipped_native = 0
     for rec in recs:
         if not rec or not rec.get("ok"):
             continue
+        # 国漫 / 国产剧 / 华语电影 / 内嵌硬字：跳过后台自动补字幕，避免白烧 OpenSubtitles 每日额度
+        try:
+            import subtitle_fetch as _sf2
+            if _sf2.is_native_zh_or_hardsub(cat=rec.get("category") or "", src=rec.get("src") or ""):
+                skipped_native += 1
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         # 增量入库的记录里 files 已经是累计全量，只给本次新补的排字幕，
         # 否则每补一次都会把几十集老文件重新排一遍（浪费 OpenSubtitles 配额）。
         for f in (rec.get("added_files") or rec.get("files") or []):
@@ -7002,8 +7168,9 @@ def queue_subtitles(recs):
                 continue
             if _subtitle_enqueue(dst):
                 n += 1
-    if n:
-        print(f"[organizer] 已排入补字幕队列 {n} 个文件")
+    if n or skipped_native:
+        extra = f"（跳过国语/硬字 {skipped_native} 条）" if skipped_native else ""
+        print(f"[organizer] 已排入补字幕队列 {n} 个文件{extra}")
     return n
 
 
@@ -10505,6 +10672,93 @@ def _drop_tmdb_cache(names):
     return len(hit)
 
 
+def _reidentify_from_media(key, rec, media_files, sync=False):
+    """当 downloads/ 原始下载源已被删除或迁入做种仓库，但 media/ 硬链接完好时，
+    直接基于媒体库现存文件重跑 TMDB 识别、重写 NFO 与封面，并按需纠正目录。
+    必须在持有 _lock 的上下文中调用。
+    """
+    global _tmdb_fail_until
+    cat = rec.get("category") or DEFAULT_CAT
+    kind = rec.get("kind") or resolve_kind(cat)
+    old_target = rec.get("target") or media_files[0]
+    name = os.path.basename(key or rec.get("src") or old_target)
+    probes = [name] + [os.path.basename(p) for p in media_files[:20]]
+    cleared = _drop_tmdb_cache(probes)
+    _tmdb_fail_until = 0.0
+
+    meta = None
+    if kind == "tv":
+        ep = parse_episode(name)
+        show_q = (ep.get("show") or "").strip() if isinstance(ep, dict) else ""
+        if not show_q:
+            ep2 = parse_episode(os.path.basename(media_files[0]))
+            show_q = (ep2.get("show") or "").strip() if isinstance(ep2, dict) else ""
+        if not show_q:
+            show_q = name
+        tm = _tmdb_tv(show_q)
+        if tm and tm.get("title"):
+            meta = {
+                "title": _safe_name(tm["title"]),
+                "year": tm.get("year") or "",
+                "original": tm.get("original") or "",
+                "tmdb_id": tm.get("tmdb_id") or "",
+                "kind": "tv",
+            }
+    elif kind == "movies":
+        tm = _tmdb_movie(name)
+        if not tm and media_files:
+            tm = _tmdb_movie(os.path.basename(media_files[0]))
+        if tm and tm.get("title"):
+            meta = {
+                "title": _safe_name(tm["title"]),
+                "year": tm.get("year") or "",
+                "original": tm.get("original") or "",
+                "tmdb_id": tm.get("tmdb_id") or "",
+                "kind": "movies",
+            }
+    else:
+        return {"ok": False, "error": f"当前类型（{kind}）不支持无下载源重新识别"}
+
+    if not meta or not meta.get("title"):
+        return {
+            "ok": False,
+            "cleared_cache": cleared,
+            "error": "基于媒体库现存文件重新识别未匹配到 TMDB 元数据（TMDB 可能不可达或片名无法匹配）",
+        }
+
+    # 定位 NFO 根目录：剧集在「剧名/」（跳过 Season XX），电影在「片名 (年份)/」
+    nfo_dir = os.path.dirname(old_target)
+    if kind == "tv" and re.match(r"(?i)^season\s*\d+$", os.path.basename(nfo_dir)):
+        nfo_dir = os.path.dirname(nfo_dir)
+
+    _write_nfo(nfo_dir, meta)
+    _save_local_poster(nfo_dir, meta)
+
+    rec["meta"] = meta
+    rec["ts"] = time.time()
+    rec.pop("naming", None)
+    _state["organized"][key] = rec
+    _save_state()
+
+    if sync:
+        try:
+            jf_sync_meta(rec)
+        except Exception:  # noqa: BLE001
+            notify_jellyfin(force=True)
+    else:
+        notify_jellyfin()
+
+    return {
+        "ok": True,
+        "from_media": True,
+        "cleared_cache": cleared,
+        "old_target": old_target,
+        "new_target": rec.get("target") or old_target,
+        "meta": meta,
+        "msg": f"已基于媒体库现存文件重新识别为「{meta['title']}」并刷新元数据",
+    }
+
+
 def reidentify(src, sync=False):
     """重新识别一条已入库记录：重新跑识别链 → 建规范目录 → 摘掉旧链接。
 
@@ -10534,7 +10788,16 @@ def reidentify(src, sync=False):
         if not rec:
             return {"ok": False, "error": "未找到该条目的入库记录"}
         if not key or not os.path.exists(key):
-            return {"ok": False, "error": "下载源已不在磁盘上，无法重新识别（请重新下载）"}
+            # 兜底：下载源已删或已迁入做种仓库（vault），但媒体库硬链接文件完好 → 直接基于媒体库现存文件重识别！
+            existing_media = [
+                f.get("to") for f in (rec.get("files") or [])
+                if isinstance(f, dict) and f.get("to") and os.path.exists(f["to"])
+            ]
+            if not existing_media and rec.get("target") and os.path.exists(rec["target"]):
+                existing_media = [rec["target"]]
+            if not existing_media:
+                return {"ok": False, "error": "下载源与媒体库文件均已不在磁盘上，无法重新识别（请重新下载）"}
+            return _reidentify_from_media(key, rec, existing_media, sync=sync)
         if not _entry_ready(key):
             return {"ok": False, "error": "下载源还没下完，稍后再试"}
 

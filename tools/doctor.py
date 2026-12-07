@@ -446,9 +446,14 @@ def check_smart(state_dir: str = "") -> List[Dict[str, Any]]:
         if temp is not None:
             bits.append(f"{temp}℃")
         if unc > 0:
-            bits.append(f"不可纠正读错 {unc}" + (f" (+{delta})" if delta > 0 else ""))
+            s = f"不可纠正读错 {unc}"
+            if delta > 0:
+                s += f" (+{delta})"
+            if lvl == "handled":
+                s += "（已处理）"
+            bits.append(s)
         seg = f"{drv}: " + (" / ".join(bits) if bits else "正常")
-        if lvl == "crit":
+        if lvl in ("crit", "alert"):
             crits.append(seg)
         elif lvl == "warn":
             warns.append(seg)

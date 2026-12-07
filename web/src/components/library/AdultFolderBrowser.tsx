@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
+  Check,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -22,6 +24,7 @@ import {
   RotateCw,
   Smartphone,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -29,23 +32,78 @@ import {
   api,
   apiUrl,
   jfOpenUrl,
+  waitAsyncJob,
   type AdultFsFolder,
   type AdultFsImage,
   type AdultFsVideo,
+  type AdultJavMeta,
 } from '@/lib/api'
 import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
+import { restoreScrollWhenReady } from '@/lib/scrollMemory'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ModalShell } from '@/components/ui/ModalShell'
+import { AdultVideoPlayer } from '@/components/library/AdultVideoPlayer'
+import { BatchActionBar } from '@/components/shared/BatchActionBar'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { PlayerPicker } from '@/components/shared/PlayerPicker'
 
 interface AdultFolderBrowserProps {
   searchQuery: string
   jellyfinUrl?: string
+  rel?: string
+  onChangeRel?: (nextRel: string) => void
+  initialRel?: string
 }
 
 const IMAGE_PAGE_SIZE = 60
+
+interface DirViewMemo {
+  imgLimit: number
+  scrollY: number
+  lastImageIdx: number | null
+}
+
+const DIR_MEMO_KEY = 'mpj_adult_dir_memo_v1'
+const dirMemoCache = new Map<string, DirViewMemo>()
+
+function loadDirMemo(rel: string): DirViewMemo | null {
+  const hit = dirMemoCache.get(rel)
+  if (hit) return hit
+  try {
+    const raw = sessionStorage.getItem(DIR_MEMO_KEY)
+    if (raw) {
+      const obj = JSON.parse(raw) as Record<string, DirViewMemo>
+      if (obj && obj[rel]) {
+        dirMemoCache.set(rel, obj[rel])
+        return obj[rel]
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
+function saveDirMemo(rel: string, patch: Partial<DirViewMemo>) {
+  const prev = loadDirMemo(rel) || { imgLimit: IMAGE_PAGE_SIZE, scrollY: 0, lastImageIdx: null }
+  const next: DirViewMemo = { ...prev, ...patch }
+  dirMemoCache.set(rel, next)
+  try {
+    const raw = sessionStorage.getItem(DIR_MEMO_KEY)
+    const obj = raw ? (JSON.parse(raw) as Record<string, DirViewMemo>) : {}
+    obj[rel] = next
+    const keys = Object.keys(obj)
+    if (keys.length > 60) {
+      delete obj[keys[0]]
+    }
+    sessionStorage.setItem(DIR_MEMO_KEY, JSON.stringify(obj))
+  } catch {
+    // ignore
+  }
+}
 
 function MediaCover({
   src,
@@ -98,10 +156,33 @@ function MediaCover({
   )
 }
 
-export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrowserProps) {
-  const [rel, setRel] = useState('')
+export function AdultFolderBrowser({
+  searchQuery,
+  jellyfinUrl,
+  rel: controlledRel,
+  onChangeRel,
+  initialRel,
+}: AdultFolderBrowserProps) {
+  const [localRel, setLocalRel] = useState(initialRel || '')
+  useEffect(() => {
+    if (initialRel !== undefined) setLocalRel(initialRel)
+  }, [initialRel])
+  const rel = controlledRel !== undefined ? controlledRel : localRel
+  const setRel = (nextRel: string) => {
+    // 切换目录前记住当前目录滚动位置与已加载图片数
+    saveDirMemo(rel, { scrollY: window.scrollY, imgLimit })
+    if (onChangeRel) onChangeRel(nextRel)
+    else setLocalRel(nextRel)
+  }
   const [showAllImages, setShowAllImages] = useState(false)
-  const [imgLimit, setImgLimit] = useState(IMAGE_PAGE_SIZE)
+  const [imgLimit, setImgLimit] = useState(() => loadDirMemo(rel)?.imgLimit || IMAGE_PAGE_SIZE)
+  const [highlightImgIdx, setHighlightImgIdx] = useState<number | null>(null)
+  const [jumpOpen, setJumpOpen] = useState(false)
+  const [jumpVal, setJumpVal] = useState('')
+  const imgCardRefs = useRef<Record<number, HTMLButtonElement | null>>({})
+  const lightboxHistPushedRef = useRef(false)
+  const lastViewedImgIdxRef = useRef<number | null>(null)
+  const pendingScrollRestoreRef = useRef<number | null>(null)
   const [extPlayer] = useExternalPlayer()
   const touchStartX = useRef<number | null>(null)
   const touchStartY = useRef<number | null>(null)
@@ -117,21 +198,20 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
 
   const openInExternalPlayer = async (videoRel: string, title?: string) => {
     try {
-      const targetPlayer = extPlayer === 'web' ? 'infuse' : extPlayer
+      const targetPlayer = extPlayer === 'web' ? 'vlc' : extPlayer
       const res = await launchExternalPlayer({ kind: 'adult', rel: videoRel, title }, targetPlayer)
       if (!res.ok) {
         toast.error(res.error || '唤起外部播放器失败')
         return
       }
-      if (res.player === 'streamyfin') {
-        toast.success(
-          res.copiedTitle
-            ? `正在唤起 Streamyfin（已复制「${title}」便于搜索）`
-            : '正在唤起 Streamyfin…',
-        )
-      } else {
-        toast.success(`正在唤起 ${playerDisplayName(res.player)} 播放…`)
-      }
+      toast.success(`正在唤起 ${playerDisplayName(res.player)} 播放${res.hasSub ? '（已附带外挂字幕）' : ''}…`, {
+        action: res.url
+          ? {
+              label: '复制直链',
+              onClick: () => copyText(res.url!),
+            }
+          : undefined,
+      })
     } catch (e) {
       toast.error((e as Error).message || '唤起外部播放器失败')
     }
@@ -250,6 +330,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
     }
   }
 
+  const qc = useQueryClient()
   const fsQ = useQuery({
     queryKey: ['adult-fs', rel, searchQuery.trim(), showAllImages],
     queryFn: () => api.adultFs(rel, searchQuery.trim(), showAllImages),
@@ -257,7 +338,47 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
     placeholderData: (prev) => prev,
   })
 
+  const [scrapeOpen, setScrapeOpen] = useState(false)
+  const [scrapeCode, setScrapeCode] = useState('')
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedRels, setSelectedRels] = useState<Set<string>>(new Set())
+  const [batchConfirm, setBatchConfirm] = useState<'scrape' | 'delete' | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+
+  const exitBatch = () => {
+    setBatchMode(false)
+    setSelectedRels(new Set())
+    setBatchConfirm(null)
+  }
+
+  const toggleSelectRel = (targetRel: string) => {
+    setSelectedRels((prev) => {
+      const next = new Set(prev)
+      if (next.has(targetRel)) next.delete(targetRel)
+      else next.add(targetRel)
+      return next
+    })
+  }
+
+  const javScrapeMut = useMutation({
+    mutationFn: ({ targetRel, code }: { targetRel: string; code?: string }) =>
+      api.adultJavScrape(targetRel, code),
+    onSuccess: (res) => {
+      if (!res.ok) return toast.error(res.error || '刮削失败')
+      toast.success(res.msg || '已更新番号元数据与封面')
+      setScrapeOpen(false)
+      qc.invalidateQueries({ queryKey: ['adult-fs'] })
+    },
+    onError: (err: Error) => toast.error(err.message || '刮削失败'),
+  })
+
+  const openScrapeBar = (defaultCode?: string) => {
+    setScrapeCode(defaultCode || '')
+    setScrapeOpen(true)
+  }
+
   const data = fsQ.data
+  const curJav: AdultJavMeta | null = data?.jav || null
   const folders: AdultFsFolder[] = data?.folders || []
   const videos: AdultFsVideo[] = data?.videos || []
   const images: AdultFsImage[] = data?.images || []
@@ -265,13 +386,119 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
   const breadcrumbs = data?.breadcrumbs || []
   const hiddenSidecars = data?.hidden_sidecars || 0
 
-  // Reset pagination & viewers when changing directory
+  // Restore saved imgLimit & scroll position when changing directory (instead of resetting to image #1!)
   useEffect(() => {
     releaseVideo()
-    setImgLimit(IMAGE_PAGE_SIZE)
+    const memo = loadDirMemo(rel)
+    setImgLimit(memo?.imgLimit || IMAGE_PAGE_SIZE)
+    pendingScrollRestoreRef.current = memo?.scrollY ?? 0
     setActiveVideoIdx(null)
     setActiveImageIdx(null)
+    setJumpOpen(false)
+    setScrapeOpen(false)
+    setBatchMode(false)
+    setSelectedRels(new Set())
+    setBatchConfirm(null)
+    lightboxHistPushedRef.current = false
   }, [rel])
+
+  // Continuously remember scrollY for current directory (covers browser back & iOS swipe-back!)
+  useEffect(() => {
+    let timer = 0
+    const onScroll = () => {
+      if (pendingScrollRestoreRef.current !== null) return
+      if (timer) return
+      timer = window.setTimeout(() => {
+        timer = 0
+        if (pendingScrollRestoreRef.current === null) {
+          saveDirMemo(rel, { scrollY: window.scrollY })
+        }
+      }, 120)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (timer) window.clearTimeout(timer)
+      window.removeEventListener('scroll', onScroll)
+    }
+  }, [rel])
+
+  // Apply saved scrollY ONLY after the target directory's real data (not placeholderData!) finishes rendering
+  useEffect(() => {
+    if (fsQ.isLoading || fsQ.isPlaceholderData || pendingScrollRestoreRef.current === null) return
+    if ((data?.rel ?? '') !== rel) return
+    const targetY = pendingScrollRestoreRef.current
+    pendingScrollRestoreRef.current = null
+    return restoreScrollWhenReady(targetY, 700)
+  }, [fsQ.isLoading, fsQ.isPlaceholderData, data?.rel, rel, folders.length, videos.length, images.length])
+
+  // Keep imgLimit expanded to cover the currently viewed lightbox image (e.g. image #78)
+  useEffect(() => {
+    if (activeImageIdx === null) return
+    lastViewedImgIdxRef.current = activeImageIdx
+    const need = Math.ceil((activeImageIdx + 1) / IMAGE_PAGE_SIZE) * IMAGE_PAGE_SIZE
+    if (need > imgLimit) {
+      setImgLimit(need)
+      saveDirMemo(rel, { imgLimit: need, lastImageIdx: activeImageIdx })
+    } else {
+      saveDirMemo(rel, { lastImageIdx: activeImageIdx })
+    }
+  }, [activeImageIdx, imgLimit, rel])
+
+  const openImageLightbox = (idx: number) => {
+    lastViewedImgIdxRef.current = idx
+    if (!lightboxHistPushedRef.current) {
+      try {
+        window.history.pushState({ adultLightbox: idx }, '')
+        lightboxHistPushedRef.current = true
+      } catch {
+        // ignore
+      }
+    }
+    setJumpOpen(false)
+    setActiveImageIdx(idx)
+  }
+
+  const scrollToViewedImage = (idx: number | null) => {
+    if (idx === null) return
+    requestAnimationFrame(() => {
+      const el = imgCardRefs.current[idx]
+      if (el) {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior })
+        setHighlightImgIdx(idx)
+        window.setTimeout(() => {
+          setHighlightImgIdx((cur) => (cur === idx ? null : cur))
+        }, 1800)
+      }
+    })
+  }
+
+  const closeImageLightbox = (fromPopState = false) => {
+    const idx = lastViewedImgIdxRef.current
+    setActiveImageIdx(null)
+    setJumpOpen(false)
+    if (!fromPopState && lightboxHistPushedRef.current) {
+      lightboxHistPushedRef.current = false
+      try {
+        window.history.back()
+      } catch {
+        // ignore
+      }
+    } else {
+      lightboxHistPushedRef.current = false
+    }
+    scrollToViewedImage(idx)
+  }
+
+  // Support iOS left-edge swipe back to close image lightbox without leaving the folder
+  useEffect(() => {
+    const onPop = () => {
+      if (lightboxHistPushedRef.current) {
+        closeImageLightbox(true)
+      }
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
 
   // Keyboard navigation for image Lightbox
   useEffect(() => {
@@ -348,8 +575,75 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
     }
   }, [activeVideo?.file_url, activeVideo?.playable_native])
 
+  const allSelectableItems = useMemo(() => {
+    const list: { rel: string; name: string; kind: 'folder' | 'video' | 'image' }[] = []
+    for (const f of folders) list.push({ rel: f.rel, name: f.jav ? `${f.jav.code} ${f.jav.title}` : f.name, kind: 'folder' })
+    for (const v of videos) list.push({ rel: v.rel, name: v.name, kind: 'video' })
+    for (const img of images.slice(0, imgLimit)) list.push({ rel: img.rel, name: img.name, kind: 'image' })
+    return list
+  }, [folders, videos, images, imgLimit])
+
+  const selectedItems = useMemo(
+    () => allSelectableItems.filter((it) => selectedRels.has(it.rel)),
+    [allSelectableItems, selectedRels],
+  )
+  const selectedFolders = useMemo(
+    () => selectedItems.filter((it) => it.kind === 'folder'),
+    [selectedItems],
+  )
+  const protectedCount = useMemo(
+    () => selectedItems.filter((it) => it.rel === 'movies' || it.rel === '里番').length,
+    [selectedItems],
+  )
+
+  const runBatchAction = async (action: 'scrape' | 'delete') => {
+    const targetRels =
+      action === 'scrape'
+        ? selectedFolders.map((f) => f.rel)
+        : selectedItems.map((it) => it.rel)
+    if (targetRels.length === 0) {
+      setBatchConfirm(null)
+      return
+    }
+    setBatchBusy(true)
+    const tid = toast.loading(
+      action === 'delete'
+        ? `正在删除 ${targetRels.length} 项…`
+        : `正在批量识别 ${targetRels.length} 个目录…`,
+    )
+    try {
+      const res =
+        action === 'delete'
+          ? await api.adultDelete(targetRels)
+          : await api.adultJavScrapeBatch(targetRels)
+      let ok = Boolean(res.ok)
+      let finalMsg = res.msg || res.error
+      if (res.async && res.job) {
+        const done = await waitAsyncJob(res.job, (progressText) => {
+          if (progressText) toast.loading(progressText, { id: tid })
+        })
+        ok = done.ok
+        finalMsg = done.msg || done.error
+      }
+      if (ok) {
+        toast.success(finalMsg || (action === 'delete' ? '批量删除完成' : '批量识别完成'), { id: tid })
+        setSelectedRels(new Set())
+        setBatchConfirm(null)
+        if (action === 'delete') setBatchMode(false)
+        qc.invalidateQueries({ queryKey: ['adult-fs'] })
+        qc.invalidateQueries({ queryKey: ['adult-movies'] })
+      } else {
+        toast.error(finalMsg || '批量操作失败', { id: tid })
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量操作异常', { id: tid })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
   return (
-    <div className="space-y-5">
+    <div className={cn('space-y-5', batchMode && 'pb-24')}>
       {/* Breadcrumb & Toolbar */}
       <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.08] bg-[#111520]/90 px-3.5 py-2.5 text-xs">
         {rel && (
@@ -405,6 +699,39 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
             </button>
           ) : null}
 
+          {rel && (
+            <button
+              type="button"
+              disabled={javScrapeMut.isPending}
+              onClick={() => (scrapeOpen ? setScrapeOpen(false) : openScrapeBar(curJav?.code))}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+              title="按番号刮削或重新生成 movie.nfo 与竖版封面"
+            >
+              {javScrapeMut.isPending ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Sparkles className="h-3 w-3" />
+              )}
+              {curJav ? '重刮番号' : '识别番号'}
+            </button>
+          )}
+
+          {allSelectableItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                batchMode
+                  ? 'border-rose-400 bg-rose-600 text-white shadow'
+                  : 'border-white/[0.1] bg-white/[0.04] text-slate-200 hover:bg-white/[0.1]',
+              )}
+            >
+              <CheckSquare className="h-3 w-3" />
+              {batchMode ? '完成' : '批量管理'}
+            </button>
+          )}
+
           {data?.host_path && (
             <button
               type="button"
@@ -432,6 +759,37 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
         </div>
       </div>
 
+      {/* Inline JAV Scrape Input Bar (works across desktop, mobile & PWA) */}
+      {rel && scrapeOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            javScrapeMut.mutate({ targetRel: rel, code: scrapeCode.trim() })
+          }}
+          className="flex flex-wrap items-center gap-2 rounded-2xl border border-rose-400/30 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs"
+        >
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+          <input
+            type="text"
+            value={scrapeCode}
+            onChange={(e) => setScrapeCode(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setScrapeOpen(false)
+            }}
+            placeholder="输入番号（如 SSIS-001），留空则自动从目录/文件名提取"
+            autoFocus
+            className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-[#0B0E16] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-rose-400/60 focus:outline-none"
+          />
+          <Button size="xs" type="submit" disabled={javScrapeMut.isPending}>
+            {javScrapeMut.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+            开始刮削
+          </Button>
+          <Button size="xs" type="button" variant="ghost" onClick={() => setScrapeOpen(false)}>
+            取消
+          </Button>
+        </form>
+      )}
+
       {/* Loading State */}
       {fsQ.isLoading ? (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
@@ -448,50 +806,189 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
         </div>
       ) : (
         <>
-          {/* 1. Subfolders */}
-          {folders.length > 0 && (
+          {/* 0. Current Folder JAV Metadata Banner (when inside a scraped folder) */}
+          {curJav && (
+            <div className="flex flex-col gap-4 rounded-2xl border border-rose-400/25 bg-rose-500/[0.06] p-4 sm:flex-row sm:items-start">
+              {curJav.poster_url && (
+                <div className="h-36 w-24 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-[#0B0E16] shadow-md">
+                  <MediaCover
+                    src={curJav.poster_url}
+                    alt={curJav.title}
+                    fallback={<Film className="h-7 w-7 text-rose-400/75" />}
+                  />
+                </div>
+              )}
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="primary">JAV · {curJav.code}</Badge>
+                  {curJav.date && <Badge variant="muted">{curJav.date}</Badge>}
+                  {curJav.studio && <Badge variant="muted">{curJav.studio}</Badge>}
+                </div>
+                <h3 className="text-sm font-semibold text-white break-words">{curJav.title}</h3>
+                {curJav.actresses.length > 0 && (
+                  <p className="text-xs text-rose-200/90">
+                    出演：{curJav.actresses.join(' / ')}
+                  </p>
+                )}
+                {curJav.genres.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {curJav.genres.slice(0, 10).map((g) => (
+                      <span
+                        key={g}
+                        className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-slate-300"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 1A. Scraped JAV Folders (2:3 Vertical Poster Wall) */}
+          {folders.some((f) => !!f.jav) && (
+            <section className="space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                <Film className="h-3.5 w-3.5 text-rose-400" />
+                番号影片 ({folders.filter((f) => !!f.jav).length})
+              </div>
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+                {folders
+                  .filter((f) => !!f.jav)
+                  .map((f) => {
+                    const jv = f.jav!
+                    const checked = batchMode && selectedRels.has(f.rel)
+                    return (
+                      <button
+                        key={f.rel}
+                        type="button"
+                        onClick={() => (batchMode ? toggleSelectRel(f.rel) : setRel(f.rel))}
+                        className="group flex flex-col text-left focus:outline-none cursor-pointer"
+                      >
+                        <div
+                          className={cn(
+                            'relative aspect-[2/3] w-full overflow-hidden rounded-xl border bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300',
+                            checked
+                              ? 'border-rose-400 ring-2 ring-rose-500/80'
+                              : 'border-white/[0.08] group-hover:-translate-y-1 group-hover:border-rose-400/50',
+                          )}
+                        >
+                          <MediaCover
+                            src={f.cover_url}
+                            alt={jv.title || f.name}
+                            isFrame={f.cover_url?.includes('/api/adult/thumb')}
+                            fallback={<Film className="h-7 w-7 text-rose-400/60" />}
+                            className="transition-transform duration-500 group-hover:scale-105"
+                          />
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                          {batchMode && (
+                            <span
+                              className={cn(
+                                'absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-lg border transition-all',
+                                checked
+                                  ? 'border-rose-400 bg-rose-600 text-white shadow'
+                                  : 'border-white/40 bg-black/55 text-transparent backdrop-blur-sm',
+                              )}
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </span>
+                          )}
+                          <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1 text-[10px]">
+                            <span className="rounded bg-rose-500/85 px-1.5 py-0.5 font-semibold text-white backdrop-blur-sm">
+                              {jv.code}
+                            </span>
+                            {jv.date && (
+                              <span className="tnum rounded bg-black/65 px-1.5 py-0.5 text-slate-200 backdrop-blur-sm border border-white/10">
+                                {jv.date.slice(0, 4)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="mt-2 px-0.5">
+                          <p
+                            className="truncate text-[13px] font-medium text-slate-100 group-hover:text-rose-300"
+                            title={jv.title}
+                          >
+                            {jv.title}
+                          </p>
+                          <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                            {jv.actresses.length > 0 ? jv.actresses.slice(0, 3).join(' / ') : jv.studio || '—'}
+                          </p>
+                        </div>
+                      </button>
+                    )
+                  })}
+              </div>
+            </section>
+          )}
+
+          {/* 1B. Plain Subfolders (Non-JAV / Collections / Unscraped) */}
+          {folders.some((f) => !f.jav) && (
             <section className="space-y-2.5">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
                 <Folder className="h-3.5 w-3.5 text-rose-400" />
-                文件夹 ({folders.length})
+                {folders.some((f) => !!f.jav) ? '其他文件夹' : '文件夹'} ({folders.filter((f) => !f.jav).length})
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {folders.map((f) => (
-                  <button
-                    key={f.rel}
-                    type="button"
-                    onClick={() => setRel(f.rel)}
-                    className="group flex items-center gap-3.5 rounded-2xl border border-white/[0.08] bg-[#111520]/85 p-3 text-left transition-all hover:-translate-y-0.5 hover:border-rose-400/40 hover:bg-[#161B29] cursor-pointer"
-                  >
-                    <div className="h-16 w-24 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#0B0E16]">
-                      <MediaCover
-                        src={f.cover_url}
-                        alt={f.name}
-                        isFrame={f.cover_url?.includes('/api/adult/thumb')}
-                        fallback={
-                          <Folder className="h-7 w-7 text-rose-400/75 transition-transform group-hover:scale-110" />
-                        }
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p
-                        className="line-clamp-2 text-[13px] font-medium text-slate-100 group-hover:text-white break-all"
-                        title={f.name}
-                      >
-                        {f.name}
-                      </p>
-                      <div className="tnum mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
-                        {f.subfolder_count > 0 && <span>{f.subfolder_count} 目录</span>}
-                        {f.video_count > 0 && <span className="text-rose-300/90">{f.video_count} 视频</span>}
-                        {f.image_count > 0 && <span>{f.image_count} 图</span>}
-                        {f.subfolder_count === 0 && f.video_count === 0 && f.image_count === 0 && (
-                          <span className="text-slate-600">空目录</span>
+                {folders
+                  .filter((f) => !f.jav)
+                  .map((f) => {
+                    const checked = batchMode && selectedRels.has(f.rel)
+                    return (
+                      <button
+                        key={f.rel}
+                        type="button"
+                        onClick={() => (batchMode ? toggleSelectRel(f.rel) : setRel(f.rel))}
+                        className={cn(
+                          'group flex items-center gap-3.5 rounded-2xl border bg-[#111520]/85 p-3 text-left transition-all cursor-pointer',
+                          checked
+                            ? 'border-rose-400 ring-2 ring-rose-500/80 bg-[#181E2E]'
+                            : 'border-white/[0.08] hover:-translate-y-0.5 hover:border-rose-400/40 hover:bg-[#161B29]',
                         )}
+                      >
+                        {batchMode && (
+                          <span
+                            className={cn(
+                              'flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-all',
+                              checked
+                                ? 'border-rose-400 bg-rose-600 text-white shadow'
+                                : 'border-white/35 bg-black/45 text-transparent',
+                            )}
+                          >
+                            <Check className="h-3 w-3" />
+                          </span>
+                        )}
+                        <div className="h-16 w-24 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#0B0E16]">
+                        <MediaCover
+                          src={f.cover_url}
+                          alt={f.name}
+                          isFrame={f.cover_url?.includes('/api/adult/thumb')}
+                          fallback={
+                            <Folder className="h-7 w-7 text-rose-400/75 transition-transform group-hover:scale-110" />
+                          }
+                        />
                       </div>
-                    </div>
-                    <ChevronRight className="h-4 w-4 shrink-0 text-slate-600 group-hover:text-rose-300" />
-                  </button>
-                ))}
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className="line-clamp-2 text-[13px] font-medium text-slate-100 group-hover:text-white break-all"
+                          title={f.name}
+                        >
+                          {f.name}
+                        </p>
+                        <div className="tnum mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                          {f.subfolder_count > 0 && <span>{f.subfolder_count} 目录</span>}
+                          {f.video_count > 0 && <span className="text-rose-300/90">{f.video_count} 视频</span>}
+                          {f.image_count > 0 && <span>{f.image_count} 图</span>}
+                          {f.subfolder_count === 0 && f.video_count === 0 && f.image_count === 0 && (
+                            <span className="text-slate-600">空目录</span>
+                          )}
+                        </div>
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-slate-600 group-hover:text-rose-300" />
+                    </button>
+                    )
+                  })}
               </div>
             </section>
           )}
@@ -504,15 +1001,22 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 视频 ({videos.length})
               </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {videos.map((v, idx) => (
+                {videos.map((v, idx) => {
+                  const checked = batchMode && selectedRels.has(v.rel)
+                  return (
                   <div
                     key={v.rel}
-                    className="group flex flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111520]/90 shadow-lg shadow-black/30 transition-all hover:-translate-y-0.5 hover:border-rose-400/40"
+                    className={cn(
+                      'group flex flex-col overflow-hidden rounded-2xl border bg-[#111520]/90 shadow-lg shadow-black/30 transition-all',
+                      checked
+                        ? 'border-rose-400 ring-2 ring-rose-500/80'
+                        : 'border-white/[0.08] hover:-translate-y-0.5 hover:border-rose-400/40',
+                    )}
                   >
                     {/* Cover / Frame Thumbnail */}
                     <button
                       type="button"
-                      onClick={() => setActiveVideoIdx(idx)}
+                      onClick={() => (batchMode ? toggleSelectRel(v.rel) : setActiveVideoIdx(idx))}
                       className="relative aspect-[16/10] w-full overflow-hidden bg-[#0A0D14] text-left cursor-pointer focus:outline-none"
                     >
                       <MediaCover
@@ -523,6 +1027,19 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                         className="transition-transform duration-500 group-hover:scale-105"
                       />
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+
+                      {batchMode && (
+                        <span
+                          className={cn(
+                            'absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-lg border transition-all',
+                            checked
+                              ? 'border-rose-400 bg-rose-600 text-white shadow'
+                              : 'border-white/40 bg-black/55 text-transparent backdrop-blur-sm',
+                          )}
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
+                      )}
 
                       {/* Top Badges */}
                       <div className="absolute left-2 top-2 flex items-center gap-1">
@@ -558,7 +1075,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                     <div className="flex flex-1 flex-col justify-between gap-2 p-3">
                       <button
                         type="button"
-                        onClick={() => setActiveVideoIdx(idx)}
+                        onClick={() => (batchMode ? toggleSelectRel(v.rel) : setActiveVideoIdx(idx))}
                         className="line-clamp-2 text-left text-[13px] font-medium text-slate-100 hover:text-rose-300 break-all cursor-pointer"
                         title={v.name}
                       >
@@ -608,7 +1125,8 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                       </div>
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             </section>
           )}
@@ -628,12 +1146,24 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 )}
               </div>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                {visibleImages.map((img, idx) => (
+                {visibleImages.map((img, idx) => {
+                  const checked = batchMode && selectedRels.has(img.rel)
+                  return (
                   <button
                     key={img.rel}
+                    ref={(el) => {
+                      imgCardRefs.current[idx] = el
+                    }}
                     type="button"
-                    onClick={() => setActiveImageIdx(idx)}
-                    className="group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#111520]/85 text-left transition-all hover:-translate-y-0.5 hover:border-amber-400/40 cursor-pointer"
+                    onClick={() => (batchMode ? toggleSelectRel(img.rel) : openImageLightbox(idx))}
+                    className={cn(
+                      'group relative flex flex-col overflow-hidden rounded-xl border bg-[#111520]/85 text-left transition-all cursor-pointer',
+                      checked
+                        ? 'border-rose-400 ring-2 ring-rose-500/80'
+                        : highlightImgIdx === idx
+                          ? 'border-amber-400 ring-2 ring-amber-400/60'
+                          : 'border-white/[0.08] hover:-translate-y-0.5 hover:border-amber-400/40',
+                    )}
                   >
                     <div className="relative aspect-square w-full overflow-hidden bg-[#0A0D14]">
                       <img
@@ -643,6 +1173,18 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                         decoding="async"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       />
+                      {batchMode && (
+                        <span
+                          className={cn(
+                            'absolute left-2 top-2 z-10 flex h-5 w-5 items-center justify-center rounded-md border transition-all',
+                            checked
+                              ? 'border-rose-400 bg-rose-600 text-white shadow'
+                              : 'border-white/40 bg-black/55 text-transparent backdrop-blur-sm',
+                          )}
+                        >
+                          <Check className="h-3 w-3" />
+                        </span>
+                      )}
                       {img.is_gif && (
                         <span className="absolute left-2 top-2 inline-flex items-center gap-0.5 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-bold text-black shadow">
                           <Sparkles className="h-2.5 w-2.5" />
@@ -664,14 +1206,21 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                       </p>
                     </div>
                   </button>
-                ))}
+                  )
+                })}
               </div>
               {images.length > visibleImages.length && (
                 <div className="flex justify-center pt-2">
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={() => setImgLimit((n) => n + IMAGE_PAGE_SIZE)}
+                    onClick={() => {
+                      setImgLimit((n) => {
+                        const next = n + IMAGE_PAGE_SIZE
+                        saveDirMemo(rel, { imgLimit: next })
+                        return next
+                      })
+                    }}
                   >
                     加载更多图片（剩余 {images.length - visibleImages.length} 张）
                   </Button>
@@ -833,56 +1382,36 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 )
               }}
             >
-              {activeVideo.playable_native ? (
-                <video
-                  ref={videoRef}
-                  src={apiUrl(activeVideo.file_url)}
-                  poster={apiUrl(activeVideo.cover_url)}
-                  controls
-                  autoPlay
-                  playsInline
-                  preload="metadata"
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.muted = false
-                    e.currentTarget.volume = 1
-                    e.currentTarget.playbackRate = playbackRate
-                  }}
-                  style={
-                    rotation === 90 || rotation === 270
-                      ? {
-                          transform: `rotate(${rotation}deg)`,
-                          width: immersive ? '100dvh' : '62vh',
-                          height: immersive ? '100dvw' : '100%',
-                          maxWidth: 'none',
-                          maxHeight: 'none',
-                        }
-                      : rotation === 180
-                        ? { transform: 'rotate(180deg)' }
-                        : undefined
-                  }
-                  className={cn(
-                    'object-contain transition-transform duration-200',
-                    rotation === 90 || rotation === 270
-                      ? 'shrink-0'
-                      : immersive
-                        ? 'h-full w-full max-h-dvh max-w-dvw'
-                        : 'max-h-[68vh] w-full',
-                  )}
-                />
-              ) : (
-                <div className="relative flex w-full flex-col items-center justify-center p-6 text-center">
-                  <div className="max-h-[48vh] max-w-full overflow-hidden rounded-xl border border-white/10 bg-[#0B0E16]">
-                    <img
-                      src={apiUrl(activeVideo.cover_url)}
-                      alt={activeVideo.name}
-                      className="max-h-[48vh] w-auto object-contain"
-                    />
-                  </div>
-                  <p className="mt-4 text-xs text-slate-400">
-                    浏览器原生播放器暂不支持直接解码 <span className="font-semibold text-slate-200">{activeVideo.ext}</span>，请使用外部播放器（Infuse / VidHub / VLC）或 Jellyfin 打开。
-                  </p>
-                </div>
-              )}
+              <AdultVideoPlayer
+                rel={activeVideo.rel}
+                fileUrl={activeVideo.file_url}
+                playableNative={activeVideo.playable_native}
+                posterUrl={activeVideo.cover_url}
+                ext={activeVideo.ext}
+                playbackRate={playbackRate}
+                videoRef={videoRef}
+                style={
+                  rotation === 90 || rotation === 270
+                    ? {
+                        transform: `rotate(${rotation}deg)`,
+                        width: immersive ? '100dvh' : '62vh',
+                        height: immersive ? '100dvw' : '100%',
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+                    : rotation === 180
+                      ? { transform: 'rotate(180deg)' }
+                      : undefined
+                }
+                className={cn(
+                  'object-contain transition-transform duration-200',
+                  rotation === 90 || rotation === 270
+                    ? 'shrink-0'
+                    : immersive
+                      ? 'h-full w-full max-h-dvh max-w-dvw'
+                      : 'max-h-[68vh] w-full',
+                )}
+              />
             </div>
 
             {!immersive && (
@@ -942,10 +1471,9 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                     onClick={() => openInExternalPlayer(activeVideo.rel, activeVideo.stem)}
                   >
                     <Smartphone className="h-3.5 w-3.5 text-sky-400" />
-                    {extPlayer === 'streamyfin'
-                      ? '打开 Streamyfin'
-                      : `用 ${playerDisplayName(extPlayer === 'web' ? 'infuse' : extPlayer)} 直放`}
+                    {`用 ${playerDisplayName(extPlayer === 'web' ? 'vlc' : extPlayer)} 直放`}
                   </Button>
+                  <PlayerPicker variant="inline" includeWeb={false} />
                   {activeVideo.host_path && (
                     <Button size="xs" variant="ghost" onClick={() => copyText(activeVideo.host_path || '')}>
                       <Copy className="h-3.5 w-3.5" />
@@ -978,8 +1506,9 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
       {/* Image / GIF Lightbox Modal */}
       <ModalShell
         open={Boolean(activeImage)}
+        preventCloseAutoFocus
         onOpenChange={(v) => {
-          if (!v) setActiveImageIdx(null)
+          if (!v) closeImageLightbox(false)
         }}
         maxWidthClass="md:max-w-5xl"
       >
@@ -1008,9 +1537,43 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 >
                   <ChevronLeft className="h-4 w-4" />
                 </Button>
-                <span className="tnum px-1 text-xs text-slate-400">
-                  {(activeImageIdx ?? 0) + 1} / {images.length}
-                </span>
+                {jumpOpen ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const n = parseInt(jumpVal, 10)
+                      if (Number.isFinite(n) && n >= 1 && n <= images.length) {
+                        setActiveImageIdx(n - 1)
+                      }
+                      setJumpOpen(false)
+                    }}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <input
+                      type="number"
+                      min={1}
+                      max={images.length}
+                      value={jumpVal}
+                      onChange={(e) => setJumpVal(e.target.value)}
+                      onBlur={() => setJumpOpen(false)}
+                      autoFocus
+                      className="tnum w-14 rounded border border-amber-400/50 bg-[#0B0E16] px-1.5 py-0.5 text-center text-xs text-white focus:outline-none"
+                    />
+                    <span className="tnum text-xs text-slate-500">/ {images.length}</span>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setJumpVal(String((activeImageIdx ?? 0) + 1))
+                      setJumpOpen(true)
+                    }}
+                    className="tnum rounded px-1.5 py-0.5 text-xs text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
+                    title="点击输入页码快速跳转"
+                  >
+                    {(activeImageIdx ?? 0) + 1} / {images.length}
+                  </button>
+                )}
                 <Button
                   size="xs"
                   variant="ghost"
@@ -1021,7 +1584,7 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
                 >
                   <ChevronRight className="h-4 w-4" />
                 </Button>
-                <Button size="xs" variant="ghost" onClick={() => setActiveImageIdx(null)}>
+                <Button size="xs" variant="ghost" onClick={() => closeImageLightbox(false)}>
                   <X className="h-4 w-4" />
                 </Button>
               </div>
@@ -1068,6 +1631,82 @@ export function AdultFolderBrowser({ searchQuery, jellyfinUrl }: AdultFolderBrow
           </div>
         )}
       </ModalShell>
+
+      {batchMode && (
+        <BatchActionBar
+          selectedCount={selectedItems.length}
+          totalCount={allSelectableItems.length}
+          onSelectAll={() => setSelectedRels(new Set(allSelectableItems.map((it) => it.rel)))}
+          onClear={() => setSelectedRels(new Set())}
+          onExit={exitBatch}
+          busy={batchBusy}
+        >
+          {selectedFolders.length > 0 && (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={batchBusy}
+              onClick={() => setBatchConfirm('scrape')}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              批量识别番号 ({selectedFolders.length})
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="danger"
+            disabled={batchBusy || selectedItems.length === 0}
+            onClick={() => setBatchConfirm('delete')}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            批量删除
+          </Button>
+        </BatchActionBar>
+      )}
+
+      <ConfirmDialog
+        open={batchConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchBusy) setBatchConfirm(null)
+        }}
+        tone={batchConfirm === 'delete' ? 'danger' : 'default'}
+        title={
+          batchConfirm === 'delete'
+            ? `永久删除已选 ${selectedItems.length} 项？`
+            : `批量识别 ${selectedFolders.length} 个文件夹的番号？`
+        }
+        description={
+          batchConfirm === 'delete'
+            ? '将从磁盘永久删除所选文件及文件夹内全部内容，并通知 Jellyfin 刷新，操作不可恢复。'
+            : '将自动从目录名/视频文件名提取番号并拉取元数据与封面（无番号的目录会自动跳过）。'
+        }
+        confirmLabel={batchConfirm === 'delete' ? '确认删除' : '开始识别'}
+        pending={batchBusy}
+        onConfirm={() => {
+          if (batchConfirm) void runBatchAction(batchConfirm)
+        }}
+      >
+        <div className="space-y-2 text-xs text-slate-300">
+          <ul className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5">
+            {(batchConfirm === 'scrape' ? selectedFolders : selectedItems).slice(0, 6).map((it) => (
+              <li key={it.rel} className="truncate">
+                · {it.kind === 'folder' ? '📁 ' : it.kind === 'video' ? '🎬 ' : '🖼️ '}
+                {it.name}
+              </li>
+            ))}
+            {(batchConfirm === 'scrape' ? selectedFolders : selectedItems).length > 6 && (
+              <li className="text-slate-500">
+                …及其他 {(batchConfirm === 'scrape' ? selectedFolders : selectedItems).length - 6} 项
+              </li>
+            )}
+          </ul>
+          {batchConfirm === 'delete' && protectedCount > 0 && (
+            <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              保护提示：顶层分类目录（movies / 里番）受保护不会被删除，将自动跳过 {protectedCount} 项。
+            </p>
+          )}
+        </div>
+      </ConfirmDialog>
     </div>
   )
 }

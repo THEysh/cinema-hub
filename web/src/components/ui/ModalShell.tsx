@@ -7,6 +7,7 @@ interface ModalShellProps {
   onOpenChange: (open: boolean) => void
   maxWidthClass?: string
   fullScreen?: boolean
+  preventCloseAutoFocus?: boolean
   className?: string
   children: React.ReactNode
 }
@@ -22,6 +23,7 @@ export function ModalShell({
   onOpenChange,
   maxWidthClass = 'md:max-w-lg',
   fullScreen = false,
+  preventCloseAutoFocus = false,
   className,
   children,
 }: ModalShellProps) {
@@ -41,6 +43,7 @@ export function ModalShell({
           )}
         >
           <DialogPrimitive.Content
+            onCloseAutoFocus={preventCloseAutoFocus ? (e) => e.preventDefault() : undefined}
             className={cn(
               'pointer-events-auto relative flex w-full flex-col overflow-hidden focus:outline-none',
               fullScreen

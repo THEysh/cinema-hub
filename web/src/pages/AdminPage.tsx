@@ -17,7 +17,7 @@ export function AdminPage() {
     staleTime: 30_000,
   })
 
-  const smartBad = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'warn')
+  const smartBad = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'alert')
   const issueCnt = resQ.data?.counts?.issues || 0
 
   return (

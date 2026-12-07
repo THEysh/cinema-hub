@@ -4,15 +4,21 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   Eye,
+  File,
+  FileText,
   Film,
+  Folder,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  MinusSquare,
   RefreshCw,
   Search,
   Square,
@@ -33,9 +39,99 @@ const VIDEO_RE = /\.(mkv|mp4|avi|wmv|mov|ts|m2ts|flv|webm|rmvb|iso)$/i
 const SUB_RE = /\.(srt|ass|ssa|vtt|sub|idx|sup)$/i
 const IMG_RE = /\.(jpg|jpeg|png|gif|webp|bmp|avif)$/i
 
-const ROW_HEIGHT = 54 // Fixed height for buttery 60fps virtual scrolling on 1000+ files
-const VIEWPORT_H = 360
-const OVERSCAN = 6
+// 62：手机上一行只放得下 40 来个字符（[凡人修仙传].A.Mortal's.Journey.S01E18 就被切了），
+// 文件/目录名改成两行，足够放下常见的长片名；更长的名字点一下看全文。
+const ROW_HEIGHT = 62 // Fixed height (2-line name + meta line) for the virtualized folder tree
+const VIEWPORT_H = 380
+const OVERSCAN = 8
+
+interface DirNode {
+  path: string
+  name: string
+  depth: number
+  dirs: DirNode[]
+  files: Array<{ file: TorrentFileItem; basename: string }>
+  allIndices: number[]
+  totalSize: number
+  fileCount: number
+}
+
+type FlatTreeRow =
+  | { kind: 'dir'; node: DirNode; depth: number; open: boolean }
+  | { kind: 'file'; file: TorrentFileItem; basename: string; depth: number }
+
+function naturalCmp(a: string, b: string): number {
+  return a.localeCompare(b, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+}
+
+function buildFileTree(list: TorrentFileItem[]): { root: DirNode; allDirPaths: string[] } {
+  const root: DirNode = {
+    path: '',
+    name: '',
+    depth: -1,
+    dirs: [],
+    files: [],
+    allIndices: [],
+    totalSize: 0,
+    fileCount: 0,
+  }
+  const dirMap = new Map<string, DirNode>()
+  dirMap.set('', root)
+  const allDirPaths: string[] = []
+
+  const ensureDir = (dirPath: string): DirNode => {
+    const hit = dirMap.get(dirPath)
+    if (hit) return hit
+    const parts = dirPath.split('/')
+    const name = parts[parts.length - 1]
+    const parentPath = parts.slice(0, -1).join('/')
+    const parent = ensureDir(parentPath)
+    const node: DirNode = {
+      path: dirPath,
+      name,
+      depth: parent.depth + 1,
+      dirs: [],
+      files: [],
+      allIndices: [],
+      totalSize: 0,
+      fileCount: 0,
+    }
+    parent.dirs.push(node)
+    dirMap.set(dirPath, node)
+    allDirPaths.push(dirPath)
+    return node
+  }
+
+  for (const f of list) {
+    const norm = (f.name || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    const slash = norm.lastIndexOf('/')
+    const dirPath = slash >= 0 ? norm.slice(0, slash) : ''
+    const basename = slash >= 0 ? norm.slice(slash + 1) : norm
+    const parent = ensureDir(dirPath)
+    parent.files.push({ file: f, basename })
+  }
+
+  const finalize = (node: DirNode) => {
+    node.dirs.sort((a, b) => naturalCmp(a.name, b.name))
+    node.files.sort((a, b) => naturalCmp(a.basename, b.basename))
+    const indices: number[] = []
+    let totalSize = 0
+    for (const d of node.dirs) {
+      finalize(d)
+      for (const idx of d.allIndices) indices.push(idx)
+      totalSize += d.totalSize
+    }
+    for (const { file } of node.files) {
+      indices.push(file.index)
+      totalSize += Number(file.size || 0)
+    }
+    node.allIndices = indices
+    node.totalSize = totalSize
+    node.fileCount = indices.length
+  }
+  finalize(root)
+  return { root, allDirPaths }
+}
 
 type PreviewItemStatus = {
   state: 'starting' | 'queued' | 'downloading' | 'done' | 'error'
@@ -72,6 +168,7 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
   const [onlyIntentView, setOnlyIntentView] = useState(false)
   const [filterQ, setFilterQ] = useState('')
   const [catPath, setCatPath] = useState('__auto__')
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set())
 
   // Virtual list scroll state
   const listRef = useRef<HTMLDivElement>(null)
@@ -81,6 +178,8 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
   const [previewMap, setPreviewMap] = useState<Record<number, PreviewItemStatus>>({})
   // Currently opened Lightbox image file index (only opened when user clicks "可预览"!)
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null)
+  // 点文件名弹出全文：手机上没有 hover，title 属性等于不存在，虚拟列表又不能auto高度
+  const [namePeek, setNamePeek] = useState<{ index: number; name: string; size?: number } | null>(null)
   const pollTimersRef = useRef<Record<number, number>>({})
   const aliveRef = useRef(true)
 
@@ -159,6 +258,27 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
         for (const f of videos.length ? videos : list) initSel.add(f.index)
       }
       setSelected(initSel)
+
+      // Smart default folder expansion: expand root level (and shallow trees <= 12 dirs),
+      // while keeping mega-pack subfolder lists neatly collapsed for instant overview.
+      const { root, allDirPaths } = buildFileTree(list)
+      const initOpen = new Set<string>()
+      if (allDirPaths.length <= 12) {
+        for (const p of allDirPaths) initOpen.add(p)
+      } else {
+        for (const d of root.dirs) initOpen.add(d.path)
+        // Also expand folders containing intent-matched files
+        if (matched.size > 0) {
+          for (const f of list) {
+            if (!matched.has(f.index)) continue
+            const parts = (f.name || '').replace(/\\/g, '/').replace(/^\/+/, '').split('/')
+            for (let i = 1; i < parts.length; i++) {
+              initOpen.add(parts.slice(0, i).join('/'))
+            }
+          }
+        }
+      }
+      setExpandedDirs(initOpen)
     } catch (e) {
       setError(e instanceof Error ? e.message : '解析失败')
     } finally {
@@ -343,12 +463,64 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
     })
   }, [files, filterQ, onlyIntentView, intentMatched])
 
-  // Virtual windowing slice
-  const totalHeight = filtered.length * ROW_HEIGHT
+  const { root: treeRoot, allDirPaths } = useMemo(() => buildFileTree(filtered), [filtered])
+  const hasFolders = allDirPaths.length > 0
+  const forceExpandAll = Boolean(filterQ.trim() || onlyIntentView)
+
+  const flatRows = useMemo<FlatTreeRow[]>(() => {
+    const out: FlatTreeRow[] = []
+    const walk = (node: DirNode) => {
+      for (const d of node.dirs) {
+        const open = forceExpandAll || expandedDirs.has(d.path)
+        out.push({ kind: 'dir', node: d, depth: d.depth, open })
+        if (open) walk(d)
+      }
+      for (const { file, basename } of node.files) {
+        out.push({ kind: 'file', file, basename, depth: node.depth + 1 })
+      }
+    }
+    walk(treeRoot)
+    return out
+  }, [treeRoot, expandedDirs, forceExpandAll])
+
+  const allExpanded = hasFolders && allDirPaths.every((p) => expandedDirs.has(p))
+  const toggleExpandAll = () => {
+    if (allExpanded) {
+      setExpandedDirs(new Set())
+    } else {
+      setExpandedDirs(new Set(allDirPaths))
+    }
+  }
+
+  const toggleDirExpand = (dirPath: string) => {
+    setExpandedDirs((prev) => {
+      const next = new Set(prev)
+      if (next.has(dirPath)) next.delete(dirPath)
+      else next.add(dirPath)
+      return next
+    })
+  }
+
+  const toggleDirSelection = (e: React.MouseEvent, node: DirNode) => {
+    e.stopPropagation()
+    setSelected((prev) => {
+      const next = new Set(prev)
+      const allOn = node.allIndices.length > 0 && node.allIndices.every((idx) => next.has(idx))
+      if (allOn) {
+        for (const idx of node.allIndices) next.delete(idx)
+      } else {
+        for (const idx of node.allIndices) next.add(idx)
+      }
+      return next
+    })
+  }
+
+  // Virtual windowing slice over flattened visible tree rows
+  const totalHeight = flatRows.length * ROW_HEIGHT
   const startRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
   const visibleCount = Math.ceil(VIEWPORT_H / ROW_HEIGHT) + OVERSCAN * 2
-  const endRow = Math.min(filtered.length, startRow + visibleCount)
-  const visibleSlice = filtered.slice(startRow, endRow)
+  const endRow = Math.min(flatRows.length, startRow + visibleCount)
+  const visibleSlice = flatRows.slice(startRow, endRow)
 
   const selectedBytes = useMemo(() => {
     let sum = 0
@@ -398,7 +570,7 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
           <DialogPrimitive.Title className="text-base font-semibold text-white">
             解析种子文件 · 选择性下载
           </DialogPrimitive.Title>
-          <DialogPrimitive.Description className="mt-0.5 truncate text-xs text-slate-400">
+          <DialogPrimitive.Description className="mt-0.5 line-clamp-2 break-all text-xs leading-snug text-slate-400">
             {target?.title}
           </DialogPrimitive.Description>
         </div>
@@ -486,6 +658,13 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
                 </Button>
               )}
 
+              {hasFolders && !forceExpandAll && (
+                <Button size="xs" variant="ghost" onClick={toggleExpandAll} className="text-slate-300">
+                  {allExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  {allExpanded ? '全部折叠' : '全部展开'}
+                </Button>
+              )}
+
               {imageFiles.length > 0 && (
                 <Badge
                   variant="muted"
@@ -509,7 +688,7 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
               </div>
             </div>
 
-            {/* Virtualized File List (buttery 60fps even with 2000+ files!) */}
+            {/* Virtualized Collapsible Folder Tree (buttery 60fps even with 2000+ files!) */}
             <div
               ref={listRef}
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
@@ -517,17 +696,85 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
               className="overflow-y-auto rounded-xl border border-white/[0.08] bg-[#0A0D15]"
             >
               <div style={{ height: totalHeight, position: 'relative' }}>
-                {visibleSlice.map((f, idxInSlice) => {
+                {visibleSlice.map((row, idxInSlice) => {
                   const rowIdx = startRow + idxInSlice
+
+                  if (row.kind === 'dir') {
+                    const { node, depth, open } = row
+                    let selCount = 0
+                    for (const idx of node.allIndices) {
+                      if (selected.has(idx)) selCount++
+                    }
+                    const allOn = selCount > 0 && selCount === node.fileCount
+                    const partialOn = selCount > 0 && selCount < node.fileCount
+
+                    return (
+                      <div
+                        key={`dir:${node.path}`}
+                        onClick={() => !forceExpandAll && toggleDirExpand(node.path)}
+                        style={{
+                          position: 'absolute',
+                          top: rowIdx * ROW_HEIGHT,
+                          left: 0,
+                          right: 0,
+                          height: ROW_HEIGHT,
+                          paddingLeft: 12 + depth * 18,
+                        }}
+                        className={cn(
+                          'flex items-center gap-2 border-b border-white/[0.05] pr-3.5 text-left text-xs transition-colors hover:bg-white/[0.05] cursor-pointer select-none',
+                          allOn ? 'bg-blue-500/[0.06]' : 'bg-white/[0.015]',
+                        )}
+                      >
+                        <span className="flex h-5 w-4 shrink-0 items-center justify-center text-slate-400">
+                          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => toggleDirSelection(e, node)}
+                          className="shrink-0 cursor-pointer"
+                          title={allOn ? '取消勾选此文件夹全部文件' : '全选此文件夹全部文件'}
+                        >
+                          {allOn ? (
+                            <CheckSquare className="h-4 w-4 text-blue-400" />
+                          ) : partialOn ? (
+                            <MinusSquare className="h-4 w-4 text-blue-300/90" />
+                          ) : (
+                            <Square className="h-4 w-4 text-slate-600 hover:text-slate-400" />
+                          )}
+                        </button>
+                        {open ? (
+                          <FolderOpen className="h-4 w-4 shrink-0 text-amber-400/90" />
+                        ) : (
+                          <Folder className="h-4 w-4 shrink-0 text-amber-400/75" />
+                        )}
+                        <span className="min-w-0 flex-1 line-clamp-2 break-all font-medium leading-tight text-slate-100" title={node.path}>
+                          {node.name}
+                        </span>
+                        <span className="tnum shrink-0 text-[11px] text-slate-400">
+                          {selCount > 0 ? (
+                            <span className="text-blue-300">{selCount}/{node.fileCount}</span>
+                          ) : (
+                            <span>{node.fileCount} 项</span>
+                          )}
+                          <span className="mx-1.5 text-slate-600">·</span>
+                          <span>{fmtBytes(node.totalSize)}</span>
+                        </span>
+                      </div>
+                    )
+                  }
+
+                  const { file: f, basename, depth } = row
                   const on = selected.has(f.index)
-                  const isImg = IMG_RE.test(f.name)
+                  const isVid = VIDEO_RE.test(basename)
+                  const isSub = SUB_RE.test(basename)
+                  const isImg = IMG_RE.test(basename)
                   const isHit = intentMatched.has(f.index)
                   const pSt = previewMap[f.index]
                   const pct = f.progress != null ? Math.round(f.progress <= 1 ? f.progress * 100 : f.progress) : null
 
                   return (
                     <div
-                      key={f.index}
+                      key={`file:${f.index}`}
                       onClick={() => toggle(f.index)}
                       style={{
                         position: 'absolute',
@@ -535,9 +782,10 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
                         left: 0,
                         right: 0,
                         height: ROW_HEIGHT,
+                        paddingLeft: 12 + depth * 18 + (hasFolders ? 18 : 0),
                       }}
                       className={cn(
-                        'flex items-center gap-3 border-b border-white/[0.05] px-3.5 text-left text-xs transition-colors hover:bg-white/[0.04] cursor-pointer',
+                        'flex items-center gap-2.5 border-b border-white/[0.04] pr-3.5 text-left text-xs transition-colors hover:bg-white/[0.04] cursor-pointer',
                         on && 'bg-blue-500/[0.08]',
                       )}
                     >
@@ -547,11 +795,37 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
                         <Square className="h-4 w-4 text-slate-600 shrink-0" />
                       )}
 
+                      {isVid ? (
+                        <Film className="h-3.5 w-3.5 shrink-0 text-blue-400/80" />
+                      ) : isSub ? (
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+                      ) : isImg ? (
+                        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-purple-400/80" />
+                      ) : (
+                        <File className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                      )}
+
                       <div className="min-w-0 flex-1">
-                        <p className={cn('truncate leading-tight', on ? 'text-slate-100' : 'text-slate-400')} title={f.name}>
-                          {f.name}
-                        </p>
-                        <div className="tnum mt-1 flex items-center gap-2 text-[11px] text-slate-500">
+                        {/* 名字单独可点：点它看全文（不改变勾选），勾选交给左边复选框或行空白 */}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setNamePeek({ index: f.index, name: f.name, size: f.size })
+                          }}
+                          title={f.name}
+                          className="block w-full text-left cursor-pointer"
+                        >
+                          <span
+                            className={cn(
+                              'line-clamp-2 break-all leading-tight',
+                              on ? 'text-slate-100' : 'text-slate-400',
+                            )}
+                          >
+                            {basename}
+                          </span>
+                        </button>
+                        <div className="tnum mt-0.5 flex items-center gap-2 text-[10.5px] text-slate-500">
                           <span>{fmtBytes(f.size)}</span>
                           {isHit && <span className="text-emerald-400 font-medium">🎯 命中意图</span>}
                           {pct != null && pct > 0 && (
@@ -737,6 +1011,62 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
           </div>
         )}
       </div>
+
+      {/* 完整文件名浮层：移动端唯一能看全长文件名的地方 */}
+      {namePeek && (
+        <div
+          className="absolute inset-0 z-40 flex items-end justify-center bg-black/70 p-4 sm:items-center"
+          onClick={() => setNamePeek(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-white/[0.12] bg-[#111520] p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <FileText className="h-3.5 w-3.5 text-blue-400" />
+                完整文件名
+              </span>
+              <button
+                type="button"
+                onClick={() => setNamePeek(null)}
+                className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="max-h-56 select-text overflow-auto break-all text-xs leading-relaxed text-slate-100">
+              {namePeek.name}
+            </p>
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <span className="tnum text-[11px] text-slate-500">
+                {namePeek.size != null ? fmtBytes(namePeek.size) : ''}
+              </span>
+              <div className="flex items-center gap-2">
+                {/* 点名字看全文时顺手能勾选，不用退回去再点行 */}
+                <Button
+                  size="xs"
+                  variant={selected.has(namePeek.index) ? 'secondary' : 'default'}
+                  onClick={() => toggle(namePeek.index)}
+                >
+                  {selected.has(namePeek.index) ? '取消勾选' : '勾选此文件'}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(namePeek.name)
+                    toast.success('已复制文件名')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制文件名
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] px-5 py-3.5">
         <span className="tnum text-xs text-slate-400">

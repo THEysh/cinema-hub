@@ -53,6 +53,7 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("mteam_base", "MTEAM_BASE", "api2.m-team.cc", False, "str"),
     ("prowlarr_url", "PROWLARR_URL", "http://prowlarr:9696", False, "url"),
     ("prowlarr_api_key", "PROWLARR_API_KEY", "", True, "str"),
+    ("jav_scrape", "JAV_SCRAPE", "1", False, "str"),
     # 5. 存储目录与边下边播
     ("dl_dir", "DL_DIR", "/data/downloads", False, "path"),
     ("movie_dir", "MOVIE_DIR", "/data/media/movies", False, "path"),
@@ -60,6 +61,8 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("adult_dir", "ADULT_DIR", "/data/media/adult", False, "path"),
     ("adult_default_sub", "ADULT_DEFAULT_SUB", "里番", False, "str"),
     ("streamer_url", "STREAM_INTERNAL", "http://streamer:8900", False, "url"),
+    # 6. 字幕补全（OpenSubtitles）
+    ("os_api_key", "OS_API_KEY", "", True, "str"),
 ]
 
 FIELD_MAP = {k: (env, default, secret, kind) for k, env, default, secret, kind in FIELD_SPECS}
@@ -183,30 +186,49 @@ def _save_raw(data: Dict[str, Any], override_state_dir: Optional[str] = None) ->
         os.replace(tmp, path)
 
 
-def _env_val(env_name: str) -> str:
-    # 优先读取当前环境变量（测试可能动态改 os.environ），若被本模块写入则仍可正常工作
-    return (os.environ.get(env_name) or "").strip()
+def _migrate_env_once(raw: Dict[str, Any], override_state_dir: Optional[str] = None) -> Dict[str, Any]:
+    """一次性迁移：仅在首次升级到纯系统设置模式（无 env_migrated 标记）时，
+    把当前容器环境变量里已配好的凭据落盘进 settings.json，之后彻底脱离 .env，
+    所有配置（包括清空恢复默认）完全由系统设置页面自由控制。
+    """
+    if raw.get("env_migrated"):
+        return raw
+    saved = dict(raw.get("values") or {})
+    changed = False
+    for key, env_name, _default, _is_secret, kind in FIELD_SPECS:
+        if key in saved and saved[key] is not None and str(saved[key]).strip() != "":
+            continue
+        ev = (os.environ.get(env_name) or "").strip()
+        if ev:
+            saved[key] = ev.rstrip("/") if kind == "url" else ev
+            changed = True
+    raw["values"] = saved
+    raw["env_migrated"] = True
+    if changed or not raw.get("updated_at"):
+        raw["updated_at"] = int(time.time())
+    try:
+        _save_raw(raw, override_state_dir)
+    except OSError:
+        pass
+    return raw
 
 
 def effective_values(override_state_dir: Optional[str] = None) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
-    """计算所有配置项的生效值与来源（file / env / default / unset）。"""
-    raw = load_raw(override_state_dir)
+    """计算所有配置项的生效值与来源（file / default / unset），不再回退 .env。"""
+    raw = _migrate_env_once(load_raw(override_state_dir), override_state_dir)
     saved = raw.get("values") if isinstance(raw.get("values"), dict) else {}
     vals: Dict[str, str] = {}
     sources: Dict[str, str] = {}
-    for key, env_name, default, is_secret, kind in FIELD_SPECS:
+    for key, _env_name, default, _is_secret, kind in FIELD_SPECS:
         if key in saved and saved[key] is not None:
             v = str(saved[key]).strip()
             if kind == "url":
                 v = v.rstrip("/")
-            vals[key] = v
-            sources[key] = "file" if v else "unset"
-            continue
-        ev = _env_val(env_name)
-        if ev:
-            vals[key] = ev.rstrip("/") if kind == "url" else ev
-            sources[key] = "env"
-        elif default:
+            if v:
+                vals[key] = v
+                sources[key] = "file"
+                continue
+        if default:
             vals[key] = default
             sources[key] = "default"
         else:
@@ -220,15 +242,13 @@ def needs_setup(override_state_dir: Optional[str] = None) -> bool:
 
     规则：
       - 若用户已在向导中完成/跳过（setup_completed=True），不再自动弹出；
-      - 若宿主机 .env 或 UI 已显式配置任意核心服务凭据（source 为 env/file），视为已配置用户；
-        （注意：内置的公共默认 TMDB Key 来源是 default，不会阻止全新部署弹出向导！）
-      - 全新空白部署返回 True，首次打开自动弹出引导向导。
+      - 若系统设置（settings.json）尚未填写任何核心服务凭据，返回 True，打开平台自动引导用户配置。
     """
     vals, sources, raw = effective_values(override_state_dir)
     if raw.get("setup_completed"):
         return False
     core_keys = ("qb_pass", "jellyfin_api_key", "tmdb_api_key", "mteam_api_key", "prowlarr_api_key")
-    if any(bool(vals.get(k)) and sources.get(k) in ("file", "env") for k in core_keys):
+    if any(bool(vals.get(k)) and sources.get(k) == "file" for k in core_keys):
         return False
     return True
 
@@ -299,6 +319,10 @@ def update_settings(
             continue
         if kind == "url":
             s = _validate_service_url(key, s)
+            if not s and key in ("jellyfin_public_url", "qb_public_url", "tmdb_proxy"):
+                # 清空可选 URL 时删除键，完全恢复默认（局域网同源 / 公网派生）
+                saved.pop(key, None)
+                continue
         elif kind == "path":
             s = _validate_data_subdir(key, s)
         elif key == "adult_default_sub":
@@ -339,45 +363,45 @@ def apply_to_runtime(
         return sources.get(k) == "file"
 
     # ---- server.py 全局变量 ----
+    # 注意：不要用 _has_override() 拦截可清空的配置项！
+    # 用户把已设置的 jellyfin_public_url / qb_public_url / tmdb_proxy 等清空保存后，
+    # sources[k] 会从 "file" 退回 "env"/"default"，若用 _has_override 判断会导致
+    # 内存里一直卡着旧值、必须重启容器才生效。
     if server_mod is not None:
         qb_changed = False
-        if _has_override("qb_url") and vals["qb_url"]:
-            if getattr(server_mod, "QB_URL", "") != vals["qb_url"]:
-                qb_changed = True
+        if vals["qb_url"] and getattr(server_mod, "QB_URL", "") != vals["qb_url"]:
+            qb_changed = True
             server_mod.QB_URL = vals["qb_url"]
-        if _has_override("qb_user"):
-            if getattr(server_mod, "QB_USER", "") != vals["qb_user"]:
-                qb_changed = True
+        if getattr(server_mod, "QB_USER", "") != vals["qb_user"]:
+            qb_changed = True
             server_mod.QB_USER = vals["qb_user"]
-        if _has_override("qb_pass"):
-            if getattr(server_mod, "QB_PASS", "") != vals["qb_pass"]:
-                qb_changed = True
+        if getattr(server_mod, "QB_PASS", "") != vals["qb_pass"]:
+            qb_changed = True
             server_mod.QB_PASS = vals["qb_pass"]
         if qb_changed and hasattr(server_mod, "QB_CLIENT"):
             try:
                 server_mod.QB_CLIENT._drop_session()
             except Exception:  # noqa: BLE001
                 pass
-        if _has_override("qb_public_url"):
-            server_mod.QB_PUBLIC_URL = vals["qb_public_url"]
-        if _has_override("save_path") and vals["save_path"]:
+        server_mod.QB_PUBLIC_URL = (vals["qb_public_url"] or "").strip().rstrip("/")
+        if vals["save_path"]:
             server_mod.SAVE_PATH = vals["save_path"]
 
-        if _has_override("finder_user") or _has_override("finder_pass"):
-            server_mod.FINDER_USER = vals["finder_user"]
-            server_mod.FINDER_PASS = vals["finder_pass"]
+        server_mod.FINDER_USER = vals["finder_user"]
+        server_mod.FINDER_PASS = vals["finder_pass"]
 
-        if _has_override("jellyfin_public_url"):
-            server_mod.JELLYFIN_PUBLIC_URL = vals["jellyfin_public_url"]
+        server_mod.JAV_SCRAPE = vals["jav_scrape"]
+        if organizer_mod is not None:
+            organizer_mod.JAV_SCRAPE = vals["jav_scrape"]
+
+        server_mod.JELLYFIN_PUBLIC_URL = (vals["jellyfin_public_url"] or "").strip().rstrip("/")
 
         prowlarr_changed = False
-        if _has_override("prowlarr_url"):
-            if getattr(server_mod, "PROWLARR_URL", "") != vals["prowlarr_url"]:
-                prowlarr_changed = True
+        if vals["prowlarr_url"] and getattr(server_mod, "PROWLARR_URL", "") != vals["prowlarr_url"]:
+            prowlarr_changed = True
             server_mod.PROWLARR_URL = vals["prowlarr_url"]
-        if _has_override("prowlarr_api_key"):
-            if getattr(server_mod, "PROWLARR_KEY", "") != vals["prowlarr_api_key"]:
-                prowlarr_changed = True
+        if getattr(server_mod, "PROWLARR_KEY", "") != vals["prowlarr_api_key"]:
+            prowlarr_changed = True
             server_mod.PROWLARR_KEY = vals["prowlarr_api_key"]
         if prowlarr_changed and hasattr(server_mod, "_drop_indexer_cache"):
             try:
@@ -385,13 +409,12 @@ def apply_to_runtime(
             except Exception:  # noqa: BLE001
                 pass
 
-        if _has_override("streamer_url") and vals["streamer_url"]:
+        if vals["streamer_url"]:
             server_mod.STREAM_INTERNAL = vals["streamer_url"]
 
-        if _has_override("tmdb_proxy"):
-            server_mod.TMDB_PROXY = vals["tmdb_proxy"]
+        server_mod.TMDB_PROXY = vals["tmdb_proxy"]
 
-        if _has_override("mteam_api_key"):
+        if getattr(server_mod, "MTEAM_API_KEY", "") != vals["mteam_api_key"] or _has_override("mteam_api_key"):
             server_mod.MTEAM_API_KEY = vals["mteam_api_key"]
             os.environ["MTEAM_API_KEY"] = vals["mteam_api_key"]
             if hasattr(server_mod, "brush"):
@@ -425,41 +448,49 @@ def apply_to_runtime(
 
     # ---- organizer.py 全局变量 ----
     if organizer_mod is not None:
-        if _has_override("jellyfin_url") and vals["jellyfin_url"]:
+        jf_changed = False
+        if vals["jellyfin_url"] and getattr(organizer_mod, "JF_URL", "") != vals["jellyfin_url"]:
             organizer_mod.JF_URL = vals["jellyfin_url"]
-        if _has_override("jellyfin_api_key"):
+            jf_changed = True
+        if getattr(organizer_mod, "JF_KEY", "") != vals["jellyfin_api_key"]:
             organizer_mod.JF_KEY = vals["jellyfin_api_key"]
             os.environ["JELLYFIN_API_KEY"] = vals["jellyfin_api_key"]
-        if (_has_override("jellyfin_url") or _has_override("jellyfin_api_key")) and server_mod is not None:
+            jf_changed = True
+        if jf_changed and server_mod is not None:
             if hasattr(server_mod, "_jf_lib_invalidate"):
                 try:
                     server_mod._jf_lib_invalidate()
                 except Exception:  # noqa: BLE001
                     pass
-        if _has_override("jf_media_root") and vals["jf_media_root"]:
+        if vals["jf_media_root"]:
             organizer_mod.JF_MEDIA_ROOT = vals["jf_media_root"]
 
-        if _has_override("tmdb_api_key"):
-            keys = organizer_mod._parse_tmdb_keys(vals["tmdb_api_key"])
-            if not keys:
-                keys = [DEFAULT_PUBLIC_TMDB_KEY]
+        keys = organizer_mod._parse_tmdb_keys(vals["tmdb_api_key"])
+        if not keys:
+            keys = [DEFAULT_PUBLIC_TMDB_KEY]
+        if getattr(organizer_mod, "TMDB_KEYS", None) != keys:
             organizer_mod.TMDB_KEYS = keys
             organizer_mod.TMDB_API_KEY = keys[0] if keys else ""
             if hasattr(organizer_mod, "_TMDB_KEY_STATE"):
                 organizer_mod._TMDB_KEY_STATE.clear()
-        if _has_override("tmdb_proxy"):
-            organizer_mod.TMDB_PROXY = vals["tmdb_proxy"]
+        organizer_mod.TMDB_PROXY = vals["tmdb_proxy"]
 
-        if _has_override("dl_dir") and vals["dl_dir"]:
+        if vals["dl_dir"]:
             organizer_mod.DL_DIR = vals["dl_dir"]
-        if _has_override("movie_dir") and vals["movie_dir"]:
+        if vals["movie_dir"]:
             organizer_mod.KIND_DIRS["movies"] = vals["movie_dir"]
-        if _has_override("tv_dir") and vals["tv_dir"]:
+        if vals["tv_dir"]:
             organizer_mod.KIND_DIRS["tv"] = vals["tv_dir"]
-        if _has_override("adult_dir") and vals["adult_dir"]:
+        if vals["adult_dir"]:
             organizer_mod.KIND_DIRS["adult"] = vals["adult_dir"]
-        if _has_override("adult_default_sub"):
-            organizer_mod.ADULT_DEFAULT_SUB = vals["adult_default_sub"].strip("/")
+        organizer_mod.ADULT_DEFAULT_SUB = (vals["adult_default_sub"] or "").strip("/")
+
+        # 字幕凭据热加载：subtitle_fetch.creds_from_env() 读 OS_API_KEY；
+        # 清掉 organizer 的「没凭据」闸门，配好后无需重启即可恢复自动补字幕。
+        if _has_override("os_api_key"):
+            os.environ["OS_API_KEY"] = vals["os_api_key"]
+            if hasattr(organizer_mod, "_SUB_NO_CRED"):
+                organizer_mod._SUB_NO_CRED[0] = False
 
     return vals
 

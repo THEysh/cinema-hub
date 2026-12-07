@@ -1,0 +1,1048 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  ArrowLeft,
+  Check,
+  CheckSquare,
+  Copy,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  LayoutGrid,
+  Loader2,
+  Play,
+  RefreshCw,
+  ScanSearch,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  User,
+  Users,
+  X,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import {
+  api,
+  apiUrl,
+  jfOpenUrl,
+  waitAsyncJob,
+  type AdultMovieItem,
+} from '@/lib/api'
+import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
+import { cn, fmtBytes } from '@/lib/utils'
+import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Skeleton } from '@/components/ui/skeleton'
+import { ModalShell } from '@/components/ui/ModalShell'
+import { AdultVideoPlayer } from '@/components/library/AdultVideoPlayer'
+import { BatchActionBar } from '@/components/shared/BatchActionBar'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { PlayerPicker } from '@/components/shared/PlayerPicker'
+
+interface AdultMovieWallProps {
+  searchQuery: string
+  jellyfinUrl?: string
+  activeActress?: string
+  onSelectActress?: (actress: string) => void
+  onOpenFolder: (rel: string) => void
+}
+
+export function AdultMovieWall({
+  searchQuery,
+  jellyfinUrl,
+  activeActress: controlledActress,
+  onSelectActress,
+  onOpenFolder,
+}: AdultMovieWallProps) {
+  const qc = useQueryClient()
+  const [extPlayer] = useExternalPlayer()
+  // 默认按「主角」一层展示；可随时切换到「全部影片」
+  const [wallMode, setWallMode] = useState<'actress' | 'all'>('actress')
+  const [sortBy, setSortBy] = useState<'recent' | 'date' | 'code'>('recent')
+  const [actressSortBy, setActressSortBy] = useState<'count' | 'recent' | 'name'>('count')
+  const [localActress, setLocalActress] = useState('')
+  const activeActress = controlledActress !== undefined ? controlledActress : localActress
+  const prevActressRef = useRef(activeActress)
+  const setActiveActress = (val: string) => {
+    if (!activeActress && val) {
+      saveRouteScroll(`adult-wall:${wallMode}`, window.scrollY)
+    }
+    if (onSelectActress) onSelectActress(val)
+    else setLocalActress(val)
+  }
+
+  // Remember scrollY on the actress/all wall and restore when returning from an actress detail list
+  useEffect(() => {
+    if (activeActress) return
+    let timer = 0
+    const onScroll = () => {
+      if (timer) return
+      timer = window.setTimeout(() => {
+        timer = 0
+        saveRouteScroll(`adult-wall:${wallMode}`, window.scrollY)
+      }, 120)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (timer) window.clearTimeout(timer)
+      window.removeEventListener('scroll', onScroll)
+    }
+  }, [activeActress, wallMode])
+
+  useEffect(() => {
+    const prev = prevActressRef.current
+    prevActressRef.current = activeActress
+    if (!prev && activeActress) {
+      // Entering an actress detail list: start cleanly at top
+      return restoreScrollWhenReady(0)
+    }
+    if (prev && !activeActress) {
+      // Returning to actress wall: restore the exact previous scroll position
+      const saved = loadRouteScroll(`adult-wall:${wallMode}`)
+      if (saved != null && saved > 0) {
+        return restoreScrollWhenReady(saved, 700)
+      }
+    }
+  }, [activeActress, wallMode])
+  const [selectedRel, setSelectedRel] = useState<string | null>(null)
+  const [playingRel, setPlayingRel] = useState<string | null>(null)
+  const [rescrapeOpen, setRescrapeOpen] = useState(false)
+  const [rescrapeCode, setRescrapeCode] = useState('')
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedRels, setSelectedRels] = useState<Set<string>>(new Set())
+  const [batchConfirm, setBatchConfirm] = useState<'scrape' | 'delete' | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const modalHistPushedRef = useRef(false)
+
+  const exitBatch = () => {
+    setBatchMode(false)
+    setSelectedRels(new Set())
+    setBatchConfirm(null)
+  }
+
+  const toggleSelectRel = (rel: string) => {
+    setSelectedRels((prev) => {
+      const next = new Set(prev)
+      if (next.has(rel)) next.delete(rel)
+      else next.add(rel)
+      return next
+    })
+  }
+
+  // 支持 iOS 左滑返回关闭番号详情弹窗
+  useEffect(() => {
+    const onPop = () => {
+      if (modalHistPushedRef.current) {
+        modalHistPushedRef.current = false
+        setSelectedRel(null)
+        setPlayingRel(null)
+        setRescrapeOpen(false)
+      }
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  const moviesQ = useQuery({
+    queryKey: ['adult-movies'],
+    queryFn: () => api.adultMovies(),
+    staleTime: 180_000,
+    placeholderData: (prev) => prev,
+  })
+
+  const scanMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.adultMoviesScan()
+      if (!res.ok) throw new Error(res.error || '扫描补刮失败')
+      if (res.async && res.job) {
+        const outcome = await waitAsyncJob(res.job, () => {})
+        if (!outcome.ok) throw new Error(outcome.error || outcome.msg || '扫描补刮失败')
+        return outcome.msg || '补刮完成'
+      }
+      return res.msg || '补刮完成'
+    },
+    onSuccess: (msg) => {
+      toast.success(msg)
+      qc.invalidateQueries({ queryKey: ['adult-movies'] })
+      qc.invalidateQueries({ queryKey: ['adult-fs'] })
+    },
+    onError: (err: Error) => toast.error(err.message || '扫描补刮失败'),
+  })
+
+  const rescrapeMut = useMutation({
+    mutationFn: ({ rel, code }: { rel: string; code: string }) => api.adultJavScrape(rel, code),
+    onSuccess: (res) => {
+      if (!res.ok) return toast.error(res.error || '重刮失败')
+      toast.success(res.msg || '已更新番号元数据与封面')
+      setRescrapeOpen(false)
+      qc.invalidateQueries({ queryKey: ['adult-movies'] })
+      qc.invalidateQueries({ queryKey: ['adult-fs'] })
+    },
+    onError: (err: Error) => toast.error(err.message || '重刮失败'),
+  })
+
+  const allItems = moviesQ.data?.items || []
+  const unscraped = moviesQ.data?.unscraped || 0
+
+  const filtered = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase()
+    const list = allItems.filter((it) => {
+      if (activeActress) {
+        const acts = it.actresses.length > 0 ? it.actresses : ['未知']
+        if (!acts.includes(activeActress)) return false
+      }
+      if (!kw) return true
+      if (it.code.toLowerCase().includes(kw)) return true
+      if (it.title.toLowerCase().includes(kw)) return true
+      if ((it.studio || '').toLowerCase().includes(kw)) return true
+      if (it.actresses.some((a) => a.toLowerCase().includes(kw))) return true
+      if (it.genres.some((g) => g.toLowerCase().includes(kw))) return true
+      return false
+    })
+    return [...list].sort((a, b) => {
+      if (sortBy === 'date') return (b.date || '').localeCompare(a.date || '')
+      if (sortBy === 'code') return a.code.localeCompare(b.code)
+      return (b.mtime || 0) - (a.mtime || 0)
+    })
+  }, [allItems, searchQuery, activeActress, sortBy])
+
+  // 按主角聚合：一部多人共演片（有 A 也有 B）会同时出现在 A 和 B 的名下；无演员归入「未知」
+  const actressGroups = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase()
+    const map = new Map<
+      string,
+      { name: string; items: AdultMovieItem[]; cover: string; latestMtime: number; latestDate: string }
+    >()
+    for (const it of allItems) {
+      const acts = it.actresses.length > 0 ? it.actresses : ['未知']
+      for (const act of acts) {
+        let g = map.get(act)
+        if (!g) {
+          g = {
+            name: act,
+            items: [],
+            cover: it.poster_url || '',
+            latestMtime: it.mtime || 0,
+            latestDate: it.date || '',
+          }
+          map.set(act, g)
+        }
+        g.items.push(it)
+        if ((it.mtime || 0) >= g.latestMtime) {
+          g.latestMtime = it.mtime || 0
+          if (it.poster_url) g.cover = it.poster_url
+        }
+        if ((it.date || '') > g.latestDate) {
+          g.latestDate = it.date || ''
+        }
+      }
+    }
+    let arr = Array.from(map.values())
+    if (kw) {
+      arr = arr.filter(
+        (g) =>
+          g.name.toLowerCase().includes(kw) ||
+          g.items.some(
+            (it) =>
+              it.code.toLowerCase().includes(kw) ||
+              it.title.toLowerCase().includes(kw) ||
+              it.genres.some((x) => x.toLowerCase().includes(kw)),
+          ),
+      )
+    }
+    return arr.sort((a, b) => {
+      // 「未知」固定沉底（除非按名字搜）
+      if (a.name === '未知' && b.name !== '未知') return 1
+      if (b.name === '未知' && a.name !== '未知') return -1
+      if (actressSortBy === 'recent') return b.latestMtime - a.latestMtime
+      if (actressSortBy === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN')
+      if (b.items.length !== a.items.length) return b.items.length - a.items.length
+      return b.latestMtime - a.latestMtime
+    })
+  }, [allItems, searchQuery, actressSortBy])
+
+  const showingActressWall = wallMode === 'actress' && !activeActress
+
+  useEffect(() => {
+    setSelectedRels(new Set())
+    setBatchConfirm(null)
+    if (showingActressWall) setBatchMode(false)
+  }, [showingActressWall, activeActress])
+
+  const selectedMovies = useMemo(
+    () => filtered.filter((it) => selectedRels.has(it.rel)),
+    [filtered, selectedRels],
+  )
+
+  const runBatchAction = async (action: 'scrape' | 'delete') => {
+    const rels = selectedMovies.map((it) => it.rel)
+    if (rels.length === 0) {
+      setBatchConfirm(null)
+      return
+    }
+    setBatchBusy(true)
+    const tid = toast.loading(
+      action === 'delete'
+        ? `正在删除 ${rels.length} 部影片…`
+        : `正在批量重刮 ${rels.length} 部影片…`,
+    )
+    try {
+      const res =
+        action === 'delete'
+          ? await api.adultDelete(rels)
+          : await api.adultJavScrapeBatch(rels)
+      let ok = Boolean(res.ok)
+      let finalMsg = res.msg || res.error
+      if (res.async && res.job) {
+        const done = await waitAsyncJob(res.job, (progressText) => {
+          if (progressText) toast.loading(progressText, { id: tid })
+        })
+        ok = done.ok
+        finalMsg = done.msg || done.error
+      }
+      if (ok) {
+        toast.success(finalMsg || (action === 'delete' ? '批量删除完成' : '批量重刮完成'), { id: tid })
+        setSelectedRels(new Set())
+        setBatchConfirm(null)
+        if (action === 'delete') setBatchMode(false)
+        qc.invalidateQueries({ queryKey: ['adult-movies'] })
+        qc.invalidateQueries({ queryKey: ['adult-fs'] })
+      } else {
+        toast.error(finalMsg || '批量操作失败', { id: tid })
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量操作异常', { id: tid })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const selected: AdultMovieItem | null = useMemo(() => {
+    if (!selectedRel) return null
+    return allItems.find((it) => it.rel === selectedRel) || null
+  }, [allItems, selectedRel])
+
+  const activeVideo = useMemo(() => {
+    if (!selected || !playingRel) return null
+    return selected.videos.find((v) => v.rel === playingRel) || null
+  }, [selected, playingRel])
+
+  const openModal = (it: AdultMovieItem) => {
+    if (!modalHistPushedRef.current) {
+      try {
+        window.history.pushState({ javModal: it.rel }, '')
+        modalHistPushedRef.current = true
+      } catch {
+        // ignore
+      }
+    }
+    setSelectedRel(it.rel)
+    setPlayingRel(null)
+    setRescrapeOpen(false)
+    setRescrapeCode(it.code)
+  }
+
+  const closeModal = () => {
+    setSelectedRel(null)
+    setPlayingRel(null)
+    setRescrapeOpen(false)
+    if (modalHistPushedRef.current) {
+      modalHistPushedRef.current = false
+      try {
+        window.history.back()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const copyPath = async (p: string) => {
+    try {
+      await navigator.clipboard.writeText(p)
+      toast.success('已复制路径')
+    } catch {
+      toast.info(p)
+    }
+  }
+
+  const openExternal = async (rel: string, title: string) => {
+    try {
+      const target = extPlayer === 'web' ? 'vlc' : extPlayer
+      const res = await launchExternalPlayer({ kind: 'adult', rel, title }, target)
+      if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
+      toast.success(`正在唤起 ${playerDisplayName(res.player)} 播原画${res.hasSub ? '（已附带外挂字幕）' : ''}…`, {
+        action: res.url
+          ? {
+              label: '复制直链',
+              onClick: () => copyPath(res.url!),
+            }
+          : undefined,
+      })
+    } catch (e) {
+      toast.error((e as Error).message || '唤起外部播放器失败')
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.08] bg-[#111520]/90 px-3.5 py-2.5 text-xs">
+        {/* Mode Switcher: 按主角 / 全部影片 */}
+        <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16] p-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              setWallMode('actress')
+              setActiveActress('')
+            }}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+              wallMode === 'actress'
+                ? 'bg-rose-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            <Users className="h-3 w-3" />
+            按主角 ({actressGroups.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setWallMode('all')
+              setActiveActress('')
+            }}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+              wallMode === 'all'
+                ? 'bg-rose-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            <LayoutGrid className="h-3 w-3" />
+            全部影片 ({allItems.length})
+          </button>
+        </div>
+
+        {activeActress && (
+          <>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => setActiveActress('')}
+              className="h-7 px-2 text-rose-200 hover:text-white"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              返回主角墙
+            </Button>
+            <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-200">
+              <User className="h-3 w-3" />
+              {activeActress} · {filtered.length} 部
+            </span>
+          </>
+        )}
+
+        {!activeActress && (
+          <span className="tnum text-slate-400">
+            {showingActressWall
+              ? `${actressGroups.length} 位主角 · ${allItems.length} 部影片`
+              : `共 ${filtered.length} 部影片`}
+          </span>
+        )}
+
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {showingActressWall ? (
+            <select
+              value={actressSortBy}
+              onChange={(e) => setActressSortBy(e.target.value as typeof actressSortBy)}
+              className="h-7 rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-[11px] text-slate-200 focus:border-rose-400/60 focus:outline-none"
+            >
+              <option value="count">作品最多</option>
+              <option value="recent">最近更新</option>
+              <option value="name">名字排序</option>
+            </select>
+          ) : (
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+              className="h-7 rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-[11px] text-slate-200 focus:border-rose-400/60 focus:outline-none"
+            >
+              <option value="recent">最近入库</option>
+              <option value="date">发行日期</option>
+              <option value="code">番号排序</option>
+            </select>
+          )}
+
+          {!showingActressWall && (
+            <button
+              type="button"
+              onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                batchMode
+                  ? 'border-rose-400 bg-rose-600 text-white shadow'
+                  : 'border-white/[0.1] bg-white/[0.04] text-slate-200 hover:bg-white/[0.1]',
+              )}
+            >
+              <CheckSquare className="h-3 w-3" />
+              {batchMode ? '完成' : '批量管理'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={scanMut.isPending}
+            onClick={() => scanMut.mutate()}
+            className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+            title="扫描 adult/movies 里尚未生成 movie.nfo 的老番号目录并批量补刮"
+          >
+            {scanMut.isPending ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <ScanSearch className="h-3 w-3" />
+            )}
+            {scanMut.isPending
+              ? '补刮中…'
+              : unscraped > 0
+                ? `扫描补刮 (${unscraped})`
+                : '扫描补刮'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => moviesQ.refetch()}
+            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+            title="刷新影片墙"
+          >
+            <RefreshCw className={cn('h-3 w-3', moviesQ.isFetching && 'animate-spin')} />
+          </button>
+        </div>
+      </div>
+
+      {/* Poster Wall Grid (Actress Wall OR Movie Poster Wall) */}
+      {moviesQ.isLoading ? (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          {Array.from({ length: 12 }).map((_, i) => (
+            <div key={i}>
+              <Skeleton className="aspect-[2/3] w-full rounded-xl" />
+              <Skeleton className="mt-2 h-3.5 w-3/4" />
+            </div>
+          ))}
+        </div>
+      ) : showingActressWall ? (
+        actressGroups.length === 0 ? (
+          <div className="rounded-3xl border border-dashed border-white/[0.1] py-16 px-6 text-center space-y-3">
+            <Users className="mx-auto h-9 w-9 text-slate-600" />
+            <p className="text-sm text-slate-300">
+              {allItems.length === 0
+                ? 'adult/movies 里还没有已刮削的番号影片'
+                : '没有符合当前搜索条件的主角或影片'}
+            </p>
+            <p className="text-xs text-slate-500">
+              {allItems.length === 0
+                ? '下载有番号的影片时选择 adult/movies 分类将自动按「主角/番号」入库；如果目录里已有老文件，可点上方「扫描补刮」。'
+                : '试试清空搜索词。'}
+            </p>
+            {allItems.length === 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                <Button size="sm" disabled={scanMut.isPending} onClick={() => scanMut.mutate()}>
+                  {scanMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="h-3.5 w-3.5" />}
+                  扫描补刮 adult/movies
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => onOpenFolder('movies')}>
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  去目录浏览查看
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+            {actressGroups.map((g) => (
+              <button
+                key={g.name}
+                type="button"
+                onClick={() => setActiveActress(g.name)}
+                className="group flex flex-col text-left focus:outline-none cursor-pointer"
+              >
+                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300 group-hover:-translate-y-1 group-hover:border-rose-400/50">
+                  {g.cover ? (
+                    <img
+                      src={apiUrl(g.cover)}
+                      alt={g.name}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#161C2C] to-[#0E121B] p-3 text-center text-slate-500">
+                      <User className="h-8 w-8 opacity-40" />
+                      <span className="line-clamp-2 text-xs">{g.name}</span>
+                    </div>
+                  )}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
+                  <div className="absolute right-2 top-2">
+                    <span className="tnum rounded-md bg-rose-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow">
+                      {g.items.length} 部
+                    </span>
+                  </div>
+                  <div className="absolute inset-x-2.5 bottom-2.5">
+                    <p className="truncate text-sm font-bold text-white drop-shadow">{g.name}</p>
+                    <p className="tnum mt-0.5 truncate text-[10px] text-slate-300/85">
+                      {g.latestDate ? `最新 ${g.latestDate}` : g.items[0]?.code || ''}
+                    </p>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )
+      ) : filtered.length === 0 ? (
+        <div className="rounded-3xl border border-dashed border-white/[0.1] py-16 px-6 text-center space-y-3">
+          <Film className="mx-auto h-9 w-9 text-slate-600" />
+          <p className="text-sm text-slate-300">
+            {allItems.length === 0
+              ? 'adult/movies 里还没有已刮削的番号影片'
+              : '没有符合当前筛选条件的番号影片'}
+          </p>
+          <p className="text-xs text-slate-500">
+            {allItems.length === 0
+              ? '下载有番号的影片时选择 adult/movies 分类将自动刮削上墙；如果目录里已有老文件，可点上方「扫描补刮」一键生成海报。'
+              : '试试清空搜索词或取消演员筛选。'}
+          </p>
+          {allItems.length === 0 && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+              <Button size="sm" disabled={scanMut.isPending} onClick={() => scanMut.mutate()}>
+                {scanMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="h-3.5 w-3.5" />}
+                扫描补刮 adult/movies
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => onOpenFolder('movies')}>
+                <FolderOpen className="h-3.5 w-3.5" />
+                去目录浏览查看
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          className={cn(
+            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6',
+            batchMode && 'pb-24',
+          )}
+        >
+          {filtered.map((it) => {
+            const checked = batchMode && selectedRels.has(it.rel)
+            return (
+              <button
+                key={it.rel}
+                type="button"
+                onClick={() => (batchMode ? toggleSelectRel(it.rel) : openModal(it))}
+                className="group flex flex-col text-left focus:outline-none cursor-pointer"
+              >
+                <div
+                  className={cn(
+                    'relative aspect-[2/3] w-full overflow-hidden rounded-xl border bg-[#131826] shadow-lg shadow-black/40 transition-all duration-300',
+                    checked
+                      ? 'border-rose-400 ring-2 ring-rose-500/80'
+                      : 'border-white/[0.08] group-hover:-translate-y-1 group-hover:border-rose-400/50',
+                  )}
+                >
+                  {it.poster_url ? (
+                    <img
+                      src={apiUrl(it.poster_url)}
+                      alt={it.title}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#161C2C] to-[#0E121B] p-3 text-center text-slate-500">
+                      <Film className="h-7 w-7 opacity-40" />
+                      <span className="line-clamp-3 text-[11px]">{it.code}</span>
+                    </div>
+                  )}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+
+                  {batchMode && (
+                    <span
+                      className={cn(
+                        'absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-lg border transition-all',
+                        checked
+                          ? 'border-rose-400 bg-rose-600 text-white shadow'
+                          : 'border-white/40 bg-black/55 text-transparent backdrop-blur-sm',
+                      )}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </span>
+                  )}
+
+                  <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1 text-[10px]">
+                    <span className="rounded bg-rose-500/85 px-1.5 py-0.5 font-semibold text-white backdrop-blur-sm">
+                      {it.code}
+                    </span>
+                    {it.date ? (
+                      <span className="tnum rounded bg-black/65 px-1.5 py-0.5 text-slate-200 backdrop-blur-sm border border-white/10">
+                        {it.date.slice(0, 4)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="mt-2 px-0.5">
+                  <p
+                    className="truncate text-[13px] font-medium text-slate-100 group-hover:text-rose-300"
+                    title={it.title}
+                  >
+                    {it.title}
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                    {it.actresses.length > 0 ? it.actresses.slice(0, 3).join(' / ') : it.studio || '—'}
+                  </p>
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* JAV Detail Modal */}
+      <ModalShell open={!!selected} onOpenChange={(o) => !o && closeModal()} maxWidthClass="md:max-w-3xl">
+        <DialogPrimitive.Title className="sr-only">
+          {selected ? `${selected.code} ${selected.title}` : '番号详情'}
+        </DialogPrimitive.Title>
+        <DialogPrimitive.Description className="sr-only">
+          番号影片详情、演员、播放与管理操作
+        </DialogPrimitive.Description>
+
+        <button
+          type="button"
+          onClick={closeModal}
+          aria-label="关闭"
+          className="absolute right-4 top-4 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-slate-200 backdrop-blur-md border border-white/15 hover:bg-black/85 hover:text-white cursor-pointer"
+        >
+          <X className="h-4.5 w-4.5" />
+        </button>
+
+        {selected && (
+          <div className="flex-1 overflow-y-auto">
+            {/* Optional Fanart Header Backdrop */}
+            {selected.fanart_url && !activeVideo && (
+              <div className="relative h-36 sm:h-44 w-full overflow-hidden border-b border-white/[0.07] bg-[#0B0E16]">
+                <img
+                  src={apiUrl(selected.fanart_url)}
+                  alt={selected.title}
+                  className="h-full w-full object-cover opacity-55"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#111520] via-[#111520]/40 to-transparent" />
+              </div>
+            )}
+
+            {/* Inline Web Video Player (supports native MP4 + real-time transcoding for WMV/MKV/AVI/HEVC) */}
+            {activeVideo && (
+              <div className="border-b border-white/[0.08] bg-black">
+                <div className="flex items-center justify-between px-4 py-2 text-xs text-slate-300 bg-[#0B0E16]">
+                  <span className="truncate">{activeVideo.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPlayingRel(null)}
+                    className="ml-3 shrink-0 rounded-md border border-white/15 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/10 cursor-pointer"
+                  >
+                    收起播放器
+                  </button>
+                </div>
+                <AdultVideoPlayer
+                  rel={activeVideo.rel}
+                  fileUrl={activeVideo.file_url}
+                  playableNative={activeVideo.playable_native}
+                  posterUrl={selected.fanart_url || selected.poster_url}
+                  ext={activeVideo.ext}
+                  className="max-h-[60vh]"
+                />
+              </div>
+            )}
+
+            <div className={cn('p-5 sm:p-7 space-y-5', selected.fanart_url && !activeVideo && '-mt-14 relative z-10')}>
+              {/* Poster + Metadata */}
+              <div className="flex flex-col gap-5 sm:flex-row">
+                <div className="h-52 w-36 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-[#151B2A] shadow-xl">
+                  {selected.poster_url ? (
+                    <img
+                      src={apiUrl(selected.poster_url)}
+                      alt={selected.title}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-slate-600">
+                      <Film className="h-9 w-9" />
+                    </div>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="primary">JAV · {selected.code}</Badge>
+                    {selected.date && <Badge variant="muted">{selected.date}</Badge>}
+                    {selected.studio && <Badge variant="default">{selected.studio}</Badge>}
+                    {selected.total_size > 0 && (
+                      <Badge variant="muted" className="tnum">
+                        {fmtBytes(selected.total_size)}
+                      </Badge>
+                    )}
+                  </div>
+
+                  <h2 className="text-lg font-bold tracking-tight text-white sm:text-xl break-words">
+                    {selected.title}
+                  </h2>
+
+                  {selected.actresses.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-slate-400">出演：</span>
+                      {selected.actresses.map((act) => (
+                        <button
+                          key={act}
+                          type="button"
+                          onClick={() => {
+                            setWallMode('actress')
+                            setActiveActress(act)
+                            closeModal()
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-rose-400/30 bg-rose-500/10 px-2.5 py-0.5 text-xs text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                          title={`点击筛选「${act}」的全部影片`}
+                        >
+                          <User className="h-3 w-3" />
+                          {act}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {selected.genres.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selected.genres.map((g) => (
+                        <span
+                          key={g}
+                          className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-300"
+                        >
+                          {g}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Primary Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {selected.videos[0] && (
+                      <Button
+                        size="default"
+                        onClick={() => setPlayingRel(selected.videos[0].rel)}
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        网页播放
+                      </Button>
+                    )}
+
+                    {selected.videos[0] && (
+                      <Button
+                        variant="secondary"
+                        size="default"
+                        onClick={() => openExternal(selected.videos[0].rel, `${selected.code} ${selected.title}`)}
+                      >
+                        <Smartphone className="h-4 w-4 text-sky-400" />
+                        {`用 ${playerDisplayName(extPlayer === 'web' ? 'vlc' : extPlayer)} 播原画`}
+                      </Button>
+                    )}
+                    {selected.videos.length > 0 && <PlayerPicker variant="inline" includeWeb={false} />}
+
+                    {jellyfinUrl && (
+                      <Button asChild variant="secondary" size="default">
+                        <a
+                          href={jfOpenUrl({
+                            title: selected.code,
+                            year: selected.date?.slice(0, 4),
+                            kind: 'movie',
+                          })}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <ExternalLink className="h-4 w-4" />
+                          Jellyfin
+                        </a>
+                      </Button>
+                    )}
+
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        const targetRel = selected.rel
+                        closeModal()
+                        onOpenFolder(targetRel)
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      打开原目录
+                    </Button>
+
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setRescrapeCode(selected.code)
+                        setRescrapeOpen((v) => !v)
+                      }}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-rose-300" />
+                      重刮番号
+                    </Button>
+
+                    {selected.host_path && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => copyPath(selected.host_path || '')}
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        复制路径
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Inline Rescrape Form */}
+              {rescrapeOpen && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    rescrapeMut.mutate({ rel: selected.rel, code: rescrapeCode.trim() })
+                  }}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-rose-400/30 bg-rose-500/[0.08] p-3 text-xs"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+                  <input
+                    type="text"
+                    value={rescrapeCode}
+                    onChange={(e) => setRescrapeCode(e.target.value)}
+                    placeholder="输入正确番号（如 SSIS-001）"
+                    autoFocus
+                    className="min-w-[180px] flex-1 rounded-lg border border-white/15 bg-[#0B0E16] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-rose-400/60 focus:outline-none"
+                  />
+                  <Button size="xs" type="submit" disabled={rescrapeMut.isPending}>
+                    {rescrapeMut.isPending && <Loader2 className="h-3 w-3 animate-spin" />}
+                    开始重刮
+                  </Button>
+                  <Button size="xs" type="button" variant="ghost" onClick={() => setRescrapeOpen(false)}>
+                    取消
+                  </Button>
+                </form>
+              )}
+
+              {/* Video Files List (when > 1 video or for explicit file inspection) */}
+              {selected.videos.length > 0 && (
+                <div className="space-y-2 border-t border-white/[0.07] pt-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    视频文件 ({selected.videos.length})
+                  </h3>
+                  <div className="space-y-1.5">
+                    {selected.videos.map((v) => (
+                      <div
+                        key={v.rel}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-mono text-[11px] text-slate-200">{v.name}</p>
+                          <p className="tnum text-[10px] text-slate-500">
+                            {v.ext} · {fmtBytes(v.size)}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button size="xs" variant="secondary" onClick={() => setPlayingRel(v.rel)}>
+                            <Play className="h-3 w-3" />
+                            播放
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => openExternal(v.rel, v.name)}
+                          >
+                            <Smartphone className="h-3 w-3" />
+                            外部
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </ModalShell>
+
+      {!showingActressWall && batchMode && (
+        <BatchActionBar
+          selectedCount={selectedMovies.length}
+          totalCount={filtered.length}
+          onSelectAll={() => setSelectedRels(new Set(filtered.map((it) => it.rel)))}
+          onClear={() => setSelectedRels(new Set())}
+          onExit={exitBatch}
+          busy={batchBusy}
+        >
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={batchBusy || selectedMovies.length === 0}
+            onClick={() => setBatchConfirm('scrape')}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            批量重刮番号
+          </Button>
+          <Button
+            size="xs"
+            variant="danger"
+            disabled={batchBusy || selectedMovies.length === 0}
+            onClick={() => setBatchConfirm('delete')}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            批量删除
+          </Button>
+        </BatchActionBar>
+      )}
+
+      <ConfirmDialog
+        open={batchConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchBusy) setBatchConfirm(null)
+        }}
+        tone={batchConfirm === 'delete' ? 'danger' : 'default'}
+        title={
+          batchConfirm === 'delete'
+            ? `永久删除 ${selectedMovies.length} 部番号影片？`
+            : `批量重刮 ${selectedMovies.length} 部番号影片？`
+        }
+        description={
+          batchConfirm === 'delete'
+            ? '将从磁盘永久删除所选影片的整个目录（含视频、封面与 NFO）并通知 Jellyfin 刷新，不可恢复。'
+            : '将从 JavBus 重新拉取所选影片的元数据、演员与封面，覆盖 movie.nfo 并通知 Jellyfin 刷新。'
+        }
+        confirmLabel={batchConfirm === 'delete' ? '确认删除' : '开始重刮'}
+        pending={batchBusy}
+        onConfirm={() => {
+          if (batchConfirm) void runBatchAction(batchConfirm)
+        }}
+      >
+        <ul className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5 text-xs text-slate-300">
+          {selectedMovies.slice(0, 6).map((it) => (
+            <li key={it.rel} className="truncate">
+              <span className="mr-1.5 font-mono text-rose-300">{it.code}</span>
+              {it.title}
+            </li>
+          ))}
+          {selectedMovies.length > 6 && (
+            <li className="text-slate-500">…及其他 {selectedMovies.length - 6} 部</li>
+          )}
+        </ul>
+      </ConfirmDialog>
+    </div>
+  )
+}

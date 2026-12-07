@@ -7,6 +7,7 @@ import {
   ChevronUp,
   EyeOff,
   FileWarning,
+  FolderX,
   Ghost,
   Link2,
   Loader2,
@@ -16,6 +17,7 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -27,11 +29,13 @@ import {
   type ResourceFileTrack,
   type ResourceRow,
 } from '@/lib/api'
+import { runPersistentResourcesJob, useAdminTasksStore } from '@/store/adminTasks'
 import { cn, fmtBytes, qbStateLabel } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 const STATUS_TABS = [
   ['issues', '需处理'],
@@ -205,10 +209,14 @@ function ResourceFilesDrawer({
 
 export function ResourcesSection() {
   const qc = useQueryClient()
-  const [status, setStatus] = useState('issues')
-  const [site, setSite] = useState('all')
-  const [q, setQ] = useState('')
-  const [bgProgress, setBgProgress] = useState<string>('')
+  const status = useAdminTasksStore((s) => s.resourcesStatus)
+  const setStatus = useAdminTasksStore((s) => s.setResourcesStatus)
+  const site = useAdminTasksStore((s) => s.resourcesSite)
+  const setSite = useAdminTasksStore((s) => s.setResourcesSite)
+  const q = useAdminTasksStore((s) => s.resourcesQ)
+  const setQ = useAdminTasksStore((s) => s.setResourcesQ)
+  const bgProgress = useAdminTasksStore((s) => s.resourcesProgress)
+  const setBgProgress = useAdminTasksStore((s) => s.setResourcesProgress)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
 
   const resQ = useQuery({
@@ -225,34 +233,31 @@ export function ResourcesSection() {
     qc.invalidateQueries({ queryKey: ['trash'] })
   }
 
-  const runAsync = async (
+  const runAsync = (
     label: string,
     fn: () => Promise<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>,
   ) => {
-    setBgProgress(`${label}…`)
-    try {
-      const r = await fn()
-      if (!r.ok) {
-        toast.error(r.error || `${label}失败`)
-        return
-      }
-      const jid = jobIdOf(r.job)
-      if (r.async && jid) {
-        const done = await waitAsyncJob(jid, (p) => setBgProgress(`${label}：${p}`))
-        if (done.ok) toast.success(done.msg || `${label}完成`)
-        else toast.error(done.error || `${label}失败`)
-      } else {
-        toast.success(r.msg || `${label}完成`)
-      }
-      invalidate()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : `${label}失败`)
-    } finally {
-      setBgProgress('')
-    }
+    void runPersistentResourcesJob(label, fn, qc)
   }
 
   const busy = !!bgProgress
+
+  const [rmTarget, setRmTarget] = useState<ResourceRow | null>(null)
+  const [rmMode, setRmMode] = useState<'record' | 'full'>('record')
+  const [confirmDlg, setConfirmDlg] = useState<{
+    title: string
+    description: string
+    tone?: 'danger' | 'warn' | 'default'
+    confirmLabel?: string
+    onConfirm: () => void
+  } | null>(null)
+
+  const delPreviewQ = useQuery({
+    queryKey: ['resource-delete-preview', rmTarget?.resource_id],
+    queryFn: () => api.resourceDeletePreview(rmTarget!.resource_id),
+    enabled: !!rmTarget && rmMode === 'full',
+    staleTime: 15_000,
+  })
 
   const actMut = useMutation({
     mutationFn: async (p: {
@@ -261,8 +266,14 @@ export function ResourcesSection() {
       days?: number
       files?: string[]
       ignored?: boolean
+      delete_qb?: boolean
+      delete_files?: boolean
     }) => {
-      const isHeavy = p.op === 'relink' || p.op === 'fill' || p.op === 'migrate_vault'
+      const isHeavy =
+        p.op === 'relink' ||
+        p.op === 'fill' ||
+        p.op === 'migrate_vault' ||
+        (p.op === 'delete' && !!p.delete_files)
       const r = await api.resourceAct({ ...p, async: isHeavy })
       const jid = jobIdOf(r.job)
       if (r.ok && r.async && jid) {
@@ -337,15 +348,19 @@ export function ResourcesSection() {
           variant="secondary"
           className="text-emerald-200 border-emerald-500/30"
           disabled={busy}
-          onClick={() => {
-            if (
-              confirm(
-                '将所有尚未入锚点的做种资源通过「0 空间硬链接」迁入隐藏做种锚点（.seed_vault），迁入后你在媒体库里任意移动、改名、打散合集均不会断种。确认执行？',
-              )
-            ) {
-              runAsync('一键迁入做种锚点', api.resourceVaultMigrateAll)
-            }
-          }}
+          onClick={() =>
+            setConfirmDlg({
+              title: '一键迁入做种锚点',
+              description:
+                '将所有尚未入锚点的做种资源通过「0 空间硬链接」迁入隐藏做种锚点（.seed_vault），迁入后你在媒体库里任意移动、改名、打散合集均不会断种。',
+              tone: 'default',
+              confirmLabel: '确认迁入',
+              onConfirm: () => {
+                setConfirmDlg(null)
+                runAsync('一键迁入做种锚点', api.resourceVaultMigrateAll)
+              },
+            })
+          }
         >
           <Anchor className="h-3.5 w-3.5" />
           一键迁入做种锚点
@@ -356,11 +371,18 @@ export function ResourcesSection() {
             variant="secondary"
             className="text-amber-200 border-amber-500/35"
             disabled={busy}
-            onClick={() => {
-              if (confirm(`确认批量对 ${copiesCnt} 条含独立副本的资源执行换链去重？`)) {
-                runAsync('批量换链去重', api.resourceRelinkAll)
-              }
-            }}
+            onClick={() =>
+              setConfirmDlg({
+                title: '批量换链去重',
+                description: `将对 ${copiesCnt} 条含独立副本的资源把副本替换为硬链接，释放重复占用的磁盘空间。`,
+                tone: 'warn',
+                confirmLabel: '开始去重',
+                onConfirm: () => {
+                  setConfirmDlg(null)
+                  runAsync('批量换链去重', api.resourceRelinkAll)
+                },
+              })
+            }
           >
             <Link2 className="h-3.5 w-3.5" />
             一键换链去重 ({copiesCnt})
@@ -383,9 +405,18 @@ export function ResourcesSection() {
             size="sm"
             variant="danger"
             disabled={ghostMut.isPending}
-            onClick={() => {
-              if (confirm(`确认清理 Jellyfin 中的 ${ghostTotal} 个幽灵条目？`)) ghostMut.mutate()
-            }}
+            onClick={() =>
+              setConfirmDlg({
+                title: '清理 Jellyfin 幽灵条目',
+                description: `确认清理 Jellyfin 中的 ${ghostTotal} 个幽灵条目？（磁盘文件已不存在的残留记录）`,
+                tone: 'danger',
+                confirmLabel: '确认清理',
+                onConfirm: () => {
+                  setConfirmDlg(null)
+                  ghostMut.mutate()
+                },
+              })
+            }
           >
             <Ghost className="h-3.5 w-3.5" />
             清理幽灵 ({ghostTotal})
@@ -592,11 +623,18 @@ export function ResourcesSection() {
                         size="xs"
                         variant="secondary"
                         disabled={actMut.isPending}
-                        onClick={() => {
-                          if (confirm(`确认把「${r.name}」的 ${r.copy_files} 个独立副本换成硬链接？`)) {
-                            actMut.mutate({ resource_id: r.resource_id, op: 'relink' })
-                          }
-                        }}
+                        onClick={() =>
+                          setConfirmDlg({
+                            title: '换链去重',
+                            description: `将「${r.name}」的 ${r.copy_files} 个独立副本替换为硬链接，释放重复磁盘空间。`,
+                            tone: 'warn',
+                            confirmLabel: '确认换链',
+                            onConfirm: () => {
+                              setConfirmDlg(null)
+                              actMut.mutate({ resource_id: r.resource_id, op: 'relink' })
+                            },
+                          })
+                        }
                       >
                         <Link2 className="h-3 w-3" />
                         换链去重 ({r.copy_files})
@@ -631,9 +669,8 @@ export function ResourcesSection() {
                       size="xs"
                       variant="danger"
                       onClick={() => {
-                        if (confirm(`确认移除账本记录「${r.name}」？（不删除媒体文件）`)) {
-                          actMut.mutate({ resource_id: r.resource_id, op: 'delete' })
-                        }
+                        setRmMode('record')
+                        setRmTarget(r)
                       }}
                     >
                       移除
@@ -671,9 +708,18 @@ export function ResourcesSection() {
                   size="xs"
                   variant="ghost"
                   disabled={restoreMut.isPending}
-                  onClick={() => {
-                    if (confirm(`确认还原回收站批次 ${b.batch}？`)) restoreMut.mutate(b.dir)
-                  }}
+                  onClick={() =>
+                    setConfirmDlg({
+                      title: '还原回收站批次',
+                      description: `确认还原回收站批次 ${b.batch}（${b.files} 个文件 · ${fmtBytes(b.bytes)}）到原位置？`,
+                      tone: 'default',
+                      confirmLabel: '确认还原',
+                      onConfirm: () => {
+                        setConfirmDlg(null)
+                        restoreMut.mutate(b.dir)
+                      },
+                    })
+                  }
                 >
                   <ArchiveRestore className="h-3 w-3" />
                   还原
@@ -683,6 +729,207 @@ export function ResourcesSection() {
           </div>
         </section>
       )}
+
+      {/* Remove Resource Modal (choose: record only vs full purge) */}
+      <ConfirmDialog
+        open={!!rmTarget}
+        onOpenChange={(o) => {
+          if (!o) setRmTarget(null)
+        }}
+        title="移除资源"
+        description={rmTarget ? `请选择「${rmTarget.display_name || rmTarget.name}」的移除方式` : ''}
+        tone={rmMode === 'full' ? 'danger' : 'warn'}
+        icon={<Trash2 className={cn('h-5 w-5', rmMode === 'full' ? 'text-red-400' : 'text-amber-400')} />}
+        confirmLabel={rmMode === 'full' ? '确认彻底删除' : '仅移除记录'}
+        pending={actMut.isPending || (rmMode === 'full' && delPreviewQ.isLoading)}
+        onConfirm={() => {
+          if (!rmTarget) return
+          const target = rmTarget
+          const full = rmMode === 'full'
+          setRmTarget(null)
+          actMut.mutate({
+            resource_id: target.resource_id,
+            op: 'delete',
+            delete_qb: full,
+            delete_files: full,
+          })
+        }}
+      >
+        <div className="space-y-2.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setRmMode('record')}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all cursor-pointer',
+              rmMode === 'record'
+                ? 'border-amber-400/50 bg-amber-500/12 text-white'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]',
+            )}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">仅移除账本记录</span>
+              <span
+                className={cn(
+                  'h-4 w-4 rounded-full border flex items-center justify-center',
+                  rmMode === 'record' ? 'border-amber-400 bg-amber-400/20' : 'border-white/25',
+                )}
+              >
+                {rmMode === 'record' && <span className="h-2 w-2 rounded-full bg-amber-400" />}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+              保留 qB 种子与磁盘/媒体库文件；如果该种子仍在 qB 中运行，下次同步 qB 时会自动重新纳管。
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRmMode('full')}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all cursor-pointer',
+              rmMode === 'full'
+                ? 'border-red-500/55 bg-red-500/15 text-white'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]',
+            )}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-red-200">彻底删除（种子 + 记录 + 全部文件）</span>
+              <span
+                className={cn(
+                  'h-4 w-4 rounded-full border flex items-center justify-center',
+                  rmMode === 'full' ? 'border-red-400 bg-red-400/20' : 'border-white/25',
+                )}
+              >
+                {rmMode === 'full' && <span className="h-2 w-2 rounded-full bg-red-400" />}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+              同步删除 <span className="text-red-300">qB 种子、下载源文件、媒体库硬链接、做种锚点与种子仓库备份</span>，彻底释放磁盘空间（不可撤销）。
+            </p>
+          </button>
+
+          {/* 彻底删除路径预览：分组展示下载源、做种锚点与媒体库文件，支持滚轮浏览 */}
+          {rmMode === 'full' && (
+            <div className="rounded-xl border border-red-500/25 bg-[#0A0D16]/90 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-red-200 flex items-center gap-1.5">
+                  <FolderX className="h-3.5 w-3.5 text-red-400" />
+                  将同步删除以下位置的文件
+                </span>
+                {delPreviewQ.data?.total_size ? (
+                  <span className="tnum text-slate-400">
+                    约 {fmtBytes(delPreviewQ.data.total_size)}
+                  </span>
+                ) : null}
+              </div>
+
+              {delPreviewQ.isLoading ? (
+                <div className="flex items-center gap-2 py-2 text-[11px] text-slate-400">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-red-400" />
+                  正在读取待删除路径清单…
+                </div>
+              ) : delPreviewQ.data?.ok ? (
+                <div className="max-h-48 overflow-y-auto pr-1 space-y-2 text-[11px]">
+                  {delPreviewQ.data.save_path && (
+                    <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-1.5 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                          下载源
+                        </span>
+                        {!delPreviewQ.data.save_exists && (
+                          <span className="text-[10px] text-slate-500">（磁盘已不存在）</span>
+                        )}
+                      </div>
+                      <p className="font-mono text-[11px] text-slate-200 break-all">
+                        {delPreviewQ.data.save_path}
+                      </p>
+                    </div>
+                  )}
+
+                  {delPreviewQ.data.vault_path && (
+                    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-1.5 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200">
+                          做种锚点
+                        </span>
+                        {!delPreviewQ.data.vault_exists && (
+                          <span className="text-[10px] text-slate-500">（磁盘已不存在）</span>
+                        )}
+                      </div>
+                      <p className="font-mono text-[11px] text-slate-200 break-all">
+                        {delPreviewQ.data.vault_path}
+                      </p>
+                    </div>
+                  )}
+
+                  {(delPreviewQ.data.media_count || 0) > 0 && (
+                    <div className="rounded-lg border border-rose-500/20 bg-rose-500/[0.06] px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-200">
+                          媒体库文件（共 {delPreviewQ.data.media_count} 个）
+                        </span>
+                        {(delPreviewQ.data.media_dirs?.length || 0) > 0 && (
+                          <span className="text-[10px] text-slate-400">
+                            {delPreviewQ.data.media_dirs?.length} 个目录
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {(delPreviewQ.data.media_files || []).map((f, idx) => (
+                          <div
+                            key={`${f.path}-${idx}`}
+                            className="flex items-start justify-between gap-2 border-t border-white/[0.04] pt-1 first:border-t-0 first:pt-0"
+                          >
+                            <span
+                              className={cn(
+                                'font-mono text-[10.5px] break-all leading-snug',
+                                f.exists ? 'text-slate-200' : 'text-slate-500 line-through',
+                              )}
+                            >
+                              {f.path}
+                            </span>
+                            {f.size > 0 && (
+                              <span className="tnum shrink-0 text-[10px] text-slate-400">
+                                {fmtBytes(f.size)}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                        {(delPreviewQ.data.media_count || 0) > (delPreviewQ.data.media_files?.length || 0) && (
+                          <p className="pt-1 text-[10px] text-slate-500">
+                            …及其他 {(delPreviewQ.data.media_count || 0) - (delPreviewQ.data.media_files?.length || 0)} 个同目录文件
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {!delPreviewQ.data.save_path &&
+                    !delPreviewQ.data.vault_path &&
+                    (delPreviewQ.data.media_count || 0) === 0 && (
+                      <p className="py-1 text-slate-500">未检测到关联的本地磁盘路径（仅清理记录与 qB 任务）。</p>
+                    )}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500">无法读取详细文件清单，请谨慎确认。</p>
+              )}
+            </div>
+          )}
+        </div>
+      </ConfirmDialog>
+
+      {/* General Confirm Dialog (replaces native window.confirm) */}
+      <ConfirmDialog
+        open={!!confirmDlg}
+        onOpenChange={(o) => {
+          if (!o) setConfirmDlg(null)
+        }}
+        title={confirmDlg?.title || '确认操作'}
+        description={confirmDlg?.description}
+        tone={confirmDlg?.tone || 'default'}
+        confirmLabel={confirmDlg?.confirmLabel || '确认'}
+        onConfirm={() => confirmDlg?.onConfirm()}
+      />
     </div>
   )
 }

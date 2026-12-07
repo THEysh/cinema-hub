@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   Film,
   Flame,
   FolderInput,
@@ -43,15 +44,20 @@ import {
   type BrushGcResp,
   type BrushItem,
   type MetaItem,
+  type SearchRow,
   type TmdbItem,
 } from '@/lib/api'
+import { parseTorrentTags } from '@/lib/torrentTags'
 import { cn, fmtBytes, fmtSpeed, qbStateLabel } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { MediaDetailModal } from '@/components/media/MediaDetailModal'
+import { JavDetailModal } from '@/components/shared/JavDetailModal'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
+import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 /**
  * Backend speed_hist entries are `[ts, dl_speed, up_speed]`:
@@ -185,13 +191,19 @@ export function BrushSection() {
   const [brushDlLim, setBrushDlLim] = useState('0')
   const [defaultDisk, setDefaultDisk] = useState('auto')
   const [proxyGuard, setProxyGuard] = useState(true)
+  const [uploadPrioEnabled, setUploadPrioEnabled] = useState(true)
+  const [uploadCapMbps, setUploadCapMbps] = useState('0')
 
   // Candidate UI state
   const [poolScope, setPoolScope] = useState<'all' | 'strict'>('all')
   const [modeFilter, setModeFilter] = useState<'all' | 'normal' | 'adult'>('all')
   const [candSort, setCandSort] = useState<'score' | 'newest' | 'seeders' | 'size'>('score')
   const [candSearch, setCandSearch] = useState('')
+  const [candOnlySub, setCandOnlySub] = useState(false)
+  const [candOnly4k, setCandOnly4k] = useState(false)
+  const [candSubCat, setCandSubCat] = useState<string>('all')
   const [candLimit, setCandLimit] = useState(24)
+  const [saveRows, setSaveRows] = useState<SearchRow[] | null>(null)
   const [onlyFit, setOnlyFit] = useState(false)
   const [showInBrush, setShowInBrush] = useState(false)
   const [addingTid, setAddingTid] = useState<string | null>(null)
@@ -218,6 +230,9 @@ export function BrushSection() {
   const [keepTargetHash, setKeepTargetHash] = useState<string | null>(null)
   // 已点「保留入库」的 hash：立刻从「正在刷流」收起，之后只出现在「保留 · 转正入库队列」
   const [keptHashes, setKeptHashes] = useState<Record<string, true>>({})
+  // 「放弃」确认弹窗：当前要放弃的 hash；已确认放弃的 hash 立刻收起（等服务端刷新）
+  const [dropHash, setDropHash] = useState<string | null>(null)
+  const [droppedHashes, setDroppedHashes] = useState<Record<string, true>>({})
 
   // GC preview report state
   const [gcPreview, setGcPreview] = useState<BrushGcResp | null>(null)
@@ -253,10 +268,33 @@ export function BrushSection() {
     retry: false,
   })
 
+  const loadMoreMut = useMutation({
+    mutationFn: (mode: 'normal' | 'adult') => api.brushCandidatesMore(mode),
+    onSuccess: (res) => {
+      if (!res.ok) return toast.error(res.error || '加载失败')
+      qc.setQueryData(['brush-candidates'], {
+        rows: res.rows || [],
+        count: res.count ?? 0,
+        strict_count: res.strict_count ?? 0,
+        pages: res.pages,
+      })
+      toast.success(
+        `已加载${res.mode === 'adult' ? '成人' : '综合'}区第 ${res.page} 页（新增 ${res.added ?? 0} 条免费种）`,
+      )
+    },
+    onError: (e: Error) => toast.error(e.message || '加载失败'),
+  })
+
   const accQ = useQuery({
     queryKey: ['mteam-account'],
     queryFn: api.mteamAccount,
-    staleTime: 120_000,
+    // ★ 必须自己轮询：以前这里只有 staleTime，没有 refetchInterval，而这个页面
+    //   一开就是几小时（手机 PWA 更是常驻）。staleTime 只决定「回焦点时要不要重拉」，
+    //   页面不重新聚焦就永远不重拉 —— 站内上传量于是停在打开页面那一刻的数字，
+    //   看起来像「馒头很久没更新」。后端另有 120 秒缓存，60 秒轮询正好每次都是新读数。
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: true,
+    staleTime: 55_000,
     retry: false,
   })
 
@@ -295,11 +333,15 @@ export function BrushSection() {
     setBrushDlLim(String(c.dl_limit_mbps ?? 0))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
     setProxyGuard(c.proxy_guard !== false)
+    setUploadPrioEnabled(c.upload_prio_enabled !== false)
+    setUploadCapMbps(String(c.upload_cap_mbps ?? 0))
   }, [stQ.data?.config, cfgDirty])
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['brush-status'] })
     qc.invalidateQueries({ queryKey: ['brush-candidates'] })
+    qc.invalidateQueries({ queryKey: ['qb-prefs'] })
+    qc.invalidateQueries({ queryKey: ['mteam-account'] })
   }
 
   const limMut = useMutation({
@@ -345,6 +387,8 @@ export function BrushSection() {
         dl_limit_mbps: dl,
         default_disk: defaultDisk || 'auto',
         proxy_guard: proxyGuard,
+        upload_prio_enabled: uploadPrioEnabled,
+        upload_cap_mbps: Math.max(0, Math.round(Number(uploadCapMbps) || 0)),
       })
     },
     onSuccess: () => {
@@ -451,6 +495,9 @@ export function BrushSection() {
 
   const dropMut = useMutation({
     mutationFn: ({ hash }: { hash: string; tid?: string }) => api.brushDrop(hash),
+    onMutate: ({ hash }) => {
+      setDroppedHashes((prev) => ({ ...prev, [hash]: true }))
+    },
     onSuccess: (r, vars) => {
       if (vars.tid) {
         setOptimisticTids((prev) => {
@@ -459,10 +506,19 @@ export function BrushSection() {
           return next
         })
       }
+      setDropHash(null)
       toast.success(r.msg || '已放弃并删除刷流文件')
       refreshAll()
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error, vars) => {
+      // 失败：条目恢复显示，弹窗保持打开让用户重试或取消
+      setDroppedHashes((prev) => {
+        const next = { ...prev }
+        delete next[vars.hash]
+        return next
+      })
+      toast.error(e.message)
+    },
   })
 
   const cleanMut = useMutation({
@@ -531,9 +587,12 @@ export function BrushSection() {
   const st = stQ.data
   const enabled = !!st?.enabled
   const items = useMemo(
-    () => (st?.items || []).filter((it) => !it.keep && !keptHashes[it.hash]),
-    [st?.items, keptHashes],
+    () => (st?.items || []).filter((it) => !it.keep && !keptHashes[it.hash] && !droppedHashes[it.hash]),
+    [st?.items, keptHashes, droppedHashes],
   )
+  // 弹窗里展示的条目：从实时列表取（进度/上传量会随轮询更新）；已被放弃则为 undefined
+  const dropItem = dropHash ? (st?.items || []).find((it) => it.hash === dropHash) : undefined
+  const dropMeta = dropItem ? metaMap[dropItem.name] : undefined
   const keeps = st?.keeps || []
   const rawRows = candQ.data?.rows || []
   const qb = st?.qb
@@ -582,6 +641,22 @@ export function BrushSection() {
       if (poolScope === 'strict' && c.strict === false) continue
       if (modeFilter !== 'all' && (c.mode || 'normal') !== modeFilter) continue
       if (onlyFit && c.fit === false) continue
+      if (candOnlySub && !c.sub_zh && !c.sub_label) continue
+      if (candOnly4k) {
+        const rTag = c.res === '2160p' ? '4K' : parseTorrentTags(c.name).res
+        if (rTag !== '4K') continue
+      }
+      if (candSubCat !== 'all') {
+        if (modeFilter === 'adult') {
+          if (candSubCat === '写真') {
+            if (!(c.adult_tag || '').includes('写真')) continue
+          } else if (c.adult_tag !== candSubCat) {
+            continue
+          }
+        } else if (modeFilter === 'normal') {
+          if (c.cat_label !== candSubCat) continue
+        }
+      }
       if (kw) {
         const hitName = (c.name || '').toLowerCase().includes(kw)
         const hitDescr = (c.small_descr || '').toLowerCase().includes(kw)
@@ -600,12 +675,17 @@ export function BrushSection() {
       return (b.score || 0) - (a.score || 0) || (b.seeders || 0) - (a.seeders || 0)
     })
     return { visibleRows: out, hiddenInBrushCount: hidden, strictCount: strictCnt }
-  }, [rawRows, activeTidSet, showInBrush, poolScope, modeFilter, onlyFit, candSearch, candSort, metaMap])
+  }, [rawRows, activeTidSet, showInBrush, poolScope, modeFilter, onlyFit, candOnlySub, candOnly4k, candSubCat, candSearch, candSort, metaMap])
+
+  // Reset sub-category when switching mode
+  useEffect(() => {
+    setCandSubCat('all')
+  }, [modeFilter])
 
   // Reset pagination when filters/sort change
   useEffect(() => {
     setCandLimit(24)
-  }, [poolScope, modeFilter, onlyFit, candSort, candSearch])
+  }, [poolScope, modeFilter, onlyFit, candOnlySub, candOnly4k, candSubCat, candSort, candSearch])
 
   const displayedCandidates = useMemo(() => visibleRows.slice(0, candLimit), [visibleRows, candLimit])
 
@@ -626,7 +706,12 @@ export function BrushSection() {
 
   // Stream TMDB recognition for non-adult active items + currently displayed candidates (batch 20)
   const [metaTick, setMetaTick] = useState(0)
+  const [javDetailCode, setJavDetailCode] = useState<string | null>(null)
   const openTmdbDetail = useCallback((meta: MetaItem) => {
+    if (meta.jav_code) {
+      setJavDetailCode(meta.jav_code)
+      return
+    }
     if (!meta.tmdb_id) return
     setDetailTmdb({
       id: meta.tmdb_id,
@@ -642,24 +727,28 @@ export function BrushSection() {
 
   useEffect(() => {
     if (metaInFlightRef.current) return
-    const pending: string[] = []
+    const normalPending: string[] = []
+    const adultPending: string[] = []
     const seen = new Set<string>()
     const pushTitle = (name?: string, mode?: string) => {
-      if (!name || mode === 'adult') return
+      if (!name) return
       if (seen.has(name) || metaFetchedRef.current.has(name)) return
       seen.add(name)
-      pending.push(name)
+      if (mode === 'adult') adultPending.push(name)
+      else normalPending.push(name)
     }
     for (const it of items) {
       pushTitle(it.name, it.mode)
-      if (pending.length >= 20) break
+      if (normalPending.length + adultPending.length >= 20) break
     }
-    if (pending.length < 20) {
+    if (normalPending.length + adultPending.length < 20) {
       for (const c of displayedCandidates) {
         pushTitle(c.name, c.mode)
-        if (pending.length >= 20) break
+        if (normalPending.length + adultPending.length >= 20) break
       }
     }
+    const useJav = normalPending.length === 0 && adultPending.length > 0
+    const pending = useJav ? adultPending : normalPending
     if (!pending.length) return
     for (const t of pending) metaFetchedRef.current.add(t)
 
@@ -673,6 +762,7 @@ export function BrushSection() {
         setMetaMap((prev) => ({ ...prev, [title]: meta }))
       },
       ac.signal,
+      { jav: useJav },
     )
       .catch(() => {})
       .finally(() => {
@@ -732,18 +822,34 @@ export function BrushSection() {
   const edgeCidrs = (net?.edge_ips && net.edge_ips.length > 0 ? net.edge_ips : ['188.114.97.1', '104.21.48.1']).map(
     (ip) => (ip.includes('/') ? ip : `${ip}/32`),
   )
-  const v2rayProcessList = ['vmmem', 'vmmemWSL', 'com.docker.backend.exe', 'vpnkit.exe', 'qbittorrent.exe']
-  // 4 independent direct rules (each uses a single matcher so Xray/sing-box treats them as OR, never accidental AND)
+  // 只认 qB 自己的进程（Windows 原生客户端）。★ 以前这里塞了 vmmem/vmmemWSL/
+  //   com.docker.backend.exe/vpnkit.exe，等于把**整个 Docker 和 WSL 的出口**都按直连处理：
+  // ★ 2026-12-03 改为「vmmem 进程直连 + docker-compose.proxy.yml 按需显式代理」：
+  //   qB 开启强制加密（encryption = 1）时，protocol: bittorrent 无法嗅探加密握手，
+  //   仅靠协议规则会导致全部 peer 流量泄漏到机场并触发 PT 双出口风控。
+  //   现在把 Docker 网络后端（com.docker.backend.exe）与 WSL（vmmem/vmmemWSL）放行直连，
+  //   确保 qB 100% 家宽直连（0 机场流量）；需要外网的模块（Prowlarr / FlareSolverr / 字幕 / JAV /
+  //   可选 TMDB）由 docker-compose.proxy.yml 显式走 host.docker.internal:10808，docker pull 走 Docker Desktop 代理。
+  const v2rayProcessList = [
+    'com.docker.backend.exe',
+    'com.docker.backend',
+    'vmmem',
+    'vmmemWSL',
+    'vmmem.exe',
+    'vmmemWSL.exe',
+    'qbittorrent.exe',
+  ]
+  // 4 条互相独立的 direct 规则（每条只用一个匹配字段，Xray/sing-box 才会按 OR 处理，不会变 AND）
   const v2rayJsonRules = JSON.stringify(
     [
       {
-        remarks: 'Docker-WSL-qB-进程直连(彻底兜底防加密BT偷跑机场)',
+        remarks: 'Docker/WSL与qB-进程直连(加密BT不耗机场流量)',
         outboundTag: 'direct',
         process: v2rayProcessList,
         enabled: true,
       },
       {
-        remarks: 'PT-BitTorrent-协议直连(不耗机场流量)',
+        remarks: 'PT-BitTorrent-协议直连(明文BT兜底)',
         outboundTag: 'direct',
         protocol: ['bittorrent'],
         enabled: true,
@@ -835,6 +941,17 @@ export function BrushSection() {
                         : net.qb_conn}
                   </span>
                 )}
+                {st?.upload_prio?.summary && (
+                  <span
+                    className={cn(
+                      'text-[11px]',
+                      st.upload_prio.mode === 'yielding' ? 'text-amber-300' : 'text-slate-400',
+                    )}
+                    title={`上行参考 ${st.upload_prio.cap_mbps ?? 0} Mbps · 刷流种 ${st.upload_prio.t1_count ?? 0} / 高需求老种 ${st.upload_prio.t2_count ?? 0}`}
+                  >
+                    · 上传调度：{st.upload_prio.summary}
+                  </span>
+                )}
               </>
             ) : (
               <span className="text-slate-400">
@@ -887,9 +1004,8 @@ export function BrushSection() {
             <div className="rounded-xl border border-blue-400/25 bg-blue-500/[0.05] p-3.5 space-y-1.5">
               <div className="font-semibold text-blue-300">方式二（必须开 TUN）：导入下方 4 条直连 JSON 并置顶</div>
               <p className="leading-relaxed text-slate-400">
-                仅放行馒头域名仍会让海外 Peer 影片流量偷跑机场！下方 JSON 已拆成 4 条独立的{' '}
-                <code className="text-emerald-300">direct</code> 规则：
-                <strong className="text-slate-200">Docker/WSL/qB 进程直连</strong>（彻底兜底加密 BT）+{' '}
+                下方 JSON 是 4 条独立的 <code className="text-emerald-300">direct</code> 规则：
+                <strong className="text-slate-200">Docker/WSL (vmmem) 与 qB 进程</strong>（加密 BT 同样 100% 家宽直连）+{' '}
                 <strong className="text-slate-200">BT 协议</strong> +{' '}
                 <strong className="text-slate-200">馒头域名</strong> +{' '}
                 <strong className="text-slate-200">钉死 Tracker IP</strong>。
@@ -920,8 +1036,9 @@ export function BrushSection() {
 
             <ol className="list-decimal pl-5 space-y-1.5 text-[11px] leading-relaxed text-slate-300">
               <li>
-                先点右上角 <strong className="text-blue-300">「一键复制 JSON 规则」</strong>（包含 4 条独立{' '}
-                <code className="text-emerald-300">direct</code> 规则，避免同一条里同时填域名和 IP 导致 AND 不命中）。
+                先点右上角 <strong className="text-blue-300">「一键复制 JSON 规则」</strong>（含{' '}
+                <code className="text-emerald-300">com.docker.backend.exe / vmmem</code> 进程直连等 4 条独立{' '}
+                <code className="text-emerald-300">direct</code> 规则，每条只带一个匹配字段，避免 AND 不命中）。
               </li>
               <li>
                 打开 v2rayN → 顶部菜单 <strong className="text-white">设置 → 路由设置</strong> → 双击当前启用的规则集（如{' '}
@@ -939,6 +1056,37 @@ export function BrushSection() {
                 点上方 <strong className="text-emerald-300">「配好了，立即验证」</strong> 确认馒头出口为{' '}
                 <code className="text-emerald-300">CN</code>；再随便开一个热门种下载，看 v2rayN 底部代理速率保持在{' '}
                 <code className="text-emerald-300">0 KB/s</code> 附近，即说明彻底 0 消耗机场流量。
+              </li>
+            </ol>
+          </div>
+
+          {/* Docker Desktop image pull proxy reminder */}
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 space-y-1.5">
+            <div className="font-semibold text-amber-200">
+              配套设置（防止 docker pull 拉镜像失败）：在 Docker Desktop 配置拉镜像代理
+            </div>
+            <p className="text-[11px] leading-relaxed text-amber-100/80">
+              放行 <code className="text-amber-200">com.docker.backend.exe / vmmem</code> 直连后，容器默认走家宽（外网检索/字幕/FlareSolverr
+              已通过 <code className="text-amber-200">docker-compose.proxy.yml</code> 显式走{' '}
+              <code className="text-amber-200">host.docker.internal:10808</code>），拉取镜像按以下配置：
+            </p>
+            <ol className="list-decimal pl-5 space-y-1 text-[11px] leading-relaxed text-amber-100/85">
+              <li>
+                打开 <strong className="text-white">Docker Desktop → Settings → Resources → Proxies</strong>。
+              </li>
+              <li>
+                上方 <strong className="text-white">Docker Desktop proxy</strong>（管拉镜像）选{' '}
+                <strong className="text-white">Manual configuration</strong>：<strong className="text-white">Web Server (HTTP)</strong> 与{' '}
+                <strong className="text-white">Secure Web Server (HTTPS)</strong> 均填{' '}
+                <code className="rounded bg-black/35 px-1.5 py-0.5 text-emerald-300">http://127.0.0.1:10808</code>
+                （拉镜像走 HTTPS，所以两栏都要填，协议头均为 <code className="text-emerald-300">http://</code>）；
+                <strong className="text-white">Bypass</strong> 填{' '}
+                <code className="rounded bg-black/35 px-1.5 py-0.5 text-slate-200">localhost,127.0.0.1,.local</code>。
+              </li>
+              <li>
+                下方 <strong className="text-white">Containers proxy</strong>（管容器出站）选{' '}
+                <strong className="text-emerald-300">No proxy</strong>，确保 qB 全端口直连，点{' '}
+                <strong className="text-white">Apply &amp; restart</strong> 即可。
               </li>
             </ol>
           </div>
@@ -1053,7 +1201,7 @@ export function BrushSection() {
             </div>
 
             {acc ? (
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 sm:grid-cols-4">
                 <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
                   <div className="text-[11px] text-slate-500">站内分享率</div>
                   <div className="tnum mt-0.5 text-lg font-bold text-emerald-300">
@@ -1064,6 +1212,12 @@ export function BrushSection() {
                   <div className="text-[11px] text-slate-500">站内总上传</div>
                   <div className="tnum mt-0.5 text-base font-bold text-white group-hover:text-blue-300">
                     {fmtTrafficUnit(acc.uploaded, trafficUnit)}
+                  </div>
+                </button>
+                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                  <div className="text-[11px] text-slate-500">站内总下载</div>
+                  <div className="tnum mt-0.5 text-base font-bold text-white group-hover:text-sky-300">
+                    {fmtTrafficUnit(acc.downloaded, trafficUnit)}
                   </div>
                 </button>
                 <div>
@@ -1090,6 +1244,13 @@ export function BrushSection() {
                   本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
                 </span>
                 <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
+                {acc.ts ? (
+                  // 站方计数本身有延迟（不是实时流水），把「这份数字什么时候读到」摊开，
+                  // 用户就不用猜是页面没刷新还是站点没更新。
+                  <span className="text-slate-500">
+                    读取于 {new Date(acc.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
+                  </span>
+                ) : null}
               </div>
             )}
           </div>
@@ -1374,6 +1535,48 @@ export function BrushSection() {
               />
             </label>
 
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs space-y-2">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <div className="font-medium text-slate-200">刷流上传优先调度（推荐开启）</div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    自动将刷流种与高需求做种置顶队列；上行带宽紧张（≥75%）时临时让普通红海种软让路，空闲时自动恢复全员不限速
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={uploadPrioEnabled}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setUploadPrioEnabled(e.target.checked)
+                  }}
+                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                />
+              </label>
+              {uploadPrioEnabled && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+                  <span className="text-[11px] text-slate-400">
+                    家宽上行参考值（Mbps，填 0 按历史实测峰值自动估算）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={uploadCapMbps}
+                      onChange={(e) => {
+                        setCfgDirty(true)
+                        setUploadCapMbps(e.target.value)
+                      }}
+                      className="h-7 w-24 text-xs tnum"
+                      placeholder="0 = 自动"
+                    />
+                    <span className="text-[11px] text-slate-500">Mbps</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="flex justify-end gap-2 pt-1">
               <Button
                 size="xs"
@@ -1597,7 +1800,7 @@ export function BrushSection() {
               const pct = clampPct(it.progress)
               const pickingKeep = keepTargetHash === it.hash
               const freeLeft = it.free_left_h
-              const meta = it.mode !== 'adult' ? metaMap[it.name] : undefined
+              const meta = metaMap[it.name]
               return (
                 <div
                   key={it.hash}
@@ -1623,6 +1826,7 @@ export function BrushSection() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           {renderActiveBadge(it)}
                           <Badge variant="muted">{it.mode === 'adult' ? '成人区' : '综合区'}</Badge>
+                          {meta?.jav_code && <Badge variant="primary">JAV · {meta.jav_code}</Badge>}
                           <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
                           {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
                           {freeLeft != null && (
@@ -1742,11 +1946,7 @@ export function BrushSection() {
                         size="xs"
                         variant="danger"
                         disabled={dropMut.isPending}
-                        onClick={() => {
-                          if (confirm(`确认放弃并删除刷流种「${it.name}」及其文件？`)) {
-                            dropMut.mutate({ hash: it.hash, tid: it.tid })
-                          }
-                        }}
+                        onClick={() => setDropHash(it.hash)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         放弃
@@ -1928,6 +2128,66 @@ export function BrushSection() {
               仅看放得下
             </button>
 
+            <button
+              type="button"
+              onClick={() => setCandOnlySub((v) => !v)}
+              className={cn(
+                'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                candOnlySub
+                  ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+              )}
+            >
+              仅中字
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCandOnly4k((v) => !v)}
+              className={cn(
+                'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                candOnly4k
+                  ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+              )}
+            >
+              仅 4K
+            </button>
+
+            {modeFilter === 'adult' &&
+              (['all', '有码', '无码', 'H-动漫', '写真'] as const).map((sc) => (
+                <button
+                  key={`ac-${sc}`}
+                  type="button"
+                  onClick={() => setCandSubCat(sc)}
+                  className={cn(
+                    'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                    candSubCat === sc
+                      ? 'border-pink-400/45 bg-pink-500/20 text-pink-200'
+                      : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                  )}
+                >
+                  {sc === 'all' ? '全成人' : sc}
+                </button>
+              ))}
+
+            {modeFilter === 'normal' &&
+              (['all', '电影', '剧集', '动漫'] as const).map((sc) => (
+                <button
+                  key={`nc-${sc}`}
+                  type="button"
+                  onClick={() => setCandSubCat(sc)}
+                  className={cn(
+                    'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                    candSubCat === sc
+                      ? 'border-indigo-400/45 bg-indigo-500/20 text-indigo-200'
+                      : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                  )}
+                >
+                  {sc === 'all' ? '全综合' : sc}
+                </button>
+              ))}
+
             <select
               value={candSort}
               onChange={(e) => setCandSort(e.target.value as typeof candSort)}
@@ -1991,7 +2251,21 @@ export function BrushSection() {
               const isAdding = addingTid === c.tid
               const already = c._inBrush
               const noRoom = !already && c.fit === false
-              const meta = c.mode !== 'adult' ? metaMap[c.name] : undefined
+              const meta = metaMap[c.name]
+              const parsed = parseTorrentTags(c.name)
+              const resLabel =
+                c.res === '2160p'
+                  ? '4K'
+                  : c.res === '1080p'
+                    ? '1080P'
+                    : c.res === '720p'
+                      ? '720P'
+                      : parsed.res
+                        ? parsed.res.toUpperCase()
+                        : undefined
+              const videoSpecs = [parsed.hdr, parsed.source, parsed.codec, parsed.audio].filter(
+                (v): v is NonNullable<typeof v> => Boolean(v),
+              ).slice(0, 3)
               return (
                 <div
                   key={c.tid}
@@ -2033,7 +2307,45 @@ export function BrushSection() {
                           </Badge>
                         )}
                         {c.discount && <Badge variant="warn">{c.discount}</Badge>}
-                        <Badge variant="muted">{c.mode === 'adult' ? '成人' : '综合'}</Badge>
+                        {c.mode === 'adult' ? (
+                          <span className="rounded-md border border-pink-500/35 bg-pink-500/15 px-1.5 py-0.5 text-[11px] font-medium text-pink-200">
+                            {c.adult_tag ? `成人 · ${c.adult_tag}` : '成人'}
+                          </span>
+                        ) : (
+                          <Badge variant="muted">{c.cat_label || '综合'}</Badge>
+                        )}
+                        {resLabel && (
+                          <span
+                            className={cn(
+                              'rounded-md border px-1.5 py-0.5 text-[11px] font-semibold',
+                              resLabel === '4K'
+                                ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
+                                : 'border-white/10 bg-white/[0.06] text-slate-200',
+                            )}
+                          >
+                            {resLabel}
+                          </span>
+                        )}
+                        {videoSpecs.map((spec) => (
+                          <span
+                            key={spec}
+                            className="rounded-md border border-violet-400/30 bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-200"
+                          >
+                            {spec}
+                          </span>
+                        ))}
+                        {(c.sub_label || c.sub_zh) && (
+                          <Badge variant="ok">{c.sub_label || '中字'}</Badge>
+                        )}
+                        {(c.labels || []).slice(0, 3).map((lb) => (
+                          <span
+                            key={lb}
+                            className="rounded-md border border-amber-400/30 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+                          >
+                            {lb}
+                          </span>
+                        ))}
+                        {meta?.jav_code && <Badge variant="primary">JAV · {meta.jav_code}</Badge>}
                         <Badge variant="muted" className="tnum">
                           {c.size_gb.toFixed(1)} GB
                         </Badge>
@@ -2081,7 +2393,46 @@ export function BrushSection() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/15"
+                      title="下载并整理入片库（选盘与分类，不走刷流隔离目录）"
+                      onClick={() => {
+                        const row: SearchRow = {
+                          title: c.name,
+                          url: `mteam:${c.tid}`,
+                          source: c.mode === 'adult' ? '馒头·成人' : '馒头',
+                          size: `${c.size_gb.toFixed(1)} GB`,
+                          size_bytes: c.size,
+                          seeders: c.seeders,
+                          leechers: c.leechers,
+                          free: true,
+                          discount: c.discount,
+                          cat_key:
+                            c.cat_key ||
+                            (c.mode === 'adult'
+                              ? 'adult'
+                              : meta?.kind === 'tv'
+                                ? 'tv'
+                                : meta?.kind === 'movie'
+                                  ? 'movies'
+                                  : 'other'),
+                          cat_path: c.cat_path,
+                          adult: c.mode === 'adult',
+                          adult_tag: c.adult_tag,
+                          small_descr: c.small_descr,
+                          sub_zh: Boolean(c.sub_zh),
+                          sub_label: c.sub_label,
+                          labels: c.labels,
+                        }
+                        setSaveRows([row])
+                      }}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      下载入库
+                    </Button>
                     <Button
                       size="sm"
                       variant="secondary"
@@ -2141,18 +2492,44 @@ export function BrushSection() {
               )
             })}
 
-            {/* Scroll Sentinel + Fallback Load More */}
-            {candLimit < visibleRows.length && (
-              <div ref={setCandSentinelEl} className="flex items-center justify-center pt-2">
+            {/* Scroll Sentinel + Fallback Load More + Fetch Older Pages On-Demand */}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+              {candLimit < visibleRows.length && (
+                <div ref={setCandSentinelEl}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setCandLimit((n) => Math.min(visibleRows.length, n + 24))}
+                  >
+                    展开更多免费候选（已显示 {displayedCandidates.length} / {visibleRows.length}）
+                  </Button>
+                </div>
+              )}
+              {(modeFilter === 'all' || modeFilter === 'normal') && (
                 <Button
                   size="sm"
-                  variant="secondary"
-                  onClick={() => setCandLimit((n) => Math.min(visibleRows.length, n + 24))}
+                  variant="outline"
+                  disabled={loadMoreMut.isPending}
+                  onClick={() => loadMoreMut.mutate('normal')}
+                  title="向馒头多拉 1 页更早的综合区免费种（单次 1 请求）"
                 >
-                  展开更多免费候选（已显示 {displayedCandidates.length} / {visibleRows.length}）
+                  <RefreshCw className={cn('h-3.5 w-3.5', loadMoreMut.isPending && loadMoreMut.variables === 'normal' && 'animate-spin')} />
+                  加载综合区更早一页（已加载 {candQ.data?.pages?.normal || 1} 页）
                 </Button>
-              </div>
-            )}
+              )}
+              {(modeFilter === 'all' || modeFilter === 'adult') && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={loadMoreMut.isPending}
+                  onClick={() => loadMoreMut.mutate('adult')}
+                  title="向馒头多拉 1 页更早的成人区免费种（单次 1 请求）"
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', loadMoreMut.isPending && loadMoreMut.variables === 'adult' && 'animate-spin')} />
+                  加载成人区更早一页（已加载 {candQ.data?.pages?.adult || 1} 页）
+                </Button>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -2180,11 +2557,78 @@ export function BrushSection() {
           )}
         </section>
       )}
+      {/* Abandon / Drop Confirmation Dialog */}
+      <ConfirmDialog
+        open={dropHash !== null}
+        onOpenChange={(open) => {
+          if (!open) setDropHash(null)
+        }}
+        title="放弃刷流并删除文件？"
+        description="将从 qBittorrent 删除该种子及其已下载文件，无法撤销；已产生的上传流量不会回滚。"
+        tone="danger"
+        confirmLabel="确认放弃并删除"
+        cancelLabel="再想想"
+        pending={dropMut.isPending}
+        onConfirm={() => {
+          if (dropHash) dropMut.mutate({ hash: dropHash })
+        }}
+      >
+        {dropItem ? (
+          <div className="flex items-start gap-3 rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 p-3">
+            {dropMeta?.poster && (
+              <img
+                src={posterUrl(dropMeta.poster, 'w185')}
+                alt={dropMeta.title}
+                className="h-16 w-11 shrink-0 rounded-md border border-white/15 bg-[#0B0E16] object-cover"
+              />
+            )}
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {dropMeta?.title && (
+                <p className="text-xs font-medium text-indigo-200">
+                  {dropMeta.title}
+                  {dropMeta.year ? ` (${dropMeta.year})` : ''}
+                </p>
+              )}
+              <p className="break-all text-xs font-medium text-slate-100">{dropItem.name}</p>
+              <div className="tnum flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                <span>{fmtBytes(dropItem.size)}</span>
+                <span className="text-emerald-400">↑ {fmtBytes(dropItem.uploaded)}</span>
+                <span>分享率 {Number(dropItem.ratio || 0).toFixed(2)}</span>
+                {dropItem.free_left_h != null && (
+                  <span className={dropItem.free_left_h <= 0 ? 'text-red-400' : 'text-amber-300'}>
+                    {dropItem.free_left_h <= 0 ? '免费期已结束' : `免费剩 ${dropItem.free_left_h.toFixed(1)}h`}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-red-400"
+                    style={{ width: `${clampPct(dropItem.progress)}%` }}
+                  />
+                </div>
+                <span className="tnum text-[11px] font-medium text-slate-300">
+                  {clampPct(dropItem.progress).toFixed(1)}%
+                </span>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="rounded-xl border border-amber-500/30 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-200">
+            该刷流任务已不在实时列表（可能已被服务端清理），确认后仍会按 hash 尝试删除。
+          </p>
+        )}
+      </ConfirmDialog>
+
       {/* Torrent File Parser & Selective Download Modal (same as SearchPage!) */}
       <TorrentFilesModal target={parseTarget} onClose={() => setParseTarget(null)} />
 
-      {/* TMDB Detail Modal (same experience as SearchPage!) */}
+      {/* Direct Download-to-Library Dialog (same as SearchPage!) */}
+      <SaveDownloadDialog rows={saveRows} metaMap={metaMap} onClose={() => setSaveRows(null)} />
+
+      {/* TMDB & JAV Detail Modals (same experience as SearchPage!) */}
       <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
+      <JavDetailModal code={javDetailCode} onClose={() => setJavDetailCode(null)} />
     </div>
   )
 }

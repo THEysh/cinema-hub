@@ -1,0 +1,47 @@
+# 可选层：vmmem 直连方案下的「按需代理」配置
+#
+# 适用场景：
+#   宿主机开了 v2rayN TUN，同时在 v2rayN 路由规则里把 vmmem / vmmemWSL 放行直连，
+#   确保 qBittorrent 的加密 peer + tracker 100% 走家宽直连（0 机场流量、无 PT 双出口风险）；
+#   而需要访问外网的环节（Docker Desktop 拉镜像、Prowlarr 索引器、FlareSolverr、外网字幕、
+#   JAV 刮削、可选 TMDB）显式经由宿主机代理端口（默认 host.docker.internal:10808）出站。
+#
+# 用法（.env）：
+#   PROWLARR_PROXY_HOST=host.docker.internal
+#   PROWLARR_PROXY_PORT=10808
+#   COMPOSE_FILE=docker-compose.yml;...;docker-compose.proxy.yml
+#
+# 配套设置：
+#   1. v2rayN 开启「允许来自局域网的连接」，路由首条加 vmmem/vmmemWSL → direct
+#   2. Windows 防火墙放行 WSL 网卡访问宿主机 10808 端口
+#   3. Docker Desktop → Settings → Resources → Proxies 填 http://127.0.0.1:10808
+services:
+  # 显式清空代理环境变量，防止 Docker Desktop 全局代理设置自动注入到 qB 里
+  qbittorrent:
+    environment:
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - ALL_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - all_proxy=
+
+  # FlareSolverr 的 Chromium 用来过外站 Cloudflare 挑战，vmmem 直连后需显式走宿主机代理
+  flaresolverr:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - HTTP_PROXY=http://${PROWLARR_PROXY_HOST:-host.docker.internal}:${PROWLARR_PROXY_PORT:-10808}
+      - HTTPS_PROXY=http://${PROWLARR_PROXY_HOST:-host.docker.internal}:${PROWLARR_PROXY_PORT:-10808}
+      - NO_PROXY=localhost,127.0.0.1,prowlarr,finder,qbittorrent,jellyfin,streamer,172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+
+  # Prowlarr 自身的代理开关由 finder 的 prowlarr_guard 自动管理，这里补上 host-gateway 兜底
+  prowlarr:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # 外网字幕源（OpenSubtitles / Stremio）显式走宿主机代理；内网 Jellyfin 始终直连
+  # TMDB 默认由 tmdb_net.py 直连 CloudFront IP 池，如直连不稳可在 .env 填 TMDB_PROXY 切换代理
+  finder:
+    environment:
+      - SUBTITLE_PROXY=http://${PROWLARR_PROXY_HOST:-host.docker.internal}:${PROWLARR_PROXY_PORT:-10808}

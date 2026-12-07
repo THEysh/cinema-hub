@@ -24,6 +24,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { DirPickerModal } from '@/components/settings/DirPickerModal'
 import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
+import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
 
 type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
 
@@ -271,7 +272,7 @@ export function SettingsSection() {
               <div>{renderSecretInput('qb_pass', '密码', '输入 qB 密码')}</div>
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-slate-400">外网面板地址（可选，留空外网隐藏）</label>
+              <label className="mb-1 block text-[11px] text-slate-400">外部 / 自定义面板地址（留空则 IP 访问时默认同源）</label>
               <Input value={form.qb_public_url || ''} onChange={(e) => setVal('qb_public_url', e.target.value)} placeholder="https://qb.example.com" />
             </div>
           </div>
@@ -304,8 +305,19 @@ export function SettingsSection() {
             {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="mb-1 block text-[11px] text-slate-400">外网访问地址（可选）</label>
-                <Input value={form.jellyfin_public_url || ''} onChange={(e) => setVal('jellyfin_public_url', e.target.value)} placeholder="https://jellyfin.example.com" />
+                <label className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>外部 / 自定义访问地址（留空则同源 IP 访问）</span>
+                  {form.jellyfin_public_url ? (
+                    <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] text-blue-300">
+                      已自定义
+                    </span>
+                  ) : (
+                    <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-300">
+                      默认同源
+                    </span>
+                  )}
+                </label>
+                <Input value={form.jellyfin_public_url || ''} onChange={(e) => setVal('jellyfin_public_url', e.target.value)} placeholder="留空：局域网自动同源 / 外网按域名派生" />
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">媒体库容器根</label>
@@ -370,6 +382,37 @@ export function SettingsSection() {
             {renderSecretInput('prowlarr_api_key', 'Prowlarr API Key', '填入 Prowlarr API Key')}
             {renderTestResult('prowlarr')}
           </div>
+
+          <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-200">字幕补全（OpenSubtitles）</span>
+            </div>
+            {renderSecretInput('os_api_key', 'OpenSubtitles API Key', '填入 opensubtitles.com 的 API Key')}
+            <p className="text-[11px] text-slate-500">
+              用于给媒体库自动补中文字幕；留空则关闭自动补字幕。
+            </p>
+          </div>
+
+          <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-200">成人番号刮削（JavBus）</span>
+              <button
+                type="button"
+                onClick={() => setVal('jav_scrape', (form.jav_scrape || '1') === '1' ? '0' : '1')}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                  (form.jav_scrape || '1') === '1'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/15 bg-white/[0.04] text-slate-400',
+                )}
+              >
+                {(form.jav_scrape || '1') === '1' ? '已开启' : '已关闭'}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              识别种子名里的番号（如 SSIS-001）并刮削片名/演员/封面；关闭后番号不再刮削，回落到普通片名识别。
+            </p>
+          </div>
         </section>
 
         {/* Card 4: Storage Disks & Admin Auth */}
@@ -412,6 +455,9 @@ export function SettingsSection() {
           </div>
         </section>
       </div>
+
+      {/* qBittorrent Download Speed, Queue & PT Settings (synced with Brush Center) */}
+      <QbSettingsCard />
 
       <DirPickerModal
         open={Boolean(pickerField)}

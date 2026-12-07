@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Sliders,
   Trash2,
   Tv,
   Zap,
@@ -27,7 +28,9 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { CategoryPicker } from '@/components/shared/CategoryPicker'
+import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 function isErrorJob(j: JobItem): boolean {
   const rs = j.raw_state || ''
@@ -72,11 +75,15 @@ export function DownloadDrawer() {
   const fileRef = useRef<HTMLInputElement>(null)
 
   const [showAdd, setShowAdd] = useState(false)
+  const [showQbPrefs, setShowQbPrefs] = useState(false)
   const [magnet, setMagnet] = useState('')
   const [catPath, setCatPath] = useState('tv')
   const [torFile, setTorFile] = useState<{ name: string; b64: string } | null>(null)
   const [filter, setFilter] = useState<'all' | 'downloading' | 'paused' | 'error' | 'done'>('all')
   const [filesTarget, setFilesTarget] = useState<{ url: string; title: string; isExistingQb: boolean } | null>(null)
+  const [delJobTarget, setDelJobTarget] = useState<{ hash: string; name: string } | null>(null)
+  // 展开全文的任务（手机端没有 hover，长名字只能靠点击展开）
+  const [openNames, setOpenNames] = useState<Record<string, boolean>>({})
 
   const jobsQ = useQuery({
     queryKey: ['jobs'],
@@ -99,6 +106,9 @@ export function DownloadDrawer() {
       if (res.ok === false) return toast.error(res.error || '操作失败')
       toast.success(res.msg || '操作已发送')
       qc.invalidateQueries({ queryKey: ['jobs'] })
+      qc.invalidateQueries({ queryKey: ['subs'] })
+      qc.invalidateQueries({ queryKey: ['sub-status'] })
+      qc.invalidateQueries({ queryKey: ['sub-local'] })
     },
     onError: (err: Error) => toast.error(err.message || '操作失败'),
   })
@@ -178,6 +188,26 @@ export function DownloadDrawer() {
                 </div>
                 <div className="tnum mt-1 text-base font-semibold text-emerald-300">{fmtSpeed(upTotal)}</div>
               </div>
+            </div>
+
+            {/* Collapsible qB Speed & Concurrency Quick Settings */}
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02]">
+              <button
+                type="button"
+                onClick={() => setShowQbPrefs((v) => !v)}
+                className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:text-white cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Sliders className="h-3.5 w-3.5 text-emerald-400" />
+                  qB 限速与并发设置
+                </span>
+                {showQbPrefs ? <ChevronUp className="h-3.5 w-3.5 text-slate-400" /> : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
+              </button>
+              {showQbPrefs && (
+                <div className="border-t border-white/[0.07] p-2.5">
+                  <QbSettingsCard compact />
+                </div>
+              )}
             </div>
 
             {/* Collapsible manual magnet / torrent add */}
@@ -308,9 +338,19 @@ export function DownloadDrawer() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <p className="line-clamp-2 text-xs font-medium leading-relaxed text-slate-100">
+                          {/* 默认两行；点一下整名展开（break-all 保证长种子名不溢出） */}
+                          <p
+                            onClick={() => setOpenNames((m) => ({ ...m, [job.hash]: !m[job.hash] }))}
+                            title={job.name}
+                            className={`text-xs font-medium leading-relaxed text-slate-100 cursor-pointer ${
+                              openNames[job.hash] ? 'break-all' : 'line-clamp-2'
+                            }`}
+                          >
                             {job.name}
                           </p>
+                          {!openNames[job.hash] && (job.name || '').length > 28 && (
+                            <span className="text-[10px] text-blue-400/70">点名字看全文</span>
+                          )}
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-slate-500">
                             {job.cat_key && <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-300">{job.cat_key}</span>}
                             {job.topup && job.want != null && job.total != null && (
@@ -427,11 +467,7 @@ export function DownloadDrawer() {
                           size="icon-sm"
                           className="text-slate-400 hover:text-red-300 hover:bg-red-500/10"
                           title="彻底删除任务（同步清理种子、下载文件与媒体库硬链接）"
-                          onClick={() => {
-                            if (confirm(`确认彻底删除「${job.name}」？（将同步删除 qB 种子、下载文件与媒体库硬链接）`)) {
-                              actMut.mutate({ hash: job.hash, action: 'delete' })
-                            }
-                          }}
+                          onClick={() => setDelJobTarget({ hash: job.hash, name: job.name })}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -446,6 +482,29 @@ export function DownloadDrawer() {
       </Sheet>
 
       <TorrentFilesModal target={filesTarget} onClose={() => setFilesTarget(null)} />
+
+      <ConfirmDialog
+        open={!!delJobTarget}
+        onOpenChange={(o) => {
+          if (!o) setDelJobTarget(null)
+        }}
+        title="彻底删除下载任务"
+        description={
+          delJobTarget
+            ? `确认彻底删除「${delJobTarget.name}」？将同步清理 qB 种子、下载文件与媒体库硬链接（不可撤销）。`
+            : ''
+        }
+        tone="danger"
+        icon={<Trash2 className="h-5 w-5 text-red-400" />}
+        confirmLabel="确认删除"
+        pending={actMut.isPending}
+        onConfirm={() => {
+          if (!delJobTarget) return
+          const h = delJobTarget.hash
+          setDelJobTarget(null)
+          actMut.mutate({ hash: h, action: 'delete' })
+        }}
+      />
     </>
   )
 }

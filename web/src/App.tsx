@@ -2,8 +2,10 @@ import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Toaster } from 'sonner'
 import { AppShell } from '@/components/layout/AppShell'
+import { PushQueuePanel } from '@/components/shared/PushQueuePanel'
 import { DiscoverPage } from '@/pages/DiscoverPage'
 import { SearchPage } from '@/pages/SearchPage'
+import { SubscriptionsPage } from '@/pages/SubscriptionsPage'
 import { LibraryPage } from '@/pages/LibraryPage'
 import { AdminPage } from '@/pages/AdminPage'
 
@@ -25,12 +27,14 @@ export function App() {
             <Route index element={<Navigate to="/discover" replace />} />
             <Route path="/discover" element={<DiscoverPage />} />
             <Route path="/search" element={<SearchPage />} />
+            <Route path="/subscriptions" element={<SubscriptionsPage />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/admin" element={<AdminPage />} />
             <Route path="*" element={<Navigate to="/discover" replace />} />
           </Route>
         </Routes>
       </HashRouter>
+      <PushQueuePanel />
       <Toaster
         theme="dark"
         position="bottom-right"

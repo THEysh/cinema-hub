@@ -9,15 +9,16 @@
 
 ## 核心特性
 
-- **发现与全站聚合搜片**：接入 TMDB 热榜、Prowlarr 公开源与 M-Team（馒头）官方 API，SSE 实时流式推送结果；支持种子文件树预览、挑集下载、图片内联预览。
+- **发现页智能挑种与全站聚合搜片**：接入 TMDB 热榜、Prowlarr 公开源与 M-Team（馒头）官方 API，SSE 实时流式推送结果；支持 **`tmdb_id → imdb_id` 精确防串片匹配**、详情卡内联「智能挑种 Top 5」（支持 `4K / 1080P / HDR / DV / REMUX / 中字` 及自定义偏好标签即时重排与整季去重组合）、虚拟化可折叠种子文件树（支持按目录三态勾选挑集下载）。
+- **自动订阅追更中心**：支持按 TMDB 作品一键订阅追剧/追番/追电影（含全季与指定起始集），内置 **IMDb 直搜 + 缺集精准补漏**、24 小时自动同步 TMDB 播出进度、qBittorrent 实时下载进度与本地片库多状态分集格联动、热/温/冷智能分档调度（支持自定义检查间隔且编辑实时生效）与干跑试搜预览。
 - **Web 首次开机配置向导（去 `.env` 化）**：全新部署打开网页自动弹出 5 步可视化向导，支持新手全家桶 / 老鸟 NAS 接入双模式切换、**一键测试连接**（含 Docker `localhost` 智能探测与一键修复）、**可视化目录浏览器**，保存写入服务端 `settings.json` 即刻热生效，无需手改 `.env` 或重启容器；同时完全兼容老用户的 `.env` 配置。
 - **`.seed_vault` 做种锚点护航（Mode A）**：下载完成后自动硬链入库并迁入独立做种锚点目录；在媒体库随意**改名、移动、打散甚至局部删减文件均不掉种**，零额外空间占用，支持一键补回或忽略局部删减。
 - **实时媒体片库**：
-  - 电影 / 剧集片库墙直连 **Jellyfin API + 实时磁盘校验**，改名/删片即时同步，点击一键直达 Jellyfin 对应影片详情页；
+  - 电影 / 剧集片库墙直连 **Jellyfin API + 实时磁盘校验**，改名/删片即时同步，内置多状态分集进度格（已入库点播 / 下载中·待入库 / 缺集点搜）并支持一键订阅与直达 Jellyfin；
   - 独立目录浏览模式支持真实磁盘树浏览、自动配对同名封面图、ffmpeg 首帧截帧缓存、图片/GIF 灯箱左右滑切图、网页全屏与 90° 旋屏播放。
 - **边下边播（Cinema Streamer）**：直连 qBittorrent 分片状态实时流式播放，支持 iOS fMP4 HEVC 零转码硬解、自动黑屏检测切 H.264 转码、中文字幕/图形字幕（PGS）按段提取、跨设备续播记忆与连播。
 - **iOS 轻量手机版 & 原生播放器联动**：支持 Safari「添加到主屏幕」全屏 PWA；内置短时签名播放票据，一键唤起 **Infuse / VidHub / SenPlayer / VLC / Streamyfin** 原画直放。
-- **自动化刷流与磁盘健康运维**：内置空间配额控盘刷流引擎、实时速率曲线、TB/GB/MB 单位切换、多盘调度与 SMART 温度告警。
+- **自动化刷流、免费挑片与运维中心**：内置空间配额控盘刷流引擎、实时速率曲线、TB/GB/MB 单位切换、多盘调度与 SMART 温度告警；**免费候选池**提供搜片同款规格/中字/分区标签、快捷筛选、按需翻页与**一键「下载入库」**；管理页与下载抽屉内置同步的 **qBittorrent 偏好设置面板**。
 
 ---
 
@@ -193,6 +194,7 @@ git pull && docker compose up -d --build
 
 - **随时修改配置 / 重跑向导**：所有参数均可在网页端 **「管理中心 → 系统设置」** 随时修改并热重载生效，也可点击右上角「**打开配置向导**」重新走一遍引导流程。
 - **自定义端口与多硬盘（可选 `.env`）**：如需自定义映射端口、外网域名、或挂载多块数据盘（`D1_ROOT` / `D2_ROOT`），可参考 [.env.example](.env.example) 复制一份 `.env` 按需修改；也可直接在 **「管理中心 → 存储与硬盘」** 可视化增删磁盘。
+- **可选部署叠加层**：仓库同时提供 `docker-compose.d2.yml`（第二块数据盘）、`docker-compose.gpu.yml`（NVIDIA NVENC 硬解）、`docker-compose.proxy.yml`（qB 直连 + 外网索引/字幕按需走宿主机代理），可按需通过 `-f` 或 `COMPOSE_FILE` 叠加使用。
 
 ---
 
@@ -227,7 +229,7 @@ npm run dev      # 本地热更新
 npm run build    # 构建产物输出到 tools/web-dist/
 
 # 运行 Python 单元测试
-python -m unittest tools/tests/test_settings_store.py tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py
+python -m unittest tools/tests/test_subscribe.py tools/tests/test_brush_engine.py tools/tests/test_settings_store.py tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py
 python tools/tests/test_hls.py
 ```
 

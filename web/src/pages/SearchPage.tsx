@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import {
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Download,
@@ -26,21 +27,28 @@ import {
   type TmdbItem,
 } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
+import { useOwnedStatus } from '@/lib/ownedStatus'
 import {
-  extractGroupVariantChips,
+  computeSelectionCoverage,
+  extractGroupFacets,
+  facetLabelOf,
+  fillMissingWithFallback,
   filterGroupRows,
   matchesKeywordFilter,
   parseSearchIntent,
   parseTitleSeasonRange,
   pickIntentRows,
+  rowMatchesAllFacets,
 } from '@/lib/episodeIntent'
-import { cn } from '@/lib/utils'
+import { cn, fmtBytes } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
 import { MediaDetailModal } from '@/components/media/MediaDetailModal'
+import { JavDetailModal } from '@/components/shared/JavDetailModal'
+import { BatchActionBar } from '@/components/shared/BatchActionBar'
 
 type SrcStatus = { status: string; count: number; retry?: number }
 
@@ -92,6 +100,7 @@ export function SearchPage() {
   const [srcState, setSrcState] = useState<Record<string, SrcStatus>>({})
   const [resolved, setResolved] = useState<{ title?: string; en?: string; ja?: string; year?: string } | null>(null)
   const [wantRng, setWantRng] = useState<[number, number] | null>(null)
+  const [wantTags, setWantTags] = useState<string[]>([])
   const [coverage, setCoverage] = useState<{
     lo?: number
     hi?: number
@@ -121,11 +130,16 @@ export function SearchPage() {
   const [onlyFree, setOnlyFree] = useState(false)
   const [onlySub, setOnlySub] = useState(false)
   const [only4k, setOnly4k] = useState(false)
+  const [onlyUnowned, setOnlyUnowned] = useState(false)
+  const { matchTorrent, matchGroup } = useOwnedStatus()
   const [refine, setRefine] = useState('')
   const [sortBy, setSortBy] = useState<'score' | 'sub' | 'seeders' | 'size'>('score')
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
   const [checkedUrls, setCheckedUrls] = useState<Record<string, boolean>>({})
   const [groupFilter, setGroupFilter] = useState<Record<string, string>>({})
+  const [groupFacets, setGroupFacets] = useState<Record<string, string[]>>({})
+  const [groupFallbackMap, setGroupFallbackMap] = useState<Record<string, Record<string, string>>>({})
+  const [groupGridOpen, setGroupGridOpen] = useState<Record<string, boolean>>({})
   const [groupAutoHint, setGroupAutoHint] = useState<
     Record<string, { count: number; coveredEps: number; dupSkipped: number }>
   >({})
@@ -144,6 +158,7 @@ export function SearchPage() {
 
   // Download & Torrent File Parser modals
   const [queuedUrls, setQueuedUrls] = useState<Record<string, boolean>>({})
+  const [batchMode, setBatchMode] = useState(false)
   const [saveRows, setSaveRows] = useState<SearchRow[] | null>(null)
   const [parseTarget, setParseTarget] = useState<{
     url: string
@@ -174,7 +189,7 @@ export function SearchPage() {
   }, [])
 
   const runSearch = useCallback(
-    (rawQuery: string) => {
+    (rawQuery: string, exactTmdb?: { id?: string; kind?: string }) => {
       const q = rawQuery.trim()
       if (!q) return
       stopStream()
@@ -189,6 +204,10 @@ export function SearchPage() {
       setSrcState({})
       setResolved(null)
       setWantRng(null)
+      setWantTags([])
+      setGroupFacets({})
+      setGroupFallbackMap({})
+      setGroupGridOpen({})
       setCoverage(null)
       setElapsed(null)
       setFCat('all')
@@ -205,6 +224,10 @@ export function SearchPage() {
       const sp = new URLSearchParams({ q })
       if (pickedSources && pickedSources.length > 0) {
         sp.set('src', pickedSources.join(','))
+      }
+      if (exactTmdb?.id && /^\d+$/.test(exactTmdb.id)) {
+        sp.set('tmdb_id', exactTmdb.id)
+        if (exactTmdb.kind) sp.set('kind', exactTmdb.kind)
       }
 
       const es = new EventSource(apiUrl(`/api/search/stream?${sp.toString()}`))
@@ -223,6 +246,9 @@ export function SearchPage() {
           const srcs = (d.sources as string[]) || []
           if (Array.isArray(d.want_eps) && d.want_eps.length === 2) {
             setWantRng([Number(d.want_eps[0]), Number(d.want_eps[1])])
+          }
+          if (Array.isArray(d.want_tags)) {
+            setWantTags(d.want_tags.map((x) => String(x)))
           }
           setSrcState(Object.fromEntries(srcs.map((s) => [s, { status: 'run', count: 0 }])))
         } else if (t === 'src') {
@@ -274,9 +300,11 @@ export function SearchPage() {
 
   useEffect(() => {
     const q = searchParams.get('q') || ''
+    const tid = searchParams.get('tmdb_id') || searchParams.get('tmdb') || ''
+    const kd = searchParams.get('kind') || ''
     if (q && q !== activeQ) {
       setInputQ(q)
-      runSearch(q)
+      runSearch(q, tid ? { id: tid, kind: kd || undefined } : undefined)
     }
   }, [searchParams, activeQ, runSearch])
 
@@ -356,7 +384,7 @@ export function SearchPage() {
       }
       return (b.score || 0) - (a.score || 0) || (b.seeders || 0) - (a.seeders || 0)
     })
-  }, [rows, fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
+  }, [rows, fCat, fSrc, fEp, onlyFree, onlySub, only4k, onlyUnowned, refine, sortBy, matchTorrent, metaMap])
 
   // Original-style hybrid grouping: >=2 same show+season collapse into a ShowGroup;
   // movies & singletons stay flat in natural relevance order!
@@ -392,10 +420,24 @@ export function SearchPage() {
         }
       }
     }
-    return out.map((u) => {
-      if (u.t !== 'grp') return u
-      if (u.rows.length <= 1) return { t: 'one', r: u.rows[0] }
-      u.rows.sort((a, b) => {
+    const isOwnedHide = (r: SearchRow, groupMeta?: MetaItem) => {
+      const ow = matchTorrent(r, metaMap[r.title] || groupMeta)
+      return Boolean(ow && (ow.kind === 'downloading' || ow.kind === 'seeding' || ow.kind === 'in_lib'))
+    }
+    const finalUnits: RenderUnit[] = []
+    for (const u of out) {
+      if (u.t !== 'grp') {
+        if (!onlyUnowned || !isOwnedHide(u.r)) finalUnits.push(u)
+        continue
+      }
+      const repMeta = u.rows.map((r) => metaMap[r.title]).find((m) => m && (m.tmdb_id || m.jav_code || m.in_lib))
+      const keptRows = onlyUnowned ? u.rows.filter((r) => !isOwnedHide(r, repMeta)) : u.rows
+      if (keptRows.length === 0) continue
+      if (keptRows.length === 1) {
+        finalUnits.push({ t: 'one', r: keptRows[0] })
+        continue
+      }
+      keptRows.sort((a, b) => {
         const ea = a.ep_start
         const eb = b.ep_start
         if (ea == null && eb == null) return (b.seeders || 0) - (a.seeders || 0)
@@ -404,14 +446,15 @@ export function SearchPage() {
         if (ea !== eb) return ea - eb
         return (b.seeders || 0) - (a.seeders || 0)
       })
-      return u
-    })
-  }, [visibleRows, wantRng])
+      finalUnits.push({ ...u, rows: keptRows })
+    }
+    return finalUnits
+  }, [visibleRows, wantRng, onlyUnowned, matchTorrent, metaMap])
 
   // Reset progressive render window when filters or sort change
   useEffect(() => {
     setRenderLimit(20)
-  }, [fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
+  }, [fCat, fSrc, fEp, onlyFree, onlySub, only4k, onlyUnowned, refine, sortBy])
 
   const displayedUnits = useMemo(
     () => renderUnits.slice(0, renderLimit),
@@ -425,17 +468,21 @@ export function SearchPage() {
     if (!displayedUnits.length || metaInFlightRef.current) return
     const timer = window.setTimeout(() => {
       if (metaInFlightRef.current) return
-      const titles: string[] = []
+      const normalTitles: string[] = []
+      const adultTitles: string[] = []
       const seen = new Set<string>()
       for (const u of displayedUnits) {
         const rep = u.t === 'grp' ? u.rows[0] : u.r
-        if (!rep || rep.adult || !rep.title) continue
+        if (!rep || !rep.title) continue
         if (!seen.has(rep.title) && !metaFetchedRef.current.has(rep.title)) {
           seen.add(rep.title)
-          titles.push(rep.title)
+          if (rep.adult) adultTitles.push(rep.title)
+          else normalTitles.push(rep.title)
         }
-        if (titles.length >= 20) break
+        if (normalTitles.length + adultTitles.length >= 20) break
       }
+      const useJav = normalTitles.length === 0 && adultTitles.length > 0
+      const titles = useJav ? adultTitles : normalTitles
       if (!titles.length) return
       for (const t of titles) metaFetchedRef.current.add(t)
 
@@ -450,6 +497,7 @@ export function SearchPage() {
           setMetaMap((prev) => ({ ...prev, [title]: meta }))
         },
         ac.signal,
+        { jav: useJav },
       )
         .catch(() => {})
         .finally(() => {
@@ -493,7 +541,12 @@ export function SearchPage() {
     }
   }
 
+  const [javDetailCode, setJavDetailCode] = useState<string | null>(null)
   const openTmdbDetail = (meta: MetaItem) => {
+    if (meta.jav_code) {
+      setJavDetailCode(meta.jav_code)
+      return
+    }
     if (!meta.tmdb_id) return
     setDetailTmdb({
       id: meta.tmdb_id,
@@ -508,20 +561,40 @@ export function SearchPage() {
   }
 
   const searchIntent = useMemo(
-    () => parseSearchIntent(activeQ, wantRng),
-    [activeQ, wantRng],
+    () => parseSearchIntent(activeQ, wantRng, wantTags),
+    [activeQ, wantRng, wantTags],
   )
   const hasIntent = searchIntent.wantSeason != null || searchIntent.wantRng != null
 
+  const defaultTagsForGroup = useCallback(
+    (g: ShowGroup): string[] => {
+      const base = new Set<string>(searchIntent.wantTags || [])
+      if (only4k) base.add('4K')
+      if (onlyFree) base.add('free')
+      if (onlySub) base.add('sub')
+      // Only auto-activate tags that actually exist in this group
+      const avail = new Set(extractGroupFacets(g.rows).map((f) => f.id))
+      return Array.from(base).filter((t) => avail.has(t))
+    },
+    [searchIntent.wantTags, only4k, onlyFree, onlySub],
+  )
+
   const applyGroupIntentPick = useCallback(
-    (g: ShowGroup, filterText: string) => {
+    (g: ShowGroup, filterText: string, tagsOverride?: string[]) => {
       if (!hasIntent) return
+      const activeTags = tagsOverride ?? groupFacets[g.key] ?? defaultTagsForGroup(g)
       const filtered = filterGroupRows(g.rows, filterText)
-      const pick = pickIntentRows(filtered, searchIntent)
+      const pick = pickIntentRows(filtered, searchIntent, { selectedTags: activeTags })
       const pickSet = new Set(pick.urls)
       setCheckedUrls((prev) => {
         const next = { ...prev }
         for (const r of g.rows) next[r.url] = pickSet.has(r.url)
+        return next
+      })
+      setGroupFallbackMap((prev) => {
+        if (!prev[g.key] || Object.keys(prev[g.key]).length === 0) return prev
+        const next = { ...prev }
+        delete next[g.key]
         return next
       })
       setGroupAutoHint((prev) => ({
@@ -533,7 +606,7 @@ export function SearchPage() {
         },
       }))
     },
-    [hasIntent, searchIntent],
+    [hasIntent, searchIntent, groupFacets, defaultTagsForGroup],
   )
 
   const toggleGroup = useCallback(
@@ -542,10 +615,14 @@ export function SearchPage() {
       setOpenGroups((p) => ({ ...p, [g.key]: opening }))
       if (opening && hasIntent && !autoCheckedGroupsRef.current.has(g.key)) {
         autoCheckedGroupsRef.current.add(g.key)
-        applyGroupIntentPick(g, groupFilter[g.key] || '')
+        const initTags = groupFacets[g.key] ?? defaultTagsForGroup(g)
+        if (initTags.length > 0 && !groupFacets[g.key]) {
+          setGroupFacets((p) => ({ ...p, [g.key]: initTags }))
+        }
+        applyGroupIntentPick(g, groupFilter[g.key] || '', initTags)
       }
     },
-    [openGroups, hasIntent, applyGroupIntentPick, groupFilter],
+    [openGroups, hasIntent, applyGroupIntentPick, groupFilter, groupFacets, defaultTagsForGroup],
   )
 
   const updateGroupFilter = useCallback(
@@ -557,6 +634,67 @@ export function SearchPage() {
       }
     },
     [hasIntent, applyGroupIntentPick],
+  )
+
+  const toggleGroupFacet = useCallback(
+    (g: ShowGroup, tagId: string) => {
+      const cur = groupFacets[g.key] || []
+      let next: string[]
+      if (cur.includes(tagId)) {
+        next = cur.filter((t) => t !== tagId)
+      } else {
+        // Switching resolution (4K <-> 1080P) replaces the other resolution cleanly
+        next = cur.filter((t) => !((tagId === '4K' && t === '1080P') || (tagId === '1080P' && t === '4K')))
+        next.push(tagId)
+      }
+      setGroupFacets((p) => ({ ...p, [g.key]: next }))
+      if (hasIntent) {
+        autoCheckedGroupsRef.current.add(g.key)
+        applyGroupIntentPick(g, groupFilter[g.key] || '', next)
+      }
+    },
+    [groupFacets, hasIntent, applyGroupIntentPick, groupFilter],
+  )
+
+  const handleGroupFallbackFill = useCallback(
+    (g: ShowGroup) => {
+      const activeTags = groupFacets[g.key] || []
+      const res = fillMissingWithFallback(g.rows, searchIntent, checkedUrls, activeTags)
+      if (!res.addedUrls.length) {
+        toast.info('当前组内没有更多可补齐缺失集数的源')
+        return
+      }
+      setCheckedUrls((prev) => {
+        const next = { ...prev }
+        for (const u of res.addedUrls) next[u] = true
+        return next
+      })
+      setGroupFallbackMap((prev) => ({
+        ...prev,
+        [g.key]: { ...(prev[g.key] || {}), ...res.tierByUrl },
+      }))
+      toast.success(`已放宽规格补齐 ${res.filledEps} 集（新增勾选 ${res.addedUrls.length} 条）`)
+    },
+    [groupFacets, searchIntent, checkedUrls],
+  )
+
+  const handleClearGroupFallback = useCallback(
+    (g: ShowGroup) => {
+      const fb = groupFallbackMap[g.key]
+      if (!fb) return
+      const fbUrls = Object.keys(fb)
+      setCheckedUrls((prev) => {
+        const next = { ...prev }
+        for (const u of fbUrls) next[u] = false
+        return next
+      })
+      setGroupFallbackMap((prev) => {
+        const next = { ...prev }
+        delete next[g.key]
+        return next
+      })
+    },
+    [groupFallbackMap],
   )
 
   // When top-level "结果内过滤" changes while a ShowGroup is already open, keep intent auto-selection synced
@@ -635,23 +773,46 @@ export function SearchPage() {
     )
   }
 
-  const renderRowCard = (r: SearchRow, idx: number, opts?: { checkbox?: boolean; hidePoster?: boolean }) => {
+  const renderRowCard = (
+    r: SearchRow,
+    idx: number,
+    opts?: { checkbox?: boolean; hidePoster?: boolean; groupMeta?: MetaItem; fallbackLabel?: string },
+  ) => {
     const tags = parseTorrentTags(r.title)
     const queued = !!queuedUrls[r.url]
     const seed = r.seeders || 0
     const meta = metaMap[r.title]
+    const effectiveMeta = meta || opts?.groupMeta
+    const owned = matchTorrent(r, effectiveMeta)
     const checked = !!checkedUrls[r.url]
+    const showCheckbox = !!(opts?.checkbox || batchMode)
+    const isOwnedDone = owned?.kind === 'seeding' || owned?.kind === 'in_lib'
 
     return (
       <div
         key={`${r.url || r.title}-${idx}`}
+        onClick={
+          batchMode
+            ? (e) => {
+                if ((e.target as HTMLElement).closest('button, a, input, select')) return
+                setCheckedUrls((prev) => ({ ...prev, [r.url]: !prev[r.url] }))
+              }
+            : undefined
+        }
         className={cn(
           'group flex flex-col gap-3 rounded-2xl border bg-[#111520]/85 p-3.5 sm:p-4 transition-all hover:border-white/[0.15] hover:bg-[#141927] sm:flex-row sm:items-center sm:justify-between',
-          checked ? 'border-blue-500/45 bg-blue-500/[0.06]' : 'border-white/[0.07]',
+          checked
+            ? 'border-blue-500/45 bg-blue-500/[0.06] ring-1 ring-blue-500/40'
+            : owned?.kind === 'downloading'
+              ? 'border-blue-400/30 bg-blue-500/[0.04]'
+              : isOwnedDone
+                ? 'border-emerald-500/20 bg-[#111520]/65 opacity-85 hover:opacity-100'
+                : 'border-white/[0.07]',
+          batchMode && 'cursor-pointer',
         )}
       >
         <div className="flex min-w-0 flex-1 items-start gap-3">
-          {opts?.checkbox && (
+          {showCheckbox && (
             <input
               type="checkbox"
               checked={checked}
@@ -676,9 +837,63 @@ export function SearchPage() {
             {/* High-signal structured tags: Site -> Season -> Torrent Own Range -> Intent Hit -> Quality */}
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge variant="default">{r.adult ? '馒头 · 成人' : r.source}</Badge>
+              {r.adult_tag && (
+                <span
+                  className={cn(
+                    'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
+                    r.adult_tag === '无码'
+                      ? 'border-rose-400/45 bg-rose-500/20 text-rose-200'
+                      : r.adult_tag === '有码'
+                        ? 'border-fuchsia-400/45 bg-fuchsia-500/20 text-fuchsia-200'
+                        : 'border-white/15 bg-white/[0.06] text-slate-300',
+                  )}
+                >
+                  {r.adult_tag}
+                </span>
+              )}
+              {(r.labels || []).slice(0, 4).map((lb) => (
+                <span
+                  key={lb}
+                  className={cn(
+                    'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
+                    /破解|AI/i.test(lb)
+                      ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                      : 'border-white/15 bg-white/[0.05] text-slate-300',
+                  )}
+                >
+                  {lb}
+                </span>
+              ))}
+              {owned && (
+                <span
+                  title={owned.detail || owned.label}
+                  className={cn(
+                    'tnum inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
+                    owned.kind === 'downloading'
+                      ? 'border-blue-400/50 bg-blue-500/25 text-blue-100 animate-pulse'
+                      : owned.kind === 'seeding' && owned.exactSeed
+                        ? 'border-emerald-400/60 bg-emerald-500/28 text-emerald-100'
+                        : owned.kind === 'missing_ep' || owned.kind === 'missing_season'
+                          ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                          : owned.kind === 'brushing'
+                            ? 'border-purple-400/45 bg-purple-500/20 text-purple-200'
+                            : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-300',
+                  )}
+                >
+                  {owned.label}
+                </span>
+              )}
               {renderSeasonBadge(r)}
               {renderEpRangeBadge(r)}
               {renderHitBadge(r)}
+              {opts?.fallbackLabel && checked && (
+                <span
+                  className="inline-flex items-center rounded-md border border-sky-400/45 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                  title="目标规格缺集时，由系统放宽规格自动补齐"
+                >
+                  {opts.fallbackLabel}
+                </span>
+              )}
               {r.discount && (
                 <Badge variant={r.free ? 'warn' : 'primary'} className="font-semibold">
                   {r.discount}
@@ -704,8 +919,30 @@ export function SearchPage() {
               )}
             </div>
 
+            {/* JAV Recognition Strip (clickable -> opens JavDetailModal) */}
+            {!opts?.hidePoster && meta?.jav_code && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setJavDetailCode(meta.jav_code!)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-0.5 text-rose-100 hover:bg-rose-500/20 cursor-pointer text-left"
+                  title="点击查看番号详情与剧照预览"
+                >
+                  <Badge variant="primary" className="text-[10px]">JAV · {meta.jav_code}</Badge>
+                  <span className="font-medium">
+                    {meta.title}
+                    {meta.year ? ` (${meta.year})` : ''}
+                  </span>
+                </button>
+                {meta.actresses && meta.actresses.length > 0 && (
+                  <span className="text-slate-400">出演：{meta.actresses.slice(0, 6).join(' / ')}</span>
+                )}
+                {meta.in_lib && <Badge variant="ok">片库已有</Badge>}
+              </div>
+            )}
+
             {/* TMDB Recognition Strip */}
-            {!opts?.hidePoster && meta?.title && (
+            {!opts?.hidePoster && meta?.title && !meta?.jav_code && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <button
                   type="button"
@@ -756,20 +993,45 @@ export function SearchPage() {
           </Button>
           <Button
             size="sm"
-            variant={queued ? 'secondary' : 'default'}
+            variant={queued || owned?.kind === 'downloading' || isOwnedDone ? 'secondary' : 'default'}
             onClick={() => setSaveRows([r])}
-            className={queued ? 'text-emerald-300 border-emerald-500/30' : ''}
+            className={
+              queued
+                ? 'text-emerald-300 border-emerald-500/30'
+                : owned?.kind === 'downloading'
+                  ? 'text-blue-200 border-blue-400/35'
+                  : isOwnedDone
+                    ? 'text-emerald-200 border-emerald-500/25'
+                    : ''
+            }
           >
-            {queued ? <Check className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
-            {queued ? '已加入' : '下载'}
+            {queued ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {queued
+              ? '已加入'
+              : owned?.kind === 'downloading'
+                ? '队列中'
+                : owned?.kind === 'seeding' && owned.exactSeed
+                  ? '已在做种'
+                  : isOwnedDone
+                    ? '洗版/重下'
+                    : '下载'}
           </Button>
         </div>
       </div>
     )
   }
 
+  const selectedBatchRows = useMemo(
+    () => visibleRows.filter((r) => checkedUrls[r.url]),
+    [visibleRows, checkedUrls],
+  )
+
   return (
-    <div className="space-y-5">
+    <div className={cn('space-y-5', batchMode && 'pb-24')}>
       {/* Clean Search Bar Card (removed redundant download-location strip) */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-4 sm:p-5 shadow-xl shadow-black/25 space-y-3.5">
         <form
@@ -906,13 +1168,13 @@ export function SearchPage() {
           </div>
         )}
 
-        {/* Original-inspired Season + Episode Range Intent Bar */}
-        {(searchIntent.wantSeason != null || wantRng) && (
+        {/* Original-inspired Season + Episode Range + Spec Intent Bar */}
+        {(searchIntent.wantSeason != null || wantRng || searchIntent.wantTags.length > 0) && (
           <div className="rounded-xl border border-blue-400/25 bg-blue-500/[0.07] p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2 text-blue-100">
                 <b>
-                  已识别搜索意图：
+                  已识别意图：
                   {searchIntent.wantSeason != null ? `第 ${searchIntent.wantSeason} 季` : ''}
                   {searchIntent.wantSeason != null && wantRng ? ' · ' : ''}
                   {wantRng
@@ -921,6 +1183,22 @@ export function SearchPage() {
                       : `第 ${wantRng[0]}–${wantRng[1]} 集（共 ${wantRng[1] - wantRng[0] + 1} 集）`
                     : ''}
                 </b>
+                {searchIntent.wantTags.map((tid) => (
+                  <span
+                    key={tid}
+                    className="inline-flex items-center gap-1 rounded-md border border-blue-400/40 bg-blue-500/20 px-1.5 py-0.5 text-[11px] font-medium text-blue-100"
+                  >
+                    <span>{facetLabelOf(tid)} 优先</span>
+                    <button
+                      type="button"
+                      onClick={() => setWantTags((prev) => prev.filter((x) => x !== tid))}
+                      className="text-blue-200/70 hover:text-white cursor-pointer"
+                      title="取消此规格偏好"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
                 {wantRng && (
                   <span className="tnum">
                     命中 <b className="text-emerald-300">{coverage?.found ?? epHitMap.size}</b> 集
@@ -1039,6 +1317,18 @@ export function SearchPage() {
           >
             仅 4K
           </button>
+          <button
+            type="button"
+            onClick={() => setOnlyUnowned((v) => !v)}
+            className={cn(
+              'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+              onlyUnowned
+                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            只看未下
+          </button>
 
           {srcList.length > 1 && (
             <select
@@ -1072,6 +1362,22 @@ export function SearchPage() {
               <option value="seeders">做种最多</option>
               <option value="size">体积最大</option>
             </select>
+            <Button
+              size="xs"
+              variant={batchMode ? 'default' : 'secondary'}
+              className="h-8"
+              onClick={() => {
+                if (batchMode) {
+                  setBatchMode(false)
+                  setCheckedUrls({})
+                } else {
+                  setBatchMode(true)
+                }
+              }}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              {batchMode ? '完成' : '批量选择'}
+            </Button>
           </div>
         </section>
       )}
@@ -1098,11 +1404,21 @@ export function SearchPage() {
             const g = unit
             const isOpen = !!openGroups[g.key]
             const repMeta = g.rows.map((r) => metaMap[r.title]).find((m) => m?.title)
+            const grpOwned = matchGroup(g.rows, repMeta, g.season)
             const filterVal = groupFilter[g.key] || ''
-            const groupRows = filterGroupRows(g.rows, filterVal)
+            const activeFacets = groupFacets[g.key] || []
+            const fbMap = groupFallbackMap[g.key] || {}
+            const groupRows = filterGroupRows(g.rows, filterVal).filter(
+              (r) => activeFacets.length === 0 || rowMatchesAllFacets(r, activeFacets) || Boolean(fbMap[r.url]),
+            )
             const visiblePicked = groupRows.filter((r) => checkedUrls[r.url])
-            const variantChips = isOpen ? extractGroupVariantChips(g.rows) : []
+            const facetChips = isOpen ? extractGroupFacets(g.rows) : []
             const autoHint = groupAutoHint[g.key]
+            const selCov = isOpen
+              ? computeSelectionCoverage(g.rows, checkedUrls, fbMap, searchIntent.wantRng)
+              : null
+            const isGridOpen = !!groupGridOpen[g.key]
+            const activeFacetLabel = activeFacets.length > 0 ? activeFacets.map(facetLabelOf).join(' · ') : ''
 
             return (
               <div
@@ -1133,6 +1449,26 @@ export function SearchPage() {
                           {repMeta?.title || g.show}
                         </span>
                         {g.season != null && <Badge variant="primary">第 {g.season} 季</Badge>}
+                        {grpOwned.libBadge && (
+                          <Badge
+                            variant={grpOwned.libBadge.kind === 'in_lib' ? 'ok' : 'primary'}
+                            title={grpOwned.libBadge.detail}
+                          >
+                            {grpOwned.libBadge.label}
+                          </Badge>
+                        )}
+                        {grpOwned.seedBadge && (
+                          <span
+                            className={cn(
+                              'tnum inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
+                              grpOwned.seedBadge.kind === 'downloading'
+                                ? 'border-blue-400/50 bg-blue-500/25 text-blue-100 animate-pulse'
+                                : 'border-emerald-400/50 bg-emerald-500/22 text-emerald-100',
+                            )}
+                          >
+                            {grpOwned.seedBadge.label}
+                          </span>
+                        )}
                         {repMeta?.vote ? (
                           <span className="tnum inline-flex items-center gap-0.5 text-xs font-semibold text-amber-300">
                             <Star className="h-3 w-3 fill-amber-400" />
@@ -1253,53 +1589,230 @@ export function SearchPage() {
                         <div className="ml-auto">
                           <Button
                             size="xs"
+                            variant={selCov && selCov.missingEps.length > 0 && visiblePicked.length > 0 ? 'secondary' : 'default'}
                             disabled={visiblePicked.length === 0}
                             onClick={() => setSaveRows(visiblePicked)}
+                            className={cn(
+                              selCov &&
+                                selCov.missingEps.length > 0 &&
+                                visiblePicked.length > 0 &&
+                                'border border-amber-400/45 text-amber-200 hover:bg-amber-500/20',
+                            )}
                           >
                             <Download className="h-3 w-3" />
-                            下载选中 ({visiblePicked.length})
+                            {selCov && visiblePicked.length > 0
+                              ? selCov.missingEps.length === 0
+                                ? `下载选中 (${selCov.coveredCount}集 · 齐全)`
+                                : `下载选中 (${selCov.coveredCount}/${selCov.totalWant}集 · 缺${selCov.missingEps.length}集)`
+                              : `下载选中 (${visiblePicked.length})`}
                           </Button>
                         </div>
                       </div>
 
-                      {/* Quick Release Variant Filter Chips + Intent Auto-Selection Hint */}
-                      {(variantChips.length > 0 || (hasIntent && autoHint)) && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
-                          {variantChips.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] text-slate-500">版本快筛：</span>
-                              {variantChips.map((chip) => {
-                                const active = filterVal.trim().toLowerCase() === chip.label.toLowerCase()
-                                return (
-                                  <button
-                                    key={chip.label}
-                                    type="button"
-                                    onClick={() => updateGroupFilter(g, active ? '' : chip.label)}
-                                    className={cn(
-                                      'tnum rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
-                                      active
-                                        ? 'border-blue-400/50 bg-blue-500/25 text-blue-200'
-                                        : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:border-blue-400/35 hover:text-white',
-                                    )}
-                                  >
-                                    {chip.label} <span className="opacity-65">{chip.count}</span>
-                                  </button>
-                                )
-                              })}
-                            </div>
-                          )}
-
-                          {hasIntent && autoHint && autoHint.count > 0 && (
-                            <span className="tnum text-[11px] text-emerald-300/90">
-                              已按意图自动勾选 {autoHint.count} 条
-                              {autoHint.coveredEps > 0 ? `（覆盖 ${autoHint.coveredEps} 集` : ''}
-                              {autoHint.dupSkipped > 0
-                                ? `${autoHint.coveredEps > 0 ? '，' : '（'}同集去重跳过 ${autoHint.dupSkipped} 个其他版本`
-                                : ''}
-                              {autoHint.coveredEps > 0 || autoHint.dupSkipped > 0 ? '）' : ''}
-                            </span>
+                      {/* Dynamic Multi-Select Spec & Release-Group Facet Chips */}
+                      {facetChips.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.05] pt-2">
+                          <span className="text-[11px] text-slate-500 shrink-0">规格筛选：</span>
+                          {facetChips.map((chip) => {
+                            const active = activeFacets.includes(chip.id)
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                onClick={() => toggleGroupFacet(g, chip.id)}
+                                className={cn(
+                                  'tnum inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                                  active
+                                    ? chip.category === 'res'
+                                      ? 'border-blue-400/60 bg-blue-500/25 text-blue-100'
+                                      : chip.category === 'video'
+                                        ? 'border-amber-400/55 bg-amber-500/20 text-amber-100'
+                                        : chip.category === 'attr'
+                                          ? 'border-emerald-400/55 bg-emerald-500/20 text-emerald-100'
+                                          : 'border-indigo-400/55 bg-indigo-500/20 text-indigo-100'
+                                    : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:border-blue-400/35 hover:text-white',
+                                )}
+                              >
+                                {active && <Check className="h-2.5 w-2.5" />}
+                                <span>{chip.label}</span>
+                                <span className="opacity-60">{chip.count}</span>
+                              </button>
+                            )
+                          })}
+                          {activeFacets.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGroupFacets((p) => ({ ...p, [g.key]: [] }))
+                                if (hasIntent) applyGroupIntentPick(g, filterVal, [])
+                              }}
+                              className="text-[11px] text-slate-400 hover:text-white ml-1 cursor-pointer"
+                            >
+                              清空规格
+                            </button>
                           )}
                         </div>
+                      )}
+
+                      {/* Real-time 0ms Selection Coverage & Tiered Fallback Strategy Bar */}
+                      {selCov ? (
+                        <div
+                          className={cn(
+                            'rounded-lg border px-2.5 py-2 space-y-2 transition-colors',
+                            selCov.missingEps.length === 0 && selCov.fallbackCount === 0
+                              ? 'border-emerald-400/30 bg-emerald-500/[0.08]'
+                              : selCov.missingEps.length === 0 && selCov.fallbackCount > 0
+                                ? 'border-sky-400/35 bg-sky-500/[0.08]'
+                                : 'border-amber-400/35 bg-amber-500/[0.08]',
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              {selCov.missingEps.length === 0 ? (
+                                <span
+                                  className={cn(
+                                    'font-semibold tnum',
+                                    selCov.fallbackCount > 0 ? 'text-sky-200' : 'text-emerald-200',
+                                  )}
+                                >
+                                  ✓ 已选 {selCov.coveredCount}/{selCov.totalWant} 集齐全
+                                </span>
+                              ) : (
+                                <span className="font-semibold text-amber-200 tnum">
+                                  ⚠ 已选 {selCov.coveredCount}/{selCov.totalWant} 集
+                                </span>
+                              )}
+                              {activeFacetLabel && (
+                                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
+                                  {activeFacetLabel}
+                                </span>
+                              )}
+                              {selCov.fallbackCount > 0 && (
+                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-200 tnum">
+                                  含 {selCov.fallbackCount} 集降级补齐
+                                </span>
+                              )}
+                              {selCov.totalBytes > 0 && (
+                                <span className="text-slate-400 tnum">· {fmtBytes(selCov.totalBytes)}</span>
+                              )}
+                              {selCov.missingEps.length > 0 && (
+                                <span className="text-amber-300/95 tnum">
+                                  · 缺{' '}
+                                  <button
+                                    type="button"
+                                    onClick={() => updateGroupFilter(g, String(selCov.missingEps[0]))}
+                                    className="underline decoration-dotted hover:text-amber-100 cursor-pointer"
+                                    title="点击快速定位首个缺失集"
+                                  >
+                                    {selCov.missingText}
+                                  </button>
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {selCov.missingEps.length > 0 && selCov.availableMissingCount > 0 && (
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() => handleGroupFallbackFill(g)}
+                                  className="h-6 border border-sky-400/45 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
+                                >
+                                  <Sparkles className="h-3 w-3 text-sky-300" />
+                                  放宽规格补齐缺失的 {selCov.availableMissingCount} 集
+                                </Button>
+                              )}
+                              {selCov.fallbackCount > 0 && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => handleClearGroupFallback(g)}
+                                  className="h-6 text-[11px] text-sky-300 hover:text-white"
+                                >
+                                  仅保留{activeFacetLabel ? ` ${activeFacetLabel}` : '主规格'}
+                                </Button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setGroupGridOpen((p) => ({ ...p, [g.key]: !p[g.key] }))}
+                                className="inline-flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white cursor-pointer"
+                              >
+                                集号格 {isGridOpen ? '▴' : '▾'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Collapsible 4-State Episode Coverage Grid */}
+                          {isGridOpen && searchIntent.wantRng && (
+                            <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                              <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto pr-1">
+                                {Array.from(
+                                  { length: searchIntent.wantRng[1] - searchIntent.wantRng[0] + 1 },
+                                  (_, i) => searchIntent.wantRng![0] + i,
+                                ).map((ep) => {
+                                  const st = selCov.epStates.get(ep) || 'none'
+                                  const clickable = st !== 'none'
+                                  return (
+                                    <button
+                                      key={ep}
+                                      type="button"
+                                      disabled={!clickable}
+                                      onClick={() => clickable && updateGroupFilter(g, String(ep))}
+                                      title={
+                                        st === 'primary'
+                                          ? `第 ${ep} 集：已勾选（主规格），点击定位`
+                                          : st === 'fallback'
+                                            ? `第 ${ep} 集：已勾选（降级补齐），点击定位`
+                                            : st === 'available'
+                                              ? `第 ${ep} 集：未勾选但组内有源，点击定位`
+                                              : `第 ${ep} 集：当前组内无源`
+                                      }
+                                      className={cn(
+                                        'tnum rounded px-1.5 py-0.5 text-[10.5px] font-medium border transition-colors',
+                                        st === 'primary'
+                                          ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35 cursor-pointer'
+                                          : st === 'fallback'
+                                            ? 'border-sky-400/50 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35 cursor-pointer'
+                                            : st === 'available'
+                                              ? 'border-amber-400/50 border-dashed bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
+                                              : 'border-white/[0.05] bg-white/[0.02] text-slate-600 cursor-default',
+                                      )}
+                                    >
+                                      {ep}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-400">
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="h-2 w-2 rounded-sm bg-emerald-400/80" /> 已选主规格
+                                </span>
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="h-2 w-2 rounded-sm bg-sky-400/80" /> 已选降级补齐
+                                </span>
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="h-2 w-2 rounded-sm border border-amber-400/70 bg-amber-500/30" /> 未选有源（点击定位）
+                                </span>
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="h-2 w-2 rounded-sm bg-slate-700" /> 无源
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        hasIntent &&
+                        autoHint &&
+                        autoHint.count > 0 && (
+                          <div className="border-t border-white/[0.05] pt-1.5 text-[11px] text-emerald-300/90 tnum">
+                            已按意图自动勾选 {autoHint.count} 条
+                            {autoHint.coveredEps > 0 ? `（覆盖 ${autoHint.coveredEps} 集` : ''}
+                            {autoHint.dupSkipped > 0
+                              ? `${autoHint.coveredEps > 0 ? '，' : '（'}同集去重跳过 ${autoHint.dupSkipped} 个其他版本`
+                              : ''}
+                            {autoHint.coveredEps > 0 || autoHint.dupSkipped > 0 ? '）' : ''}
+                          </div>
+                        )
                       )}
                     </div>
 
@@ -1307,10 +1820,17 @@ export function SearchPage() {
                     <div className="space-y-2">
                       {groupRows.length === 0 ? (
                         <p className="py-4 text-center text-xs text-slate-500">
-                          本组内没有匹配「{filterVal}」的资源
+                          本组内没有匹配当前筛选条件的资源
                         </p>
                       ) : (
-                        groupRows.map((r, ri) => renderRowCard(r, ri, { checkbox: true, hidePoster: true }))
+                        groupRows.map((r, ri) =>
+                          renderRowCard(r, ri, {
+                            checkbox: true,
+                            hidePoster: true,
+                            groupMeta: repMeta,
+                            fallbackLabel: fbMap[r.url],
+                          }),
+                        )
                       )}
                     </div>
                   </div>
@@ -1363,6 +1883,36 @@ export function SearchPage() {
 
       {/* TMDB Detail Modal */}
       <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
+      <JavDetailModal code={javDetailCode} onClose={() => setJavDetailCode(null)} />
+
+      {/* Batch Multi-Select Download Bar */}
+      {batchMode && visibleRows.length > 0 && (
+        <BatchActionBar
+          selectedCount={selectedBatchRows.length}
+          totalCount={visibleRows.length}
+          onSelectAll={() => {
+            const next: Record<string, boolean> = {}
+            for (const r of visibleRows) next[r.url] = true
+            setCheckedUrls(next)
+          }}
+          onClear={() => setCheckedUrls({})}
+          onExit={() => {
+            setBatchMode(false)
+            setCheckedUrls({})
+          }}
+        >
+          <Button
+            size="xs"
+            disabled={selectedBatchRows.length === 0}
+            onClick={() => {
+              setSaveRows(selectedBatchRows)
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            批量下载 ({selectedBatchRows.length})
+          </Button>
+        </BatchActionBar>
+      )}
     </div>
   )
 }

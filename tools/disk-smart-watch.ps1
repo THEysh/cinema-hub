@@ -28,6 +28,26 @@ if (Test-Path $OutPath) {
     } catch {}
 }
 
+# Load "handled" baseline (user marks known bad sectors as handled after chkdsk /r).
+# Stored in state/smart_ack.json next to smart_health.json.
+$ack = @{}
+$AckPath = Join-Path $outDir "smart_ack.json"
+if (Test-Path $AckPath) {
+    try {
+        $ackObj = Get-Content -Raw -Path $AckPath -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $ackObj.PSObject.Properties) {
+            $u = 0
+            $v = $p.Value
+            if ($v -is [PSCustomObject] -and $null -ne $v.acked_unc) {
+                $u = [int64]$v.acked_unc
+            } elseif ($null -ne $v) {
+                $u = [int64]$v
+            }
+            $ack[$p.Name] = $u
+        }
+    } catch {}
+}
+
 # Map DiskNumber -> drive letters (e.g. "2" -> "H:")
 $drvMap = @{}
 Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object {
@@ -65,13 +85,21 @@ Get-PhysicalDisk | Sort-Object { [int]$_.DeviceId } | ForEach-Object {
     $drv = if ($drvMap.ContainsKey($devId)) { $drvMap[$devId] } else { "" }
 
     $lvl = "ok"
-    # Critical thresholds: HDD/USB >= 60C, NVMe >= 75C, growing uncorrected errors, or unhealthy status
+    # Critical thresholds: HDD/USB >= 60C, NVMe >= 75C, or unhealthy status.
+    # Read errors use the handled baseline (smart_ack.json), not the cumulative counter:
+    #   unc > baseline -> alert (new bad sectors); unc > 0 -> handled (known/marked).
     $critTemp = if ($bus -eq "NVMe") { 75 } else { 60 }
     $warnTemp = if ($bus -eq "NVMe") { 68 } else { 55 }
-    if (($null -ne $temp -and $temp -ge $critTemp) -or ($delta -gt 0) -or ($health -ne "Healthy")) {
+    $base = 0
+    if ($ack.ContainsKey($devId)) { $base = [int64]$ack[$devId] }
+    if (($null -ne $temp -and $temp -ge $critTemp) -or ($health -ne "Healthy")) {
         $lvl = "crit"
-    } elseif (($null -ne $temp -and $temp -ge $warnTemp) -or ($rUnc -gt 0)) {
+    } elseif ($rUnc -gt $base) {
+        $lvl = "alert"
+    } elseif ($null -ne $temp -and $temp -ge $warnTemp) {
         $lvl = "warn"
+    } elseif ($rUnc -gt 0) {
+        $lvl = "handled"
     }
 
     $rows += [ordered]@{

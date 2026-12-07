@@ -95,6 +95,9 @@ DEFAULTS = {
     #   自动暂停未下完刷流任务并拦截补种，防白刷不计上传/共享 IP 风控；恢复直连自动继续。
     "proxy_guard": True,
     "expect_loc": "CN",        # 期望直连国家码（海外原生用户可将 proxy_guard 设为 False）
+    # ★ 刷流上传优先调度：队列置顶 + 上行高峰期自动让路（平时全员不限速，拥堵时保障刷流种吃满上行）
+    "upload_prio_enabled": True,
+    "upload_cap_mbps": 0,      # 家宽上行参考值（Mbps）；0 = 按历史实测峰值自动估算（下限 30 Mbps）
 }
 
 _lock = threading.RLock()   # RLock：读侧也要加锁（见 _disk_state），
@@ -309,10 +312,6 @@ def _disk_state(progress=None):
         free = _free_bytes(root)
         if free <= 0:
             continue
-        quota = int(free * float(_cfg["quota_ratio"]))
-        cap = int(float(_cfg["quota_cap_gb"]) * 1024 ** 3)
-        if cap > 0:
-            quota = min(quota, cap)
         used = 0
         # ★ 加锁拍快照：/api/brush/status 每 5 秒从 HTTP 线程调到这里，而
         #   刷流线程同时在 add/clean 里增删 items —— 直接迭代实时 dict 会抛
@@ -331,6 +330,12 @@ def _disk_state(progress=None):
                 # 没有 qB 信息（种子已不在）时按满额算，宁可少加也不要把盘塞死
                 if p is None or p > 0:
                     used += int(it.get("size") or 0)
+        # ★ 基准空间必须把刷流自身已占用的 used 加回（free + used），
+        #   否则刷流越下越大、free 越小、quota 反而跟着缩水，刚下完就被立刻自删。
+        quota = int((free + used) * float(_cfg["quota_ratio"]))
+        cap = int(float(_cfg["quota_cap_gb"]) * 1024 ** 3)
+        if cap > 0:
+            quota = min(quota, cap)
         out.append({"id": d["id"], "root": d["root"], "dir": root,
                     "free": free, "quota": quota, "used": used})
     return out
@@ -488,6 +493,94 @@ def _est_speed_mbps():
     return max(3.0, best)
 
 
+_BRUSH_MT_CATS = {
+    "401": ("movies", "电影", "movie"),
+    "419": ("movies", "电影", "movie"),
+    "420": ("movies", "电影", "movie"),
+    "421": ("movies", "电影", "movie"),
+    "439": ("movies", "电影", "movie"),
+    "402": ("tv", "剧集", "tv"),
+    "403": ("tv", "综艺", "tv"),
+    "435": ("tv", "剧集", "tv"),
+    "438": ("tv", "剧集", "tv"),
+    "404": ("tv", "纪录片", "tv"),
+    "405": ("tv", "动漫", "anime"),
+    "406": ("music", "音乐", "music"),
+    "434": ("music", "无损音乐", "music"),
+    "410": ("books", "电子书", "other"),
+}
+_BRUSH_ADULT_SUBLABELS = {
+    "410": "有码", "424": "有码", "431": "有码", "437": "有码",
+    "429": "无码", "430": "无码", "432": "无码", "426": "无码",
+    "436": "0Day", "425": "写真影集", "433": "写真图集",
+    "411": "H-游戏", "412": "H-动漫", "413": "H-漫画", "440": "Gay",
+}
+_BRUSH_STD_RES = {"1": "1080p", "2": "1080p", "3": "720p", "5": "sd", "6": "2160p"}
+_BRUSH_ZH_RE = re.compile(
+    r"简繁|繁简|双语|雙語|中字|中文字幕|国语中字|中英字幕|简中|繁中|简体|繁体|簡體|繁體"
+    r"|(?<![0-9A-Za-z])(?:CHS|CHT|GB|BIG5|SC|TC)(?![0-9A-Za-z])",
+    re.I,
+)
+_BRUSH_2160_RE = re.compile(r"(?<![0-9A-Za-z])(?:2160p|4K|UHD)(?![0-9A-Za-z])", re.I)
+_BRUSH_1080_RE = re.compile(r"(?<![0-9A-Za-z])(?:1080[pi]|FHD)(?![0-9A-Za-z])", re.I)
+_BRUSH_720_RE = re.compile(r"(?<![0-9A-Za-z])720p(?![0-9A-Za-z])", re.I)
+
+
+def _row_meta_tags(row):
+    """从馒头原始行零成本提取分类、成人有码/无码、中字、官方标签与分辨率（供淘片展示）。"""
+    mode = str(row.get("_mode") or "normal").lower()
+    adult = (mode == "adult")
+    cid = str(row.get("category") or "")
+    name = str(row.get("name") or "").strip()
+    small = str(row.get("smallDescr") or row.get("small_descr") or "").strip()
+    if adult:
+        cat_key, cat_label, kind = "adult", "成人", "adult"
+        adult_tag = _BRUSH_ADULT_SUBLABELS.get(cid, "")
+        try:
+            leaf = organizer.classify_adult_leaf(name, adult_tag or cat_label)
+            cat_path = f"adult/{leaf}" if leaf else "adult"
+        except Exception:      # noqa: BLE001
+            cat_path = "adult"
+    else:
+        cat_key, cat_label, kind = _BRUSH_MT_CATS.get(cid, ("other", "其他", "other"))
+        adult_tag = ""
+        cat_path = cat_key
+
+    labs = [str(x).strip() for x in (row.get("labelsNew") or []) if str(x).strip()]
+    sub_official = ("中字" in labs or "中文字幕" in labs or bool(row.get("hasChineseSubtitle")))
+    sub_kw = bool(_BRUSH_ZH_RE.search(f"{name} {small}"))
+    if sub_official:
+        sub_zh, sub_label = "zh", "中字（站内标）"
+    elif sub_kw:
+        sub_zh, sub_label = "zh", "中字"
+    else:
+        sub_zh, sub_label = "", ""
+    extra_labels = [lb for lb in labs if lb not in ("中字", "中文字幕")]
+
+    std = str(row.get("standard") or "").strip()
+    res = _BRUSH_STD_RES.get(std, "")
+    if not res:
+        comb = f"{name} {small}"
+        if _BRUSH_2160_RE.search(comb):
+            res = "2160p"
+        elif _BRUSH_1080_RE.search(comb):
+            res = "1080p"
+        elif _BRUSH_720_RE.search(comb):
+            res = "720p"
+
+    return {
+        "cat_key": cat_key,
+        "cat_label": cat_label,
+        "cat_path": cat_path,
+        "kind": kind,
+        "adult_tag": adult_tag,
+        "sub_zh": sub_zh,
+        "sub_label": sub_label,
+        "labels": extra_labels,
+        "res": res,
+    }
+
+
 def _score(row, now):
     """返回 (score, 归一化后的字段)；不合格返回 None。
 
@@ -565,6 +658,7 @@ def _score(row, now):
         "strict": True,
         "why": ("首发窗口" if age_h < 2 and seeders < 10 else
                 "供需失衡" if supply > 1.5 else "常规"),
+        **_row_meta_tags(row),
     }
 
 
@@ -611,6 +705,7 @@ def _score_relaxed(row, now):
         "score": round(fresh * supply * multi, 2),
         "strict": False,
         "why": ("2×免费" if "2X" in discount else "免费影视"),
+        **_row_meta_tags(row),
     }
 
 
@@ -708,7 +803,14 @@ def _fetch_mode(mode, ttl):
         _MODE_ERR.pop(mode, None)
         return hit["rows"]
     try:
-        rows = _search(mode, 1, 100) or []
+        try:
+            rows = _search(mode, 1, 200) or []
+        except Exception as exc_sz:
+            # 站方若收紧 pageSize=200（参数错误），自动降回 100
+            if any(h in str(exc_sz) for h in ("參數", "参数", "param")):
+                rows = _search(mode, 1, 100) or []
+            else:
+                raise
     except Exception as exc:      # noqa: BLE001
         # ★ 同一句错误不重复写：文案里刻意不带剩余秒数（带的话每轮都变），
         #   前端 90 秒拉一次也不会看到字在跳。
@@ -721,9 +823,67 @@ def _fetch_mode(mode, ttl):
         # 失败时保留上一轮的行：限流期间页面仍有东西可看，
         # 而不是突然变成「没有符合策略的免费种」（那是误报）。
         return (hit or {}).get("rows") or []
-    _MODE_CACHE[mode] = {"ts": now, "rows": rows}
+    _MODE_CACHE[mode] = {"ts": now, "rows": rows, "pages": 1}
     _MODE_ERR.pop(mode, None)
     return rows
+
+
+def pages_loaded():
+    """各分区当前已加载的页数，供前端显示「已加载 N 页 / 加载更早一页」。"""
+    return {
+        m: int((_MODE_CACHE.get(m) or {}).get("pages") or (1 if _MODE_CACHE.get(m) else 0))
+        for m in ("normal", "adult")
+    }
+
+
+def candidates_more(mode="normal"):
+    """按需向站方多拉一页更早的免费种（仅用户手动点击「加载更早一页」时触发）。"""
+    if not _search:
+        return {"ok": False, "error": "未配置馒头搜索接口"}
+    m = "adult" if str(mode).lower() == "adult" else "normal"
+    hit = _MODE_CACHE.get(m) or {"ts": 0.0, "rows": [], "pages": 0}
+    cur_pages = int(hit.get("pages") or (1 if hit.get("rows") else 0))
+    next_page = cur_pages + 1
+    if next_page > 10:
+        return {"ok": False, "error": "最多支持翻看前 10 页免费种，避免触发站方限流"}
+    try:
+        try:
+            more = _search(m, next_page, 200) or []
+        except Exception as exc_sz:
+            if any(h in str(exc_sz) for h in ("參數", "参数", "param")):
+                more = _search(m, next_page, 100) or []
+            else:
+                raise
+    except Exception as exc:      # noqa: BLE001
+        return {"ok": False, "error": _err_text(m, exc)}
+
+    existing = list(hit.get("rows") or [])
+    seen = {str(r.get("id") or "") for r in existing if isinstance(r, dict)}
+    added = 0
+    for r in more:
+        if not isinstance(r, dict):
+            continue
+        tid = str(r.get("id") or "")
+        if tid and tid not in seen:
+            seen.add(tid)
+            existing.append(r)
+            added += 1
+    _MODE_CACHE[m] = {"ts": time.time(), "rows": existing, "pages": next_page}
+    _MODE_ERR.pop(m, None)
+    # 失效聚合打分缓存并重算
+    _LAST_CAND["ts"] = 0.0
+    _LAST_CAND_ALL["ts"] = 0.0
+    rows = candidates(force=True, include_all=True)
+    return {
+        "ok": True,
+        "mode": m,
+        "page": next_page,
+        "added": added,
+        "pages": pages_loaded(),
+        "rows": rows,
+        "count": len(rows),
+        "strict_count": sum(1 for r in rows if r.get("strict", True)),
+    }
 
 
 def _decorate_candidates(rows):
@@ -854,8 +1014,8 @@ def add(tid, by="manual", disk=None, subdir=""):
     if err:
         return False, err
     if subdir:
-        # 子目录只是「在这块盘的刷流区里分个类」，别让它跑出盘外。
-        sub = str(subdir).strip().strip("/")
+        # 子目录只是「在这块盘的刷流区里分个类」，别让它跑出盘外（兼容 Windows 反斜杠）。
+        sub = str(subdir).replace("\\", "/").strip().strip("/")
         if sub and (".." in sub.split("/") or ":" in sub or sub.startswith("~")):
             return False, "子目录不合法：%s" % subdir
         if sub:
@@ -1010,7 +1170,13 @@ def _drop(h, reason, delete_files=True):
     真正要保护影视资源的那道闸是「路径不在 brush 根下」，不是 tag。
     """
     it = _state["items"].get(h) or {}
-    info = _qb_info(h) or {}
+    info = _qb_info(h)
+    if info is None:
+        # qB 短暂不可达或查无实时路径时，绝不能盲信旧 save_path 去 delete_files=True（防误删已移出/已保留资源）
+        if delete_files:
+            _state["error"] = "无法确认 qB 实时路径，跳过删除以防误删"
+            return False
+        info = {}
     save = (info.get("save_path") or it.get("save_path") or "").replace("\\", "/")
     content = (info.get("content_path") or "").replace("\\", "/")
     name = it.get("name") or info.get("name") or h
@@ -1061,9 +1227,9 @@ def drop(h, reason="手动删除"):
         return False, "缺少 hash"
     if h not in _state["items"]:
         return False, "这条不在刷流记录里"
-    if h in _keeps:
-        keep_unmark(h)
     ok = _drop(h, reason)
+    if ok and h in _keeps:
+        keep_unmark(h)
     return (True, "已删除") if ok else (False, "删除失败，见错误栏")
 
 
@@ -1399,7 +1565,9 @@ def _keep_disk_of(h, it, info):
 
 
 def _qb_infos(hashes):
-    """一次问 qB 要多个种子的状态（保留的种已经不在 tag=brush 里，得单独问）。"""
+    """一次问 qB 要多个种子的状态（保留的种已经不在 tag=brush 里，得单独问）。
+    qB 通信异常时返回 None（与「确实不在 qB 的空 dict {}」严格区分）。
+    """
     hs = [h for h in hashes if h]
     if not hs:
         return {}
@@ -1407,9 +1575,9 @@ def _qb_infos(hashes):
         rows = json.loads(_qb.call(
             "/api/v2/torrents/info?hashes=" + "|".join(hs)) or "[]")
     except Exception:            # noqa: BLE001
-        return {}
+        return None
     if not isinstance(rows, list):
-        return {}
+        return None
     return {r["hash"]: r for r in rows if isinstance(r, dict) and r.get("hash")}
 
 
@@ -1586,11 +1754,15 @@ def _keep_tick(alive=None):
     if not _qb or not _keeps:
         return 0
     now = time.time()
-    pending = [h for h, kp in _keeps.items()
-               if kp.get("state") in ("claiming", "downloading", "ingesting")]
+    with _lock:
+        pending = [h for h, kp in list(_keeps.items())
+                   if kp.get("state") in ("claiming", "downloading", "ingesting")]
     if not pending:
         return 0
     infos = _qb_infos(pending)
+    if infos is None:
+        # qB 通信短暂失败：绝不误判为 gone，静默等下一轮
+        return 0
     acted = 0
     for h in pending:
         kp = _keep_get(h)
@@ -2086,20 +2258,30 @@ def clean():
         over = ds["used"] - ds["quota"]
         if over <= 0:
             continue
+        ds_norm = _norm_p(ds["dir"])
         alive_done = []
-        for h, it in _state["items"].items():
+        with _lock:
+            snap_items = list(_state["items"].items())
+        for h, it in snap_items:
             if h in _keeps:
                 continue               # 保留的不参与配额淘汰
-            if (it.get("dir") or "") == ds["dir"]:
+            dr = _norm_p(it.get("dir"))
+            sp = _norm_p(it.get("save_path"))
+            if dr == ds_norm or dr.startswith(ds_norm + "/") or sp == ds_norm or sp.startswith(ds_norm + "/"):
                 info = alive.get(h) or {}
                 if float(info.get("progress") or 0) >= 0.999:
                     alive_done.append((float(info.get("seeding_time") or 0), h))
         for _, h in sorted(alive_done, reverse=True):
             if over <= 0:
                 break
-            it = _state["items"].get(h) or {}
-            over -= int(it.get("size") or 0)
-            acted += _drop(h, "超出磁盘配额")
+            with _lock:
+                if h in _keeps:
+                    continue
+                it = _state["items"].get(h) or {}
+                sz = int(it.get("size") or 0)
+            if _drop(h, "超出磁盘配额"):
+                over -= sz
+                acted += 1
     return acted
 
 
@@ -2291,7 +2473,7 @@ def _auto_fill():
                 % (max(0, room if room is not None else 0) / 1024.0 ** 3,
                    smallest / 1024.0 ** 3)
                 if room is not None else "磁盘配额放不下，而且盘信息读不到")
-            break          # 磁盘不够了，这一轮到此为止
+            continue       # 跳过这个放不下的大种，继续看后面更小的候选
         ok, msg = add(c["tid"], by="auto")
         if ok:
             added += 1
@@ -2299,6 +2481,256 @@ def _auto_fill():
         elif "已经在刷" not in msg:
             _state["error"] = msg
     return added
+
+
+# ----------------------------------------------------------------------------
+# 刷流上传优先调度（队列置顶 + 上行高峰期软让路）
+# ----------------------------------------------------------------------------
+# 设计原则：
+#   1. 平时不拥堵时全员不限速（up_limit = 0），绝不浪费空闲上行。
+#   2. 按上传价值分三梯队：
+#        T1：带 brush 标签的刷流种（2XFREE 优先于 FREE）
+#        T2：高需求非刷流老种（num_incomplete >= 3 且做种/下载比 <= 10）
+#        T3：其余红海/低效老种
+#   3. 队列置顶：把 T1 + T2 高价值种 topPrio 置顶，防被 max_active_uploads 挤出队列。
+#   4. 高峰软让路：仅当「T1 正在上传」且「总上行 >= 上行参考值的 75%」时，对当前正在
+#      占上行的 T3/T2 老种临时设软上限（150~500 KB/s），把约 80% 上行喂给刷流种；
+#      压力回落即自动恢复 0（不限速）。绝不修改用户手动设过限速的种子。
+
+_UP_PRIO = {
+    "throttled": {},       # {hash: limit_bps} 仅记录本调度器临时限速过的种子
+    "peak_bps": 0,         # 历史观察到的最高总上行（B/s），用于 upload_cap_mbps=0 自动估算
+    "low_streak": 0,       # 连续低负载轮次（防抖）
+    "last_top": [],        # 上一次 topPrio 置顶的 hash 列表
+    "mode": "idle",        # "off" | "idle" | "yielding"
+    "summary": "空闲（全员不限速）",
+    "brush_active": 0,     # 当前正在上传的 T1 刷流种数量
+    "throttled_count": 0,  # 当前被临时让路的普通种数量
+    "t1_count": 0,
+    "t2_count": 0,
+    "cap_mbps": 30.0,
+    "updated": 0.0,
+}
+
+
+def _qb_set_up_limit(hashes, limit_bps):
+    if not _qb or not hashes:
+        return False
+    try:
+        _qb.call("/api/v2/torrents/setUploadLimit", {
+            "hashes": "|".join(hashes),
+            "limit": str(int(max(0, limit_bps))),
+        })
+        return True
+    except Exception:              # noqa: BLE001
+        return False
+
+
+def _qb_top_prio(hashes):
+    if not _qb or not hashes:
+        return False
+    try:
+        _qb.call("/api/v2/torrents/topPrio", {"hashes": "|".join(hashes)})
+        return True
+    except Exception:              # noqa: BLE001
+        return False
+
+
+def _upload_prio_restore_all(reason="已恢复全员不限速", mode="idle"):
+    with _lock:
+        old = list(_UP_PRIO["throttled"].keys())
+    if old:
+        _qb_set_up_limit(old, 0)
+    with _lock:
+        _UP_PRIO["throttled"].clear()
+        _UP_PRIO["low_streak"] = 0
+        _UP_PRIO["mode"] = mode
+        _UP_PRIO["throttled_count"] = 0
+        _UP_PRIO["summary"] = reason
+        _UP_PRIO["updated"] = time.time()
+
+
+def _upload_prio_view():
+    with _lock:
+        return {
+            "enabled": bool(_cfg.get("upload_prio_enabled", True)),
+            "mode": _UP_PRIO["mode"],
+            "summary": _UP_PRIO["summary"],
+            "brush_active": _UP_PRIO["brush_active"],
+            "throttled_count": _UP_PRIO["throttled_count"],
+            "t1_count": _UP_PRIO["t1_count"],
+            "t2_count": _UP_PRIO["t2_count"],
+            "cap_mbps": round(float(_UP_PRIO["cap_mbps"]), 1),
+            "updated": _UP_PRIO["updated"],
+        }
+
+
+def _upload_prio_tick():
+    if not _cfg.get("upload_prio_enabled", True):
+        _upload_prio_restore_all("已关闭", mode="off")
+        return
+    if not _qb:
+        return
+    try:
+        raw = _qb.call("/api/v2/torrents/info")
+        torrents = json.loads(raw or "[]")
+    except Exception:              # noqa: BLE001
+        return
+    if not isinstance(torrents, list):
+        return
+
+    now = time.time()
+    total_up = sum(int(t.get("upspeed") or 0) for t in torrents)
+    with _lock:
+        if total_up > _UP_PRIO["peak_bps"]:
+            _UP_PRIO["peak_bps"] = total_up
+        peak_bps = _UP_PRIO["peak_bps"]
+        items_snap = dict(_state.get("items") or {})
+        throttled_map = dict(_UP_PRIO["throttled"])
+        last_top = list(_UP_PRIO["last_top"])
+
+    cfg_cap = int(_cfg.get("upload_cap_mbps") or 0)
+    if cfg_cap > 0:
+        cap_bps = cfg_cap * 125_000
+    else:
+        cap_bps = max(30 * 125_000, peak_bps)
+    cap_mbps = cap_bps / 125_000.0
+
+    t1, t2, t3 = [], [], []
+    alive_hashes = set()
+    for t in torrents:
+        h = str(t.get("hash") or "").lower()
+        if not h:
+            continue
+        alive_hashes.add(h)
+        st = str(t.get("state") or "")
+        if st in _PAUSED_STATES or st in ("error", "missingFiles"):
+            continue
+        tags = {x.strip().lower() for x in str(t.get("tags") or "").split(",") if x.strip()}
+        is_brush = ("brush" in tags) or (h in items_snap)
+        ncomp = int(t.get("num_complete") or 0)
+        ninc = int(t.get("num_incomplete") or 0)
+        up_spd = int(t.get("upspeed") or 0)
+        up_lim = int(t.get("up_limit") or 0)
+        prio = int(t.get("priority") or 0)
+        if is_brush:
+            disc = str((items_snap.get(h) or {}).get("discount") or "").upper()
+            is_2x = 1 if "2X" in disc else 0
+            score = (is_2x, (ninc + 1.0) / (ncomp + 1.0), up_spd)
+            t1.append((score, h, up_spd, up_lim, prio, is_2x))
+        elif ninc >= 3 and (ncomp <= 0 or (ncomp / max(1, ninc)) <= 10.0):
+            score = ((ninc + 1.0) / (ncomp + 1.0), ninc, up_spd)
+            t2.append((score, h, up_spd, up_lim, prio, 0))
+        else:
+            t3.append(((ninc, up_spd), h, up_spd, up_lim, prio, 0))
+
+    # 清理已从 qB 删除的旧记录
+    for h in list(throttled_map.keys()):
+        if h not in alive_hashes:
+            throttled_map.pop(h, None)
+
+    t1.sort(key=lambda x: x[0], reverse=True)
+    t2.sort(key=lambda x: x[0], reverse=True)
+
+    # ① 队列置顶：先置顶 T2 前 12 个，再置顶 T1 前 10 个，使 T1 永远排最前、T2 紧随其后
+    t2_top = [x[1] for x in t2[:12]]
+    t1_top = [x[1] for x in t1[:10]]
+    desired_top = t1_top + t2_top
+    need_prio_fix = any(
+        x[4] > max(25, len(desired_top) + 5)
+        for x in (t1[:10] + t2[:12])
+        if x[4] > 0
+    )
+    if desired_top and (desired_top != last_top or need_prio_fix):
+        if t2_top:
+            _qb_top_prio(t2_top)
+        if t1_top:
+            _qb_top_prio(t1_top)
+        last_top = desired_top
+
+    # ② 高峰期软让路：仅在刷流种活跃上传且总上行 >= 75% 时触发
+    t1_up = sum(x[2] for x in t1)
+    t1_active_cnt = sum(1 for x in t1 if x[2] >= 50_000)
+    t1_2x_busy = any(x[5] and x[2] >= 200_000 for x in t1)
+    t1_busy = (t1_up >= 500_000) or t1_2x_busy
+
+    # 防御：如果 T1 曾被本调度器限速，立刻解除
+    t1_release = [x[1] for x in t1 if x[1] in throttled_map]
+    if t1_release:
+        _qb_set_up_limit(t1_release, 0)
+        for h in t1_release:
+            throttled_map.pop(h, None)
+
+    mode = "idle"
+    summary = "空闲（全员不限速）"
+    low_streak = _UP_PRIO["low_streak"]
+
+    if t1_busy and total_up >= cap_bps * 0.75:
+        low_streak = 0
+        # 优先让 T3 正在占上行的老种让路；若 T3 很少，再补上 T2 里占上行的老种
+        victims = []
+        for pool in (t3, t2):
+            for item in pool:
+                _, h, up_spd, up_lim, _, _ = item
+                # 绝不碰用户手动限速的种子
+                if up_lim > 0 and h not in throttled_map:
+                    continue
+                if up_spd >= 100_000 or h in throttled_map:
+                    victims.append(h)
+        victim_set = set(victims)
+        # 先释放不再需要限速的旧种子
+        to_release = [h for h in list(throttled_map.keys()) if h not in victim_set]
+        if to_release:
+            _qb_set_up_limit(to_release, 0)
+            for h in to_release:
+                throttled_map.pop(h, None)
+        if victims:
+            soft_bps = int(cap_bps * 0.20 / max(1, len(victims)))
+            soft_bps = max(150_000, min(500_000, soft_bps))
+            need_set = [
+                h for h in victims
+                if h not in throttled_map or abs(throttled_map[h] - soft_bps) > soft_bps * 0.25
+            ]
+            if need_set and _qb_set_up_limit(need_set, soft_bps):
+                for h in need_set:
+                    throttled_map[h] = soft_bps
+            mode = "yielding"
+            summary = "高峰让路中：保障 %d 个刷流种，%d 个普通种临时软限速（%d KB/s）" % (
+                max(1, t1_active_cnt), len(throttled_map), soft_bps // 1024
+            )
+        else:
+            mode = "idle"
+            summary = "刷流优先中：%d 个刷流种独占上行（无需限速老种）" % max(1, t1_active_cnt)
+    else:
+        if (not t1_busy) or total_up <= cap_bps * 0.50:
+            low_streak += 1
+            if (not t1_busy) or low_streak >= 2:
+                if throttled_map:
+                    _qb_set_up_limit(list(throttled_map.keys()), 0)
+                    throttled_map.clear()
+                mode = "idle"
+                summary = "空闲（全员不限速）"
+            elif throttled_map:
+                mode = "yielding"
+                summary = "高峰让路保持中（观察回落，%d 个普通种软限速）" % len(throttled_map)
+        elif throttled_map:
+            mode = "yielding"
+            summary = "高峰让路中：保障 %d 个刷流种，%d 个普通种临时软限速" % (
+                max(1, t1_active_cnt), len(throttled_map)
+            )
+
+    with _lock:
+        _UP_PRIO["throttled"] = throttled_map
+        _UP_PRIO["low_streak"] = low_streak
+        _UP_PRIO["last_top"] = last_top
+        _UP_PRIO["mode"] = mode
+        _UP_PRIO["summary"] = summary
+        _UP_PRIO["brush_active"] = t1_active_cnt
+        _UP_PRIO["throttled_count"] = len(throttled_map)
+        _UP_PRIO["t1_count"] = len(t1)
+        _UP_PRIO["t2_count"] = len(t2)
+        _UP_PRIO["cap_mbps"] = cap_mbps
+        _UP_PRIO["updated"] = now
 
 
 def _loop():
@@ -2332,6 +2764,12 @@ def _loop():
                 _keep_tick()
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 保留处理失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+            # 上传优先调度：队列置顶 + 上行高峰期自动为刷流种让路
+            try:
+                _upload_prio_tick()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 上传优先调度失败：{type(exc).__name__}: {exc}",
                       flush=True)
         except Exception as exc:      # noqa: BLE001
             _state["error"] = f"{type(exc).__name__}: {exc}"
@@ -2423,6 +2861,8 @@ def set_config(patch):
                 v = max(2, min(72, v))
             if k == "dead_grace_h":
                 v = max(0, min(24, v))
+            if k == "upload_cap_mbps":
+                v = max(0, min(10000, int(v)))
             if k == "default_disk":
                 # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
                 # 而失败原因藏在「配额不足」里，很难看出是配置写错了。
@@ -2447,6 +2887,11 @@ def set_config(patch):
             _apply_engine_switch()
         except Exception as exc:      # noqa: BLE001
             _state["error"] = f"切换开关失败：{type(exc).__name__}: {exc}"
+    if "upload_prio_enabled" in changed or "upload_cap_mbps" in changed:
+        try:
+            _upload_prio_tick()
+        except Exception as exc:      # noqa: BLE001
+            print(f"[brush] 上传调度配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
     return {"ok": True, "changed": changed, "config": dict(_cfg)}
 
 
@@ -2548,7 +2993,7 @@ def status():
         if (kp.get("hash") or "") not in alive
         and kp.get("state") in ("claiming", "downloading", "ingesting")
     ]
-    keep_qb = _qb_infos(need_keep_qb) if need_keep_qb else {}
+    keep_qb = (_qb_infos(need_keep_qb) or {}) if need_keep_qb else {}
     keep_rows = []
     for kp in keep_list:
         h = kp.get("hash") or ""
@@ -2581,6 +3026,7 @@ def status():
         # frozen = 引擎停机（关开关或代理保护触发）：未下完的种已暂停、clean() 一条都不删。
         "frozen": (not bool(_cfg["enabled"])) or bool(net_info.get("guard_active")),
         "net": net_info,
+        "upload_prio": _upload_prio_view(),
         "paused_count": sum(1 for x in items if x.get("paused")),
         "holds": sum(1 for x in items if x.get("hold")),
         # 保留（下完自动转正入库）：名单 + 各状态计数

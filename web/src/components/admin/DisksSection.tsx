@@ -27,6 +27,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ModalShell } from '@/components/ui/ModalShell'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 export function DisksSection() {
   const qc = useQueryClient()
@@ -35,6 +36,7 @@ export function DisksSection() {
   const [hostPath, setHostPath] = useState('')
   const [label, setLabel] = useState('')
   const [rmId, setRmId] = useState<string | null>(null)
+  const [roConfirmId, setRoConfirmId] = useState<string | null>(null)
   const [rmPurge, setRmPurge] = useState(false)
   const [showDoctor, setShowDoctor] = useState(false)
 
@@ -53,6 +55,17 @@ export function DisksSection() {
   })
 
   const refreshDisks = () => qc.invalidateQueries({ queryKey: ['disks'] })
+  const refreshSmart = () => qc.invalidateQueries({ queryKey: ['smart'] })
+
+  const ackMut = useMutation({
+    mutationFn: (deviceId: string) => api.smartAck(deviceId),
+    onSuccess: (r) => {
+      if (!r.ok) return toast.error(r.error || '标记失败')
+      toast.success('已标记为已处理')
+      refreshSmart()
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
 
   const defMut = useMutation({
     mutationFn: (disk: string) => api.diskDefault(disk),
@@ -135,7 +148,8 @@ export function DisksSection() {
       if (k) smartByDrv[k] = s
     }
   }
-  const smartAlerts = smartDisks.filter((s) => s.level === 'crit' || s.level === 'warn')
+  const smartAlerts = smartDisks.filter((s) => s.level === 'crit' || s.level === 'alert')
+  const smartWarns = smartDisks.filter((s) => s.level === 'warn')
   const writableCnt = disks.filter((d) => d.writable !== false && d.pending_action !== 'remove').length
 
   const openModal = (dk?: DiskItem | { id: string; host_path?: string; label?: string }) => {
@@ -207,8 +221,26 @@ export function DisksSection() {
               <li key={a.device_id}>
                 <b>{a.drive || a.name}</b>：
                 {a.temp != null ? ` 温度 ${a.temp}℃` : ''}
-                {a.read_err_unc > 0 ? ` · 不可纠正读错 ${a.read_err_unc}` : ''}
+                {a.read_err_unc > 0 ? ` · 不可纠正读错 ${a.read_err_unc}${a.err_delta > 0 ? `（新增 ${a.err_delta}）` : ''}` : ''}
                 {a.health !== 'Healthy' ? ` · 状态 ${a.health}` : ''}
+                {a.level === 'alert' ? ` · 处理：停 Docker 和 qB → chkdsk ${a.drive} /r /x（全盘扫+标坏簇+修文件系统结构，4 小时以上）→ 完成后点「标记已处理」` : ''}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* SMART Temp Warn Banner */}
+      {smartWarns.length > 0 && (
+        <div className="rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-100">
+          <div className="flex items-center gap-2 font-semibold text-amber-200">
+            <Thermometer className="h-4 w-4" />
+            宿主机硬盘温度提醒（巡检时间 {smartQ.data?.iso || '—'}）
+          </div>
+          <ul className="mt-2 space-y-1">
+            {smartWarns.map((a) => (
+              <li key={a.device_id}>
+                <b>{a.drive || a.name}</b>：温度 {a.temp}℃
               </li>
             ))}
           </ul>
@@ -342,10 +374,22 @@ export function DisksSection() {
                     </Badge>
                   )}
                   {sm && (
-                    <Badge variant={sm.read_err_unc > 0 ? 'danger' : 'ok'} className="tnum">
+                    <Badge
+                      variant={sm.level === 'crit' || sm.level === 'alert' ? 'danger' : 'ok'}
+                      className="tnum"
+                    >
                       <ShieldCheck className="h-3 w-3" />
-                      {sm.read_err_unc > 0 ? `不可纠正读错 ${sm.read_err_unc}` : 'SMART 0 错误'}
+                      {sm.level === 'crit' || sm.level === 'alert'
+                        ? `不可纠正读错 ${sm.read_err_unc}${sm.err_delta > 0 ? `（+${sm.err_delta}）` : ''}`
+                        : sm.level === 'handled'
+                          ? `已处理 · ${sm.read_err_unc} 坏扇区`
+                          : 'SMART 正常'}
                     </Badge>
+                  )}
+                  {sm && sm.level === 'alert' && (
+                    <Button size="xs" variant="ghost" className="text-red-300" onClick={() => ackMut.mutate(sm.device_id)}>
+                      标记已处理
+                    </Button>
                   )}
                   {sm && sm.power_on_hours > 0 && (
                     <Badge variant="muted" className="tnum">
@@ -379,11 +423,7 @@ export function DisksSection() {
                         <Button
                           size="xs"
                           variant="ghost"
-                          onClick={() => {
-                            if (confirm(`将 ${dk.id.toUpperCase()} 设为只读停写？（新任务不再写入此盘，老片照常播）`)) {
-                              modeMut.mutate({ id: dk.id, mode: 'ro' })
-                            }
-                          }}
+                          onClick={() => setRoConfirmId(dk.id)}
                         >
                           <Lock className="h-3 w-3" />
                           停止写入
@@ -609,6 +649,25 @@ export function DisksSection() {
               </Button>
             </div>
       </ModalShell>
+
+      <ConfirmDialog
+        open={!!roConfirmId}
+        onOpenChange={(o) => {
+          if (!o) setRoConfirmId(null)
+        }}
+        title={`将 ${roConfirmId?.toUpperCase() || ''} 设为只读停写`}
+        description="新下载任务将不再写入此盘，已入库的老片照常播放，随时可恢复写入。"
+        tone="warn"
+        icon={<Lock className="h-5 w-5 text-amber-400" />}
+        confirmLabel="确认停写"
+        pending={modeMut.isPending}
+        onConfirm={() => {
+          if (!roConfirmId) return
+          const id = roConfirmId
+          setRoConfirmId(null)
+          modeMut.mutate({ id, mode: 'ro' })
+        }}
+      />
     </div>
   )
 }

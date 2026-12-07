@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import threading
@@ -195,6 +197,13 @@ def _seed_evidence(
         return ("idle", idle_why,
                 dict(base, seed_state="idle", seed_delta_bytes=0,
                      seed_change_at=change_at))
+    # 大站红海兜底：tracker 正常且做种人数远多于下载人数（≥20 人做种且种/下比 ≥5:1），
+    # 家宽抢不到大盒子的上传属正常现象，归为 idle 而非误报 no_upload（做种异常）。
+    if ncomp >= 20 and ncomp >= ninc * 5:
+        crowd_why = "在做种、tracker 正常（%d 人做种抢 %d 人下载，属正常竞争）" % (ncomp, ninc)
+        return ("idle", crowd_why,
+                dict(base, seed_state="idle", seed_delta_bytes=0,
+                     seed_change_at=change_at))
     silent = now - change_at
     if silent >= noup_hours * 3600:
         return ("no_upload",
@@ -287,6 +296,7 @@ def sync_qb(
         # ★ 迭代 B3：整批写库（一个事务一次提交）。账本库在 9P 上每次 commit
         #   要 25–45ms，34 条逐条提交 = 几十次 fsync，实测占了冷同步 1.5s。
         pending: List[Dict[str, Any]] = []
+        skipped_transient_hashes = set()
         synced = 0
         cache_hit = 0
 
@@ -294,16 +304,25 @@ def sync_qb(
             h = str(t.get("hash") or "").strip().lower()
             if not h:
                 continue
-            # 跳过临时预览种（tag=preview 或落点在 temp_dl/preview），绝不混入正式资源账本
+            # 跳过临时预览种（tag=preview 或落点在 temp_dl/preview）与刷流种（tag=brush 或落点在 /brush），绝不混入正式资源账本
             tags_ = {x.strip().lower() for x in str(t.get("tags") or "").split(",") if x.strip()}
             sp_chk = str(t.get("save_path") or "").replace("\\", "/")
-            if "preview" in tags_ or "/temp_dl/preview/" in sp_chk:
+            sp_chk_l = sp_chk.lower().rstrip("/")
+            if (
+                "preview" in tags_
+                or "brush" in tags_
+                or "/temp_dl/preview/" in sp_chk_l
+                or "/brush/" in sp_chk_l
+                or sp_chk_l.endswith("/brush")
+            ):
+                skipped_transient_hashes.add(h)
                 continue
             live_hashes.add(h)
             name = str(t.get("name") or h)
             sp_qb = str(t.get("save_path") or "").replace("\\", "/").rstrip("/")
             cp_qb = str(t.get("content_path") or "").replace("\\", "/").rstrip("/")
-            in_vault = f"/{fv.VAULT_DIRNAME}/" in sp_qb or sp_qb.endswith(f"/{fv.VAULT_DIRNAME}")
+            # 只有具体落到 .seed_vault/<hash> 子目录才视为做种锚点，绝不把裸的 .seed_vault 根目录记作 vault_path
+            in_vault = _is_safe_vault_subdir(sp_qb)
             save_path = sp_qb if in_vault else (cp_qb or sp_qb)
             total_size = int(t.get("size") or 0)
             qb_state = str(t.get("state") or "")
@@ -347,6 +366,23 @@ def sync_qb(
                     and (str(prev_row.get("seed_state") or "") == "not_seeding"
                          or "文件未下载完整" in str(prev_row.get("pt_check_msg") or ""))):
                 payload.update({"pt_seeding_ok": -1, "seed_state": "unknown", "pt_check_msg": ""})
+            # 若种子刚从下载中过渡到 100% 完成做种态，清掉下载中阶段残留的旧 disk_status="missing" 误报
+            if (
+                prev_row
+                and qb_progress >= 0.9999
+                and qb_state in _QB_SEED_STATES
+                and str(prev_row.get("disk_status") or "") in ("missing", "unknown")
+                and (
+                    float(prev_row.get("qb_progress") or 0.0) < 0.9999
+                    or str(prev_row.get("status") or "") == rl.STATUS_DOWNLOADING
+                )
+            ):
+                payload.update({
+                    "disk_exists": 1,
+                    "disk_status": "ok",
+                    "missing_files": [],
+                    "disk_sig": "",
+                })
             if expected_files:
                 payload["expected_files"] = expected_files
             if torrent_path:
@@ -364,7 +400,7 @@ def sync_qb(
                 if not fn.endswith(".torrent"):
                     continue
                 h = fn[:-8].lower()
-                if h in live_hashes:
+                if h in live_hashes or h in skipped_transient_hashes:
                     continue
                 meta: Dict[str, Any] = {}
                 meta_path = os.path.join(bank_dir, h + ".json")
@@ -395,20 +431,28 @@ def sync_qb(
                 })
                 bank_gone += 1
 
+        if pending:
+            ledger.upsert_many(pending)
+
+        # 用 patch_resource 逐条标记离场种子，避免用 t=0 旧快照覆盖并发更新或复活刚被用户删除的资源；
+        # 若该 hash 属于被过滤的 brush/preview 种子（历史残留），直接从正式账本移除而非误标「不在 qB 中」。
         marked_gone = 0
         for item in existing:
             ih = str(item.get("info_hash") or "").strip().lower()
-            if ih and int(item.get("qb_exists") or 0) == 1 and ih not in live_hashes:
-                row = dict(item)
-                row.update({
-                    "qb_exists": 0, "qb_state": "", "qb_skipped": 0,
-                    "seed_state": "not_seeding", "pt_seeding_ok": 0,
-                    "last_qb_sync_at": now,
-                })
-                pending.append(row)
-                marked_gone += 1
-        if pending:
-            ledger.upsert_many(pending)
+            rid_ = str(item.get("resource_id") or "")
+            if not ih or not rid_:
+                continue
+            if ih in skipped_transient_hashes:
+                ledger.delete_resource(rid_)
+                continue
+            if int(item.get("qb_exists") or 0) == 1 and ih not in live_hashes:
+                if ledger.get_resource(rid_) is not None:
+                    ledger.patch_resource(rid_, {
+                        "qb_exists": 0, "qb_state": "", "qb_skipped": 0,
+                        "seed_state": "not_seeding", "pt_seeding_ok": 0,
+                        "last_qb_sync_at": now,
+                    })
+                    marked_gone += 1
 
         _detail_prune(live_hashes)
         dur_ms = int((time.time() - t0) * 1000)
@@ -549,22 +593,34 @@ def _rec_library_pairs(rec: Dict[str, Any], key: str, organizer_mod: Any = None)
 def _count_copies(pairs: List[Any]) -> Tuple[int, int]:
     """统计一对对路径里「可换链的库内独立副本」个数与字节数。
 
-    判据：不同 inode 且字节大小相同。大小不同的文件本来就是不同内容（换链去重
-    也会出于安全原因跳过它），绝不能算进 copy_files，否则会永远挂着一颗点不掉的
-    「换链去重 (1)」死按钮。
+    判据：按目标库文件 `to` 去重统计 —— 只要 `to` 已经与任意一个对应源 `dl` 共享
+    inode，就说明 `to` 本身已硬链、不再占额外空间（避免同一个种子内含两份重名文件
+    映射到同一个 `to` 时互相顶替、永远挂着点不掉的「换链去重 (N)」死按钮）。
     """
+    by_to: Dict[str, List[str]] = {}
+    for to, dl in pairs:
+        if to and dl:
+            by_to.setdefault(to, []).append(dl)
     n = 0
     b = 0
-    for to, dl in pairs:
+    for to, dls in by_to.items():
         try:
             st_to = os.stat(to)
         except OSError:
             continue
-        try:
-            st_dl = os.stat(dl)
-        except OSError:
-            continue
-        if (st_to.st_dev, st_to.st_ino) != (st_dl.st_dev, st_dl.st_ino) and st_to.st_size == st_dl.st_size:
+        linked = False
+        has_same_size = False
+        for dl in dls:
+            try:
+                st_dl = os.stat(dl)
+            except OSError:
+                continue
+            if (st_to.st_dev, st_to.st_ino) == (st_dl.st_dev, st_dl.st_ino):
+                linked = True
+                break
+            if st_to.st_size == st_dl.st_size:
+                has_same_size = True
+        if not linked and has_same_size:
             n += 1
             b += st_to.st_size
     return n, b
@@ -598,7 +654,70 @@ def _same_content_sampled(a: str, b: str, size: int = 0, chunk: int = 65536) -> 
     return True, ""
 
 
-def scan_copies(ledger: rl.ResourceLedger, organizer_mod: Any = None) -> Dict[str, Any]:
+def _is_safe_vault_subdir(vp: str) -> bool:
+    """严格判断 vp 是否为 .seed_vault/<hash> 具体子目录，绝不允许匹配到裸 .seed_vault 根目录。"""
+    p = str(vp or "").replace("\\", "/").rstrip("/")
+    if not p:
+        return False
+    parent = os.path.dirname(p)
+    base = os.path.basename(p)
+    return os.path.basename(parent) == fv.VAULT_DIRNAME and len(base) >= 8 and base not in (".", "..")
+
+
+def _compute_resource_dir_sig(sp: str, r_tracks: List[Dict[str, Any]]) -> str:
+    """类 Git 目录/单文件 mtime 差分指纹：仅 stat 资源涉及的关键目录（单文件则同时 stat 文件自身），
+    任一文件增删/改名/移走或截断都会改变指纹，从而精准触发细粒度重核。
+    """
+    targets = []
+    seen = set()
+
+    def _add(p: str, keep_file: bool = False):
+        if not p:
+            return
+        if keep_file and os.path.isfile(p):
+            if p not in seen:
+                seen.add(p)
+                targets.append(p)
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        if d and d not in seen:
+            seen.add(d)
+            targets.append(d)
+
+    if sp:
+        _add(sp, keep_file=True)
+        # 未建立 track 的多级目录资源：补扫一层子目录，防止 Season 01/BDMV 内变动被父目录 mtime 掩盖
+        if not r_tracks and os.path.isdir(sp):
+            try:
+                with os.scandir(sp) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            _add(entry.path)
+                            if len(targets) >= 64:
+                                break
+            except OSError:
+                pass
+    for t in (r_tracks or []):
+        _add(str(t.get("vault_path") or ""))
+        _add(str(t.get("media_path") or ""))
+        if len(targets) >= 128:
+            break
+    if not targets:
+        return ""
+    parts = []
+    for d in sorted(targets):
+        try:
+            st = os.stat(d)
+            parts.append(f"{d}|{st.st_mtime_ns}|{st.st_size}")
+        except OSError:
+            parts.append(f"{d}|MISSING")
+    return hashlib.md5("\n".join(parts).encode("utf-8", "replace")).hexdigest()
+
+
+def scan_copies(
+    ledger: rl.ResourceLedger,
+    organizer_mod: Any = None,
+    skip_rids: Optional[set] = None,
+) -> Dict[str, Any]:
     """L2b：统计每条资源「媒体库里的文件是不是独立副本」（与下载区不同 inode）。
 
     只读磁盘、只写账本的三列，不动任何文件。为什么值得单独一层：媒体库本该是指向
@@ -629,29 +748,43 @@ def scan_copies(ledger: rl.ResourceLedger, organizer_mod: Any = None) -> Dict[st
     bytes_ = 0
     touched = set()
     per: List[Dict[str, Any]] = []
-    # 优先用 file_vault 的 (media_path, vault_path) 直接比对 inode（彻底脱离老 /downloads 路径依赖）
+    # 优先用 file_vault 的 (media_path, vault_path) 直接比对 inode（并发提速 + 差分跳过干净项）
     all_tracks = ledger.get_all_file_tracks()
+    skip_set = skip_rids or set()
+    v_jobs = []
     for it in items:
         rid = it["resource_id"]
+        if rid in skip_set and int(it.get("copy_files") or 0) == 0:
+            touched.add(rid)
+            continue
         tracks = all_tracks.get(rid) or []
         v_pairs = [
             (str(t["media_path"]), str(t["vault_path"]))
             for t in tracks
             if t.get("media_path") and t.get("vault_path") and t.get("state") in ("ok", "moved")
         ]
-        if not v_pairs:
-            continue
-        n_copy, b_copy = _count_copies(v_pairs)
-        files_checked += len(v_pairs)
-        copies += n_copy
-        bytes_ += b_copy
-        touched.add(rid)
-        ledger.patch_resource(rid, {
-            "copy_files": n_copy, "copy_bytes": b_copy, "copy_checked_at": now,
-        })
-        if n_copy:
-            per.append({"name": it.get("display_name") or it.get("name") or rid,
-                        "copy_files": n_copy, "copy_bytes": b_copy, "files": len(v_pairs)})
+        if v_pairs:
+            v_jobs.append((it, v_pairs))
+
+    def _run_count(job):
+        _it, _vp = job
+        nc, bc = _count_copies(_vp)
+        return _it, len(_vp), nc, bc
+
+    if v_jobs:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for it, n_vp, n_copy, b_copy in pool.map(_run_count, v_jobs):
+                rid = it["resource_id"]
+                files_checked += n_vp
+                copies += n_copy
+                bytes_ += b_copy
+                touched.add(rid)
+                ledger.patch_resource(rid, {
+                    "copy_files": n_copy, "copy_bytes": b_copy, "copy_checked_at": now,
+                })
+                if n_copy:
+                    per.append({"name": it.get("display_name") or it.get("name") or rid,
+                                "copy_files": n_copy, "copy_bytes": b_copy, "files": n_vp})
 
     for key, rec in entries:
         if not isinstance(rec, dict):
@@ -725,13 +858,19 @@ def scan_disk(
         items = ledger.list_resources(status="all", include_ignored=True).get("items") or []
         all_tracks = ledger.get_all_file_tracks()
         checked = 0
+        skipped_clean = 0
+        cleaned_temp = 0
         missing_cnt = 0
+        skip_copy_rids = set()
 
-        for item in items:
+        def _inspect_one(item):
             rid = item["resource_id"]
             sp = str(item.get("vault_path") or item.get("save_path") or "")
+            # 自动清理 temp_dl 孤儿记录（不在 qB 且仅指向临时下载目录）
+            if not int(item.get("qb_exists") or 0) and "/temp_dl/" in sp.replace("\\", "/").lower():
+                return ("delete_temp", rid, None, None)
+
             extra_fix: Dict[str, Any] = {}
-            # 纠偏历史脏行：若早期曾误把完整路径写进了 name，自动复原为规范绝对路径
             if sp and not os.path.isabs(sp):
                 nm = str(item.get("name") or "")
                 if os.path.isabs(nm):
@@ -739,10 +878,24 @@ def scan_disk(
                     extra_fix["save_path"] = sp
                     extra_fix["name"] = os.path.basename(sp.rstrip("/"))
 
-            exp = item.get("expected_files") or []
-            # Mode A：已被用户「忽略」或已由 Mode A 标记为主动删除的文件，不再重复算成「磁盘缺失」
-            # （主动删除的会由 deleted_count > 0 走更精准的 partial_deleted 提示；忽略的直接归于正常）
             r_tracks = all_tracks.get(rid) or []
+            cur_sig = _compute_resource_dir_sig(sp, r_tracks)
+            prev_sig = str(item.get("disk_sig") or "")
+            is_stable_status = item.get("status") not in (rl.STATUS_DOWNLOADING, rl.STATUS_CHECKING)
+            # 类 Git 差分快路径：非下载/校验中、无待去重副本且目录 mtime 指纹完全一致 → 秒过
+            # （只要目录内有任何增删改或移动，目录 mtime_ns 必然变化，cur_sig 即失效并自动重扫）
+            if (
+                cur_sig
+                and prev_sig
+                and cur_sig == prev_sig
+                and is_stable_status
+                and item.get("disk_status") in ("ok", "partial")
+                and int(item.get("copy_files") or 0) == 0
+                and not extra_fix
+            ):
+                return ("skip", rid, str(item.get("disk_status") or "ok"), None)
+
+            exp = item.get("expected_files") or []
             skip_rels = {
                 rl.normalize_path(t["orig_rel"]).lstrip("/")
                 for t in r_tracks
@@ -757,28 +910,42 @@ def scan_disk(
                 "disk_file_count": file_count,
                 "missing_files": missing,
                 "disk_status": disk_status,
+                "disk_sig": cur_sig if (is_stable_status and disk_status in ("ok", "partial")) else "",
                 "last_disk_scan_at": now,
             }
             patch_data.update(extra_fix)
-            ledger.patch_resource(rid, patch_data)
-            checked += 1
-            if disk_status in ("missing", "partial", "corrupt"):
-                missing_cnt += 1
+            return ("patch", rid, disk_status, patch_data)
 
-        # ★ 单一数据源（方案 A）：resources.db 彻底切断对 organized.json 的反向回灌。
-        #   新种子由 sync_qb 纳管；手动上传的纯本地媒体由 ledger_events.on_organize 单向入账；
-        #   核对磁盘绝不再从 organized.json 逆向制造或复活僵尸记录。
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for kind_res, rid, aux, payload_d in pool.map(_inspect_one, items):
+                if kind_res == "delete_temp":
+                    ledger.delete_resource(rid)
+                    cleaned_temp += 1
+                elif kind_res == "skip":
+                    skipped_clean += 1
+                    skip_copy_rids.add(rid)
+                    if aux in ("missing", "partial", "corrupt"):
+                        missing_cnt += 1
+                else:
+                    ledger.patch_resource(rid, payload_d)
+                    checked += 1
+                    if aux in ("missing", "partial", "corrupt"):
+                        missing_cnt += 1
+
         added_local = 0
 
-        # 顺带把「库内独立副本」也统计一遍：这一层本来就要逐条 stat 文件，
-        # 多这一趟不会让人等更久（9p 上 5330 个文件约 20 秒），但能让多占盘
-        # 的库内副本在界面上现形。失败不影响 L2 主结果。
         try:
-            _copies = scan_copies(ledger, organizer_mod=organizer_mod)
+            _copies = scan_copies(ledger, organizer_mod=organizer_mod, skip_rids=skip_copy_rids)
         except Exception as _exc:      # noqa: BLE001
             _copies = {"ok": False, "error": f"{type(_exc).__name__}: {_exc}"}
         dur_ms = int((time.time() - t0) * 1000)
-        summary = {"checked": checked, "missing": missing_cnt, "added_local": added_local}
+        summary = {
+            "checked": checked,
+            "skipped_clean": skipped_clean,
+            "cleaned_temp": cleaned_temp,
+            "missing": missing_cnt,
+            "added_local": added_local,
+        }
         if vault_summary:
             summary["vault"] = vault_summary
         if _copies.get("ok"):
@@ -1056,21 +1223,44 @@ def resource_act(
         freed = 0
         skipped: List[str] = []
         updated_tracks: List[Dict[str, Any]] = []
+        # 按目标 `to` 分组：同一个 `to` 最多换链一次，若已与任意源 `dl` 同 inode 则直接跳过，
+        # 防止同种子内含多份重名文件映射到同一个 `to` 时来回互换 inode（乒乓死循环）。
+        by_to: Dict[str, List[str]] = {}
         for to, dl in pairs:
+            if to and dl:
+                by_to.setdefault(to, []).append(dl)
+        for to, dls in by_to.items():
             try:
                 st_to = os.stat(to)
-                st_dl = os.stat(dl)
             except OSError:
                 continue
-            if (st_to.st_dev, st_to.st_ino) == (st_dl.st_dev, st_dl.st_ino):
+            cand_dl = None
+            already_linked = False
+            last_skip = ""
+            for dl in dls:
+                try:
+                    st_dl = os.stat(dl)
+                except OSError:
+                    continue
+                if (st_to.st_dev, st_to.st_ino) == (st_dl.st_dev, st_dl.st_ino):
+                    already_linked = True
+                    break
+                if st_to.st_size != st_dl.st_size:
+                    last_skip = f"{os.path.basename(to)}：大小不同"
+                    continue
+                same, why = _same_content_sampled(to, dl, st_dl.st_size)
+                if not same:
+                    last_skip = f"{os.path.basename(to)}：{why}"
+                    continue
+                cand_dl = (dl, st_dl)
+                break
+            if already_linked:
                 continue
-            if st_to.st_size != st_dl.st_size:
-                skipped.append(f"{os.path.basename(to)}：大小不同")
+            if cand_dl is None:
+                if last_skip:
+                    skipped.append(last_skip)
                 continue
-            same, why = _same_content_sampled(to, dl, st_dl.st_size)
-            if not same:
-                skipped.append(f"{os.path.basename(to)}：{why}")
-                continue
+            dl, st_dl = cand_dl
             tmp = to + ".relinktmp"
             try:
                 if os.path.exists(tmp):
@@ -1113,6 +1303,8 @@ def resource_act(
         res = fv.restore_files(
             ledger, rid, orig_rels=files_arg, qb_client=qb_client, seedguard_mod=seedguard_mod,
         )
+        if res.get("ok"):
+            ledger.patch_resource(rid, {"disk_sig": ""})
         return (200 if res.get("ok") else 400), res
 
     if op == "ignore_files":
@@ -1121,6 +1313,8 @@ def resource_act(
         res = fv.ignore_files(
             ledger, rid, orig_rels=files_arg, ignored=ign_flag, qb_client=qb_client,
         )
+        if res.get("ok"):
+            ledger.patch_resource(rid, {"disk_sig": ""})
         return (200 if res.get("ok") else 400), res
 
     if op == "migrate_vault":
@@ -1167,29 +1361,77 @@ def resource_act(
                 bank_cleaned = bool(seedguard_mod.bank_drop(h))
             except Exception:
                 pass
-        #   2) 同步清理 organized.json 里对应的死路径/无种残骸（否则下次核对磁盘会复活成「仅剩记录」）
+        # ★ 统一删除清单（与 /api/resources/delete-preview 完全同源：预览展示什么，彻底删除就清理什么）
+        plan = collect_delete_plan(ledger, rid, organizer_mod=organizer_mod) or {}
+        matched_keys = list(plan.get("matched_org_keys") or [])
         org_cleaned = 0
-        if organizer_mod is not None and hasattr(organizer_mod, "_org_items") and hasattr(organizer_mod, "forget_record"):
+        media_deleted = 0
+        if organizer_mod is not None and matched_keys:
             try:
-                sp_norm = rl.normalize_path(str(item.get("save_path") or "")).lower()
-                disk_dead = int(item.get("disk_exists") or 0) == 0
-                to_forget = []
-                for _k, _r in (organizer_mod._org_items() or []):
-                    if not isinstance(_r, dict):
-                        continue
-                    _kn = rl.normalize_path(str(_k or "")).lower()
-                    _rh = str(_r.get("hash") or "").strip().lower()
-                    matched = (sp_norm and _kn == sp_norm) or (h and (delete_qb or not qb_alive) and _rh == h)
-                    if not matched:
-                        continue
-                    # 仅在源路径已不存在、磁盘无文件、或无 hash 的纯本地记录被显式移除时摘除入库记录
-                    if disk_dead or not os.path.exists(str(_k or "")) or not h:
-                        to_forget.append(str(_k))
-                for _k in to_forget:
-                    if organizer_mod.forget_record(_k):
-                        org_cleaned += 1
+                if delete_files and hasattr(organizer_mod, "delete_entries"):
+                    dres = organizer_mod.delete_entries(matched_keys, drop_files=True) or {}
+                    media_deleted = len(dres.get("deleted") or [])
+                    org_cleaned += media_deleted
+                elif hasattr(organizer_mod, "forget_record"):
+                    disk_dead = int(item.get("disk_exists") or 0) == 0
+                    for _k in matched_keys:
+                        if disk_dead or not os.path.exists(str(_k or "")) or not h:
+                            if organizer_mod.forget_record(_k):
+                                org_cleaned += 1
             except Exception:
                 pass
+
+        #   3) delete_files=True 时兜底清理：
+        #      a) Mode A 移动/改名后的媒体库文件（organized.json 里仍是旧路径，delete_entries 删不到）
+        #      b) .trash/vault_deleted/<hash12>/ 残留回收站备份
+        #      c) 严格校验后的 .seed_vault/<hash> 做种锚点（绝不触碰裸 .seed_vault 根目录）
+        #      d) 本地无种/未入库资源的 save_path
+        extra_media_del = 0
+        vault_cleaned = False
+        if delete_files:
+            import shutil as _sh
+            for mf in (plan.get("media_files") or []):
+                mp = str(mf.get("container_path") or "").strip()
+                if mp and os.path.isfile(mp):
+                    try:
+                        os.unlink(mp)
+                        extra_media_del += 1
+                    except OSError:
+                        pass
+            media_deleted += extra_media_del
+            for tp in (plan.get("trash_paths") or []):
+                if tp and ".trash" in tp.replace("\\", "/") and os.path.exists(tp):
+                    try:
+                        if os.path.isdir(tp):
+                            _sh.rmtree(tp, ignore_errors=True)
+                        else:
+                            os.unlink(tp)
+                    except OSError:
+                        pass
+            vp = str(plan.get("vault_path") or "").strip()
+            if vp and _is_safe_vault_subdir(vp) and os.path.exists(vp):
+                try:
+                    if os.path.isdir(vp):
+                        _sh.rmtree(vp, ignore_errors=True)
+                    else:
+                        os.unlink(vp)
+                    vault_cleaned = True
+                except OSError:
+                    pass
+            # 无 qB 种子且无 organized.json 记录的本地资源：安全删除其 save_path（禁止删除盘根/一级目录）
+            sp_local = str(plan.get("save_path") or "").strip()
+            if sp_local and not h and not matched_keys and os.path.exists(sp_local):
+                norm_sp = sp_local.replace("\\", "/").rstrip("/")
+                segs = [s for s in norm_sp.split("/") if s]
+                if len(segs) >= 3:
+                    try:
+                        if os.path.isdir(sp_local):
+                            _sh.rmtree(sp_local, ignore_errors=True)
+                        else:
+                            os.unlink(sp_local)
+                        media_deleted += 1
+                    except OSError:
+                        pass
         ledger.delete_resource(rid)
         if qb_alive and not delete_qb:
             return 200, {
@@ -1197,14 +1439,107 @@ def resource_act(
                 "msg": "已从资源账本移除（该种子仍在 qB 中运行，下次同步 qB 时会自动重新纳管）",
             }
         extras = []
-        if org_cleaned:
+        if delete_qb and h:
+            extras.append("已删 qB 种子")
+        if delete_files:
+            if media_deleted:
+                extras.append(f"清理 {media_deleted} 条媒体库与下载文件")
+            elif delete_qb:
+                extras.append("已删下载文件")
+            if vault_cleaned:
+                extras.append("清理做种锚点")
+        elif org_cleaned:
             extras.append(f"清理 {org_cleaned} 条残留入库记录")
         if bank_cleaned:
-            extras.append("清理种子仓库残留备份")
+            extras.append("清理种子仓库备份")
         suffix = f"（{'、'.join(extras)}）" if extras else ""
-        return 200, {"ok": True, "msg": f"已从资源账本彻底移除{suffix}"}
+        action_txt = "已彻底删除资源与文件" if delete_files else "已从资源账本移除"
+        return 200, {"ok": True, "msg": f"{action_txt}{suffix}"}
 
     return 400, {"ok": False, "error": f"不支持的操作：{op}"}
+
+
+def collect_delete_plan(
+    ledger: rl.ResourceLedger,
+    rid: str,
+    organizer_mod: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """统一汇总资源彻底删除涉及的全部真实路径（供 delete-preview 与 op='delete' 共用，消除预览与实删分叉）。"""
+    item = ledger.get_resource(rid)
+    if not item:
+        return None
+    h = str(item.get("info_hash") or "").strip().lower()
+    tracks = ledger.get_file_tracks(rid) or []
+    save_p = str(item.get("save_path") or "").strip()
+    vault_p = str(item.get("vault_path") or "").strip()
+    if vault_p and not _is_safe_vault_subdir(vault_p):
+        vault_p = ""
+    if save_p and vault_p and save_p.rstrip("/") == vault_p.rstrip("/"):
+        save_p = ""
+
+    media_files: List[Dict[str, Any]] = []
+    seen_mp = set()
+    trash_paths: List[str] = []
+    seen_tp = set()
+
+    def _add_media(mp: str, size_hint: int = 0):
+        mp_s = str(mp or "").strip()
+        if not mp_s:
+            return
+        norm = rl.normalize_path(mp_s).lower()
+        if norm in seen_mp:
+            return
+        seen_mp.add(norm)
+        exists = os.path.exists(mp_s)
+        sz = size_hint
+        if sz <= 0 and exists and os.path.isfile(mp_s):
+            try:
+                sz = os.path.getsize(mp_s)
+            except OSError:
+                sz = 0
+        media_files.append({
+            "container_path": mp_s,
+            "name": os.path.basename(mp_s),
+            "size": int(sz or 0),
+            "exists": exists,
+        })
+
+    for t in tracks:
+        _add_media(str(t.get("media_path") or ""), int(t.get("size") or 0))
+        tp = str(t.get("trash_path") or "").strip()
+        if tp and tp not in seen_tp and os.path.exists(tp):
+            seen_tp.add(tp)
+            trash_paths.append(tp)
+
+    matched_org_keys: List[str] = []
+    if organizer_mod is not None and hasattr(organizer_mod, "_org_items"):
+        try:
+            sp_norm = rl.normalize_path(str(item.get("save_path") or "")).lower()
+            for _k, _r in (organizer_mod._org_items() or []):
+                if not isinstance(_r, dict):
+                    continue
+                _kn = rl.normalize_path(str(_k or "")).lower()
+                _rh = str(_r.get("hash") or "").strip().lower()
+                if (sp_norm and _kn == sp_norm) or (h and _rh == h):
+                    matched_org_keys.append(str(_k))
+                    # 若 organized.json 的下载源 key 与当前 save_path 不同，也纳入展示
+                    if not save_p and _k and not _is_safe_vault_subdir(str(_k)) and os.path.exists(str(_k)):
+                        save_p = str(_k)
+                    for f in (_r.get("files") or []):
+                        if isinstance(f, dict) and f.get("to"):
+                            _add_media(str(f["to"]), int(f.get("size") or 0))
+        except Exception:
+            pass
+
+    media_files.sort(key=lambda x: (not x["exists"], -x["size"], x["name"]))
+    return {
+        "item": item,
+        "save_path": save_p,
+        "vault_path": vault_p,
+        "media_files": media_files,
+        "trash_paths": trash_paths,
+        "matched_org_keys": matched_org_keys,
+    }
 
 
 def migrate_all_to_vault(
@@ -1221,13 +1556,20 @@ def migrate_all_to_vault(
     disk_roots = [d["root"] for d in (organizer_mod.DISKS or []) if isinstance(d, dict) and d.get("root")]
     if not disk_roots:
         return {"ok": False, "error": "未配置任何数据盘"}
+    _skip_states = set(rl.QB_DOWNLOADING_STATES) | {
+        "pausedDL", "stoppedDL", "queuedDL", "checkingDL", "checkingUP",
+        "checkingResumeData", "moving", "allocating", "metaDL", "forcedMetaDL",
+    }
     items = ledger.list_resources(status="all", include_ignored=True).get("items") or []
     targets = [
         it for it in items
         if int(it.get("qb_exists") or 0) == 1
         and str(it.get("info_hash") or "").strip()
         and not str(it.get("vault_path") or "").strip()
-        and str(it.get("qb_state") or "") not in rl.QB_DOWNLOADING_STATES
+        and float(it.get("qb_progress") or 0.0) >= 0.9999
+        and str(it.get("qb_state") or "") not in _skip_states
+        and "/brush/" not in str(it.get("save_path") or "").replace("\\", "/").lower()
+        and not str(it.get("save_path") or "").replace("\\", "/").lower().rstrip("/").endswith("/brush")
     ]
     if not targets:
         return {"ok": True, "migrated": 0, "total": 0, "duration_ms": int((time.time() - t0) * 1000),
