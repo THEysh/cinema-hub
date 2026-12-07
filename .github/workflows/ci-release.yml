@@ -28,8 +28,8 @@ jobs:
 
       - name: Syntax check & Unit tests
         run: |
-          python -m py_compile tools/server.py tools/organizer.py tools/file_vault.py tools/resource_ledger.py tools/resource_sync.py tools/settings_store.py tools/streamerlib/*.py
-          python -m unittest tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py tools/tests/test_stream_split.py tools/tests/test_settings_store.py
+          python -m py_compile tools/server.py tools/organizer.py tools/brush.py tools/subscribe.py tools/file_vault.py tools/resource_ledger.py tools/resource_sync.py tools/settings_store.py tools/streamerlib/*.py
+          python -m unittest tools/tests/test_subscribe.py tools/tests/test_brush_engine.py tools/tests/test_jav_meta.py tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py tools/tests/test_stream_split.py tools/tests/test_settings_store.py
           python tools/tests/test_hls.py
           python tools/tests/test_stream_playopts.py
 
