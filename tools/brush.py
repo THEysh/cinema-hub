@@ -841,6 +841,9 @@ def candidates_more(mode="normal"):
     if not _search:
         return {"ok": False, "error": "未配置馒头搜索接口"}
     m = "adult" if str(mode).lower() == "adult" else "normal"
+    if m not in (_cfg.get("modes") or ["normal"]):
+        lbl = "成人" if m == "adult" else "综合"
+        return {"ok": False, "error": f"当前刷流策略未启用「{lbl}区」，请先在策略中开启后再翻页"}
     hit = _MODE_CACHE.get(m) or {"ts": 0.0, "rows": [], "pages": 0}
     cur_pages = int(hit.get("pages") or (1 if hit.get("rows") else 0))
     next_page = cur_pages + 1

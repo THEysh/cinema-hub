@@ -272,12 +272,14 @@ export function BrushSection() {
     mutationFn: (mode: 'normal' | 'adult') => api.brushCandidatesMore(mode),
     onSuccess: (res) => {
       if (!res.ok) return toast.error(res.error || '加载失败')
-      qc.setQueryData(['brush-candidates'], {
+      qc.setQueryData(['brush-candidates'], (prev: Record<string, unknown> | undefined) => ({
+        ...(prev || {}),
+        ok: true,
         rows: res.rows || [],
         count: res.count ?? 0,
         strict_count: res.strict_count ?? 0,
         pages: res.pages,
-      })
+      }))
       toast.success(
         `已加载${res.mode === 'adult' ? '成人' : '综合'}区第 ${res.page} 页（新增 ${res.added ?? 0} 条免费种）`,
       )

@@ -391,7 +391,14 @@ export function ResourcesSection() {
         setBgProgress(`批量${label} (${i + 1}/${targets.length})：${t.display_name || t.name}`)
         try {
           const p = makePayload(t)
-          const r = await api.resourceAct({ ...p, async: false })
+          const isHeavy = p.op === 'migrate_vault' || (p.op === 'delete' && !!p.delete_files)
+          let r = await api.resourceAct({ ...p, async: isHeavy })
+          const jid = jobIdOf(r.job)
+          if (r.ok && r.async && jid) {
+            r = await waitAsyncJob(jid, (msg) =>
+              setBgProgress(`批量${label} (${i + 1}/${targets.length})：${msg}`),
+            )
+          }
           if (r.ok === false) failCnt++
           else okCnt++
         } catch {

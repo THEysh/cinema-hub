@@ -161,6 +161,9 @@ export function SmartPickPanel({
     setStreaming(false)
   }, [])
 
+  const srcKey = isAllSources ? '__ALL__' : selectedSources.join(',')
+  const epRngKey = appliedEpRng ? `${appliedEpRng[0]}-${appliedEpRng[1]}` : ''
+
   const runSearch = useCallback((epRngOverride?: [number, number] | null, srcOverride?: string[]) => {
     const baseQ = (title || original || '').trim()
     if (!baseQ) return
@@ -227,12 +230,16 @@ export function SmartPickPanel({
     es.onerror = () => {
       if (esRef.current === es) stopStream()
     }
-  }, [title, original, kind, tmdbId, appliedEpRng, selectedSources, availSources.length, stopStream])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [title, original, kind, tmdbId, epRngKey, srcKey, stopStream])
 
+  // Wait for sources list on initial mount so we don't fire a duplicate search when sourcesQ resolves
+  const sourcesReady = !sourcesQ.isLoading
   useEffect(() => {
+    if (!sourcesReady) return
     runSearch()
     return () => stopStream()
-  }, [runSearch, stopStream])
+  }, [sourcesReady, runSearch, stopStream])
 
   const top5 = useMemo(
     () =>
@@ -346,8 +353,8 @@ export function SmartPickPanel({
   }
 
   const applySources = (nextSrcs: string[]) => {
+    // Updating prefs.sources changes srcKey, which triggers the single useEffect search cleanly (no duplicate request)
     updatePrefs({ sources: nextSrcs })
-    runSearch(undefined, nextSrcs)
   }
 
   const toggleSource = (id: string) => {
@@ -398,7 +405,6 @@ export function SmartPickPanel({
     const hi = Math.max(a, b)
     const nextRng: [number, number] = [lo, hi]
     setAppliedEpRng(nextRng)
-    runSearch(nextRng)
   }
 
   const searchPageQuery = useMemo(() => {
@@ -623,7 +629,6 @@ export function SmartPickPanel({
               setEpMode('all')
               if (appliedEpRng !== null) {
                 setAppliedEpRng(null)
-                runSearch(null)
               }
             }}
             className={cn(
