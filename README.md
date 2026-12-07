@@ -194,7 +194,7 @@ git pull && docker compose up -d --build
 
 - **随时修改配置 / 重跑向导**：所有参数均可在网页端 **「管理中心 → 系统设置」** 随时修改并热重载生效，也可点击右上角「**打开配置向导**」重新走一遍引导流程。
 - **自定义端口与多硬盘（可选 `.env`）**：如需自定义映射端口、外网域名、或挂载多块数据盘（`D1_ROOT` / `D2_ROOT`），可参考 [.env.example](.env.example) 复制一份 `.env` 按需修改；也可直接在 **「管理中心 → 存储与硬盘」** 可视化增删磁盘。
-- **可选部署叠加层**：仓库同时提供 `docker-compose.d2.yml`（第二块数据盘）、`docker-compose.gpu.yml`（NVIDIA NVENC 硬解）、`docker-compose.proxy.yml`（qB 直连 + 外网索引/字幕按需走宿主机代理），可按需通过 `-f` 或 `COMPOSE_FILE` 叠加使用。
+- **可选部署叠加层**：`compose/` 目录下提供 [compose/docker-compose.gpu.yml](compose/docker-compose.gpu.yml)（NVIDIA NVENC 硬解）与 [compose/docker-compose.proxy.yml](compose/docker-compose.proxy.yml)（qB 直连 + 外网索引/字幕按需走宿主机代理），可按需通过 `-f` 或 `COMPOSE_FILE` 叠加使用。
 
 ---
 

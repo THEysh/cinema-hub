@@ -68,6 +68,7 @@ net_watchdog.log
 # 改配置前的临时备份（含明文凭据，绝不能进库）
 *.bak-*
 .git-msg.tmp
+docker-compose.mteam.yml
 
 # 探针临时输出（.probe 抓下来的响应，别入库）
 items.json

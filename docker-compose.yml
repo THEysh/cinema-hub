@@ -6,12 +6,11 @@
 # ★★ 本文件不含任何「机器相关」的字面量（路径 / 端口 / 凭据 / 服务地址全部来自
 #     项目根目录的 .env）。换一台机器 = 只改 .env，本文件一个字都不用动。
 #
-# 三层可选配置：用 .env 的 COMPOSE_FILE 叠加，不需要就不写。
-#   基础（本文件）            6 容器，单块数据盘，纯 CPU 软转
-#   docker-compose.d2.yml     第二块数据盘（d2 → 容器 /data/d2）
-#   docker-compose.gpu.yml    Jellyfin 走 NVIDIA NVENC 硬转（没 N 卡千万别开）
-#   docker-compose.mteam.yml  馒头 tracker 边缘 IP 钉 hosts（CF 段被墙时才需要）
-#   例：COMPOSE_FILE=docker-compose.yml;docker-compose.gpu.yml;docker-compose.d2.yml
+# 可选叠加层（位于 compose/ 目录）：用 .env 的 COMPOSE_FILE 叠加，不需要就不写。
+#   基础（本文件）                      6 容器，单块数据盘，纯 CPU 软转
+#   compose/docker-compose.gpu.yml     Jellyfin 走 NVIDIA NVENC 硬转（没 N 卡千万别开）
+#   compose/docker-compose.proxy.yml   qB 直连 + 外网索引/字幕按需走宿主机代理
+#   例：COMPOSE_FILE=docker-compose.yml;compose/docker-compose.gpu.yml;compose/docker-compose.proxy.yml
 #       （Windows 用分号 ; 分隔，Linux/macOS 主机用冒号 :）
 #
 # 存储布局（★ 2026-11-09 起宿主路径全部由 .env 的 D1_ROOT / D2_ROOT 决定）：
