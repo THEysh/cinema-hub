@@ -14,6 +14,8 @@ export interface SmartPickPrefs {
   extras: string[] // built-in ('HDR'|'DV'|'REMUX'|'60fps'|'free'|'sub') or custom ('kw:<label>')
   customTags: string[] // user-defined tag labels persisted in localStorage
   autoPushExact: boolean
+  /** Selected source IDs for SmartPick (e.g. ['mteam']); empty array means "all non-adult sources". */
+  sources: string[]
 }
 
 export interface SmartPickContext {
@@ -36,6 +38,7 @@ export interface SmartPickCandidate {
   badgeText: string
   resTag: '4K' | '1080P' | 'OTHER'
   hitEpText?: string
+  suspectFake?: boolean
 }
 
 const STORAGE_KEY = 'finder.smartPickPrefs.v2'
@@ -45,6 +48,7 @@ export const DEFAULT_SMART_PICK_PREFS: SmartPickPrefs = {
   extras: ['sub'],
   customTags: [],
   autoPushExact: false,
+  sources: ['mteam'],
 }
 
 export function customTagId(label: string): string {
@@ -66,7 +70,10 @@ export function loadSmartPickPrefs(): SmartPickPrefs {
       const customTags: string[] = Array.isArray(raw.customTags)
         ? Array.from(new Set<string>(raw.customTags.map((x: unknown) => String(x || '').trim()).filter(Boolean)))
         : []
-      return { res, extras, customTags, autoPushExact: Boolean(raw.autoPushExact) }
+      const sources: string[] = Array.isArray(raw.sources)
+        ? Array.from(new Set<string>(raw.sources.map((x: unknown) => String(x || '').trim()).filter(Boolean)))
+        : ['mteam']
+      return { res, extras, customTags, autoPushExact: Boolean(raw.autoPushExact), sources }
     }
   } catch {
     // ignore
@@ -251,10 +258,20 @@ export function rankSmartPickTop5(
     const seeders = Number(r.seeders || 0)
     const seederScore = seeders <= 0 ? -65 : Math.log10(seeders + 1) * 20
 
-    // Mild oversized-remux guard when user did NOT request REMUX
+    // Mild oversized-remux guard when user did NOT request REMUX + fake-torrent size sanity check
     const sizeGb = Number(r.size_bytes || 0) / 1_073_741_824
+    const isRemuxOrDisc = REMUX_OR_DISC_RE.test(title)
+    const suspectFake =
+      ctx.kind === 'movie' &&
+      sizeGb > 0 &&
+      ((isRemuxOrDisc && sizeGb < 12) || (resTag === '4K' && sizeGb < 3))
+
     let sizeAdj = 0
-    if (!wantRemux && ctx.kind === 'movie' && sizeGb > 65 && REMUX_OR_DISC_RE.test(title)) {
+    if (suspectFake) {
+      sizeAdj = -80
+      tier = 'fallback'
+      badgeText = '疑似假种'
+    } else if (!wantRemux && ctx.kind === 'movie' && sizeGb > 65 && isRemuxOrDisc) {
       sizeAdj = -10
     } else if (ctx.kind === 'movie' && sizeGb > 0 && sizeGb < 0.6) {
       sizeAdj = -20
@@ -272,6 +289,7 @@ export function rankSmartPickTop5(
       badgeText,
       resTag,
       hitEpText,
+      suspectFake,
     })
   }
 

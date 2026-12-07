@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   Check,
   ExternalLink,
   FolderOpen,
@@ -13,7 +14,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { apiUrl, type MetaItem, type SearchRow } from '@/lib/api'
+import { api, apiUrl, type MetaItem, type SearchRow } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
 import { useOwnedStatus } from '@/lib/ownedStatus'
 import { enqueueDownloads, resolveAutoSavePath } from '@/lib/pushQueue'
@@ -53,6 +54,7 @@ interface SmartPickPanelProps {
   title: string
   original?: string
   year?: string
+  releaseDate?: string
   kind: 'movie' | 'tv'
   tmdbId: string | number
   season?: number | null
@@ -66,6 +68,7 @@ export function SmartPickPanel({
   title,
   original,
   year,
+  releaseDate,
   kind,
   tmdbId,
   season,
@@ -77,6 +80,41 @@ export function SmartPickPanel({
   const qc = useQueryClient()
   const setDownloadsOpen = useAppStore((s) => s.setDownloadsOpen)
   const { matchTorrent } = useOwnedStatus()
+
+  const sourcesQ = useQuery({
+    queryKey: ['sources'],
+    queryFn: api.sources,
+    staleTime: 60_000,
+  })
+  const availSources = useMemo(
+    () => (sourcesQ.data?.items || []).filter((s) => !s.adult),
+    [sourcesQ.data],
+  )
+  const hasMteam = useMemo(
+    () => availSources.some((s) => s.id === 'mteam'),
+    [availSources],
+  )
+  // Effective selected source IDs: default ['mteam'] when configured, else all non-adult sources ([])
+  const selectedSources = useMemo(() => {
+    const raw = Array.isArray(prefs.sources) ? prefs.sources : ['mteam']
+    if (raw.length === 0) return [] // empty = all non-adult sources
+    if (!availSources.length) return raw
+    const valid = raw.filter((id) => availSources.some((s) => s.id === id))
+    if (valid.length > 0) return valid
+    return hasMteam ? ['mteam'] : []
+  }, [prefs.sources, availSources, hasMteam])
+
+  const isOnlyMteam = selectedSources.length === 1 && selectedSources[0] === 'mteam'
+  const isAllSources = selectedSources.length === 0 || (availSources.length > 0 && selectedSources.length >= availSources.length)
+
+  // Unreleased movie/TV check based on TMDB release_date / first_air_date (YYYY-MM-DD)
+  const isUnreleased = useMemo(() => {
+    const ds = String(releaseDate || '').trim().slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return false
+    const now = new Date()
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+    return ds > today
+  }, [releaseDate])
 
   const [rows, setRows] = useState<SearchRow[]>([])
   const [streaming, setStreaming] = useState(false)
@@ -123,10 +161,11 @@ export function SmartPickPanel({
     setStreaming(false)
   }, [])
 
-  const runSearch = useCallback((epRngOverride?: [number, number] | null) => {
+  const runSearch = useCallback((epRngOverride?: [number, number] | null, srcOverride?: string[]) => {
     const baseQ = (title || original || '').trim()
     if (!baseQ) return
     const rng = epRngOverride !== undefined ? epRngOverride : appliedEpRng
+    const useSrcs = srcOverride !== undefined ? srcOverride : selectedSources
     const q =
       kind === 'tv' && rng
         ? rng[0] === rng[1]
@@ -145,6 +184,9 @@ export function SmartPickPanel({
     if (tmdbId != null && String(tmdbId).trim()) {
       sp.set('tmdb_id', String(tmdbId).trim())
       sp.set('kind', kind)
+    }
+    if (useSrcs.length > 0 && (availSources.length === 0 || useSrcs.length < availSources.length)) {
+      sp.set('src', useSrcs.join(','))
     }
     const es = new EventSource(apiUrl(`/api/search/stream?${sp.toString()}`))
     esRef.current = es
@@ -185,7 +227,7 @@ export function SmartPickPanel({
     es.onerror = () => {
       if (esRef.current === es) stopStream()
     }
-  }, [title, original, kind, appliedEpRng, stopStream])
+  }, [title, original, kind, tmdbId, appliedEpRng, selectedSources, availSources.length, stopStream])
 
   useEffect(() => {
     runSearch()
@@ -286,21 +328,34 @@ export function SmartPickPanel({
 
   // Optional auto-push when user enabled "完美匹配时自动推下" and streaming finishes with an exact healthy top1
   useEffect(() => {
-    if (!prefs.autoPushExact || streaming || autoPushedOnceRef.current) return
+    if (!prefs.autoPushExact || streaming || autoPushedOnceRef.current || isUnreleased) return
     if (top5.length === 0) return
     const best = top5[0]
-    if (best.tier !== 'exact' || (best.row.seeders || 0) <= 0) return
+    if (best.suspectFake || best.tier !== 'exact' || (best.row.seeders || 0) <= 0) return
     const owned = matchTorrent(best.row, itemMeta)
     if (owned && (owned.kind === 'downloading' || owned.kind === 'seeding')) return
     if (pushedUrls[best.row.url]) return
     autoPushedOnceRef.current = true
     pushOneClick(best, true)
-  }, [prefs.autoPushExact, streaming, top5, matchTorrent, itemMeta, pushedUrls, pushOneClick])
+  }, [prefs.autoPushExact, streaming, isUnreleased, top5, matchTorrent, itemMeta, pushedUrls, pushOneClick])
 
   const updatePrefs = (patch: Partial<SmartPickPrefs>) => {
     const next = { ...prefs, ...patch }
     saveSmartPickPrefs(next)
     onPrefsChange(next)
+  }
+
+  const applySources = (nextSrcs: string[]) => {
+    updatePrefs({ sources: nextSrcs })
+    runSearch(undefined, nextSrcs)
+  }
+
+  const toggleSource = (id: string) => {
+    const base = isAllSources ? availSources.map((s) => s.id) : selectedSources
+    const next = base.includes(id) ? base.filter((x) => x !== id) : [...base, id]
+    if (next.length === 0) return // keep at least 1 source selected
+    const normalized = availSources.length > 0 && next.length >= availSources.length ? [] : next
+    applySources(normalized)
   }
 
   const toggleExtra = (id: string) => {
@@ -492,6 +547,72 @@ export function SmartPickPanel({
         )}
       </div>
 
+      {/* Row 1.2: Source Selector (defaults to M-Team only to avoid public DHT fakes) */}
+      {availSources.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.05] pt-2 text-[11px]">
+          <span className="text-slate-400 font-medium shrink-0">搜索源：</span>
+          {hasMteam && (
+            <button
+              type="button"
+              onClick={() => applySources(['mteam'])}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer',
+                isOnlyMteam
+                  ? 'border-blue-400/60 bg-blue-500/25 text-blue-100'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:text-white',
+              )}
+              title="默认仅搜馒头（带精确 IMDb 核验，杜绝公开站假种）"
+            >
+              {isOnlyMteam && <Check className="h-2.5 w-2.5" />}
+              仅馒头
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => applySources([])}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer',
+              isAllSources
+                ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:text-white',
+            )}
+          >
+            {isAllSources && <Check className="h-2.5 w-2.5" />}
+            全部源
+          </button>
+          <span className="mx-0.5 h-3.5 w-px bg-white/10" />
+          {availSources.map((s) => {
+            const on = isAllSources || selectedSources.includes(s.id)
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => toggleSource(s.id)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors cursor-pointer',
+                  on
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-100'
+                    : 'border-white/[0.07] bg-white/[0.02] text-slate-400 hover:text-slate-200',
+                )}
+              >
+                {on && <Check className="h-2.5 w-2.5" />}
+                {s.name}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Unreleased Movie/TV Warning Banner */}
+      {isUnreleased && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            该片预计 <b className="text-amber-100 tnum">{String(releaseDate).slice(0, 10)}</b> 上映，尚未公映；若公开站出现结果极可能为假种或预告，建议直接点上方「+ 订阅」等正片上架自动抓取（已自动禁用自动推下）。
+          </span>
+        </div>
+      )}
+
       {/* Row 1.5 (TV only): Episode Scope Selector (default Full Series / Full Season) */}
       {kind === 'tv' && (
         <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.05] pt-2 text-[11px]">
@@ -580,7 +701,20 @@ export function SmartPickPanel({
               </span>
             </>
           ) : (
-            <span className="text-amber-300">暂未检索到匹配资源，可切换原名或去搜片页手动查找</span>
+            <span className="inline-flex flex-wrap items-center gap-2 text-amber-300">
+              <span>
+                {isOnlyMteam ? '馒头暂未检索到匹配资源' : '暂未检索到匹配资源，可切换原名或去搜片页手动查找'}
+              </span>
+              {isOnlyMteam && availSources.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => applySources([])}
+                  className="rounded-md border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                >
+                  扩搜全部源
+                </button>
+              )}
+            </span>
           )}
         </div>
 
@@ -701,11 +835,13 @@ export function SmartPickPanel({
                       <span
                         className={cn(
                           'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
-                          c.tier === 'exact'
-                            ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
-                            : c.tier === 'close'
-                              ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                              : 'border-amber-400/45 bg-amber-500/15 text-amber-200',
+                          c.suspectFake
+                            ? 'border-rose-400/55 bg-rose-500/20 text-rose-200'
+                            : c.tier === 'exact'
+                              ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
+                              : c.tier === 'close'
+                                ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
+                                : 'border-amber-400/45 bg-amber-500/15 text-amber-200',
                         )}
                       >
                         {c.badgeText}

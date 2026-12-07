@@ -247,6 +247,7 @@ export function MediaDetailModal({ item, onClose }: MediaDetailModalProps) {
                   title={detail.title || ''}
                   original={detail.original}
                   year={detail.year || (detail.date ? String(detail.date).slice(0, 4) : undefined)}
+                  releaseDate={detail.date}
                   kind={detail.kind === 'tv' ? 'tv' : 'movie'}
                   tmdbId={detail.id}
                   season={detail.kind === 'tv' ? seasonNum : null}
