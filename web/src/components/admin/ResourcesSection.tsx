@@ -21,6 +21,7 @@ import {
   Square,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -38,7 +39,6 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
-import { BatchActionBar } from '@/components/shared/BatchActionBar'
 
 const STATUS_TABS = [
   ['issues', '需处理'],
@@ -569,6 +569,159 @@ export function ResourcesSection() {
           </div>
         </div>
       </div>
+
+      {/* Inline Sticky Batch Control Bar (placed right below status filter bar for immediate visibility) */}
+      {batchMode && (
+        <div className="sticky top-2 z-20 rounded-2xl border border-blue-500/35 bg-[#111624]/95 px-4 py-2.5 shadow-lg shadow-black/40 backdrop-blur-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="tnum font-semibold text-white">
+                已选 <span className="text-blue-400">{selectedItems.length}</span> / {items.length}
+              </span>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={batchBusy || busy || items.length === 0}
+                onClick={
+                  items.length > 0 && selectedItems.length >= items.length
+                    ? () => setSelectedIds(new Set())
+                    : () => setSelectedIds(new Set(items.map((it) => it.resource_id)))
+                }
+              >
+                {items.length > 0 && selectedItems.length >= items.length ? (
+                  <>
+                    <Square className="h-3.5 w-3.5" />
+                    取消全选
+                  </>
+                ) : (
+                  <>
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    全选当前 ({items.length})
+                  </>
+                )}
+              </Button>
+              {selectedItems.length > 0 && selectedItems.length < items.length && (
+                <Button size="xs" variant="ghost" disabled={batchBusy || busy} onClick={() => setSelectedIds(new Set())}>
+                  清空
+                </Button>
+              )}
+              {selectedItems.length === 0 && (
+                <span className="text-[11px] text-slate-400">勾选下方条目或点「全选」后即可批量操作</span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {selFixable.length > 0 && (
+                <Button
+                  size="xs"
+                  disabled={batchBusy || busy}
+                  onClick={() =>
+                    void runBatch('重建会话', selFixable, (r) => ({
+                      resource_id: r.resource_id,
+                      op: 'fix_seeding',
+                    }))
+                  }
+                >
+                  <Wrench className="h-3 w-3" />
+                  重建会话 ({selFixable.length})
+                </Button>
+              )}
+              {selVaultable.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={batchBusy || busy}
+                  onClick={() =>
+                    void runBatch('迁入锚点', selVaultable, (r) => ({
+                      resource_id: r.resource_id,
+                      op: 'migrate_vault',
+                    }))
+                  }
+                >
+                  <Anchor className="h-3 w-3" />
+                  迁入锚点 ({selVaultable.length})
+                </Button>
+              )}
+              {selReaddable.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={batchBusy || busy}
+                  onClick={() =>
+                    void runBatch('重加种子', selReaddable, (r) => ({
+                      resource_id: r.resource_id,
+                      op: 'readd',
+                    }))
+                  }
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重加种子 ({selReaddable.length})
+                </Button>
+              )}
+              {selectedItems.length > 0 && selIgnored.length === selectedItems.length ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={batchBusy || busy}
+                  onClick={() =>
+                    void runBatch('取消忽略', selectedItems, (r) => ({
+                      resource_id: r.resource_id,
+                      op: 'unignore',
+                    }))
+                  }
+                >
+                  取消忽略 ({selectedItems.length})
+                </Button>
+              ) : (
+                selectedItems.length > 0 && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={batchBusy || busy}
+                    onClick={() =>
+                      void runBatch('忽略30天', selectedItems, (r) => ({
+                        resource_id: r.resource_id,
+                        op: 'ignore',
+                        days: 30,
+                      }))
+                    }
+                  >
+                    <EyeOff className="h-3 w-3" />
+                    忽略30天 ({selectedItems.length})
+                  </Button>
+                )
+              )}
+              {selectedItems.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={batchBusy || busy}
+                  onClick={() => {
+                    setBatchDelMode('record')
+                    setBatchDelOpen(true)
+                  }}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  批量移除 ({selectedItems.length})
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={batchBusy || busy}
+                onClick={() => {
+                  setBatchMode(false)
+                  setSelectedIds(new Set())
+                }}
+                title="退出批量管理"
+              >
+                <X className="h-3.5 w-3.5" />
+                退出
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Resource Rows */}
       {resQ.isLoading ? (
@@ -1117,116 +1270,6 @@ export function ResourcesSection() {
           </button>
         </div>
       </ConfirmDialog>
-
-      {/* Floating Batch Action Bar */}
-      {batchMode && (
-        <BatchActionBar
-          selectedCount={selectedItems.length}
-          totalCount={items.length}
-          busy={batchBusy || busy}
-          onSelectAll={() => setSelectedIds(new Set(items.map((it) => it.resource_id)))}
-          onClear={() => setSelectedIds(new Set())}
-          onExit={() => {
-            setBatchMode(false)
-            setSelectedIds(new Set())
-          }}
-        >
-          {selFixable.length > 0 && (
-            <Button
-              size="xs"
-              disabled={batchBusy}
-              onClick={() =>
-                void runBatch('重建会话', selFixable, (r) => ({
-                  resource_id: r.resource_id,
-                  op: 'fix_seeding',
-                }))
-              }
-            >
-              <Wrench className="h-3 w-3" />
-              重建会话 ({selFixable.length})
-            </Button>
-          )}
-          {selVaultable.length > 0 && (
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={batchBusy}
-              onClick={() =>
-                void runBatch('迁入锚点', selVaultable, (r) => ({
-                  resource_id: r.resource_id,
-                  op: 'migrate_vault',
-                }))
-              }
-            >
-              <Anchor className="h-3 w-3" />
-              迁入锚点 ({selVaultable.length})
-            </Button>
-          )}
-          {selReaddable.length > 0 && (
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={batchBusy}
-              onClick={() =>
-                void runBatch('重加种子', selReaddable, (r) => ({
-                  resource_id: r.resource_id,
-                  op: 'readd',
-                }))
-              }
-            >
-              <RefreshCw className="h-3 w-3" />
-              重加种子 ({selReaddable.length})
-            </Button>
-          )}
-          {selectedItems.length > 0 && selIgnored.length === selectedItems.length ? (
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={batchBusy}
-              onClick={() =>
-                void runBatch('取消忽略', selectedItems, (r) => ({
-                  resource_id: r.resource_id,
-                  op: 'unignore',
-                }))
-              }
-            >
-              取消忽略 ({selectedItems.length})
-            </Button>
-          ) : (
-            selectedItems.length > 0 && (
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={batchBusy}
-                onClick={() =>
-                  void runBatch('忽略30天', selectedItems, (r) => ({
-                    resource_id: r.resource_id,
-                    op: 'ignore',
-                    days: 30,
-                  }))
-                }
-              >
-                <EyeOff className="h-3 w-3" />
-                忽略30天 ({selectedItems.length})
-              </Button>
-            )
-          )}
-          {selectedItems.length > 0 && (
-            <Button
-              size="xs"
-              variant="danger"
-              disabled={batchBusy}
-              onClick={() => {
-                setBatchDelMode('record')
-                setBatchDelOpen(true)
-              }}
-            >
-              <Trash2 className="h-3 w-3" />
-              批量移除 ({selectedItems.length})
-            </Button>
-          )}
-        </BatchActionBar>
-      )}
     </div>
   )
 }
