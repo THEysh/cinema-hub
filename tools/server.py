@@ -8174,6 +8174,85 @@ QB_UPLOAD_STATES = {"uploading", "stalledUP", "queuedUP", "pausedUP",
                     "stoppedUP", "checkingUP", "forcedUP"}
 
 
+_QB_OUT_PATH_KEYS = ("savepath", "savePath", "downloadPath", "location")
+_QB_IN_PATH_KEYS = ("save_path", "content_path", "download_path", "savePath", "temp_path")
+_QB_IN_PATH_ENDPOINTS = (
+    "/api/v2/torrents/info",
+    "/api/v2/torrents/properties",
+    "/api/v2/torrents/categories",
+    "/api/v2/app/preferences",
+    "/api/v2/sync/maindata",
+)
+
+
+def _qb_path_pairs():
+    """解析 QB_PATH_MAP（如 '/data=I:/lib,/data2=H:/lib'），支持 Docker finder 对接 Windows 宿主机原生 qB。
+    未配置时返回空列表（零开销，完全保持原样）。"""
+    raw = (os.environ.get("QB_PATH_MAP") or "").strip()
+    if not raw:
+        return []
+    pairs = []
+    for seg in re.split(r"[;,\n]+", raw):
+        seg = seg.strip()
+        if "=" not in seg:
+            continue
+        c_root, h_root = seg.split("=", 1)
+        c_root = c_root.strip().replace("\\", "/").rstrip("/")
+        h_root = h_root.strip().replace("\\", "/").rstrip("/")
+        if c_root and h_root:
+            pairs.append((c_root, h_root))
+    pairs.sort(key=lambda x: len(x[0]), reverse=True)
+    return pairs
+
+
+def _to_qb_path(p):
+    """容器路径 (/data/downloads/tv) → 宿主机 qB 路径 (I:/lib/downloads/tv)。"""
+    if not p or not isinstance(p, str):
+        return p
+    pairs = _qb_path_pairs()
+    if not pairs:
+        return p
+    norm = p.replace("\\", "/")
+    for c_root, h_root in pairs:
+        if norm == c_root:
+            return h_root
+        if norm.startswith(c_root + "/"):
+            return h_root + norm[len(c_root):]
+    return p
+
+
+def _from_qb_path(p):
+    """宿主机 qB 路径 (I:\\lib\\downloads\\tv 或 I:/lib/downloads/tv) → 容器路径 (/data/downloads/tv)。"""
+    if not p or not isinstance(p, str):
+        return p
+    pairs = _qb_path_pairs()
+    if not pairs:
+        return p
+    norm = p.replace("\\", "/")
+    low = norm.lower()
+    for c_root, h_root in sorted(pairs, key=lambda x: len(x[1]), reverse=True):
+        hl = h_root.lower()
+        if low == hl:
+            return c_root
+        if low.startswith(hl + "/"):
+            return c_root + norm[len(h_root):]
+    return p
+
+
+def _rewrite_qb_json_paths(obj):
+    """递归把 qB 返回 JSON 里的宿主机路径字段翻译回容器路径。"""
+    if isinstance(obj, list):
+        for it in obj:
+            _rewrite_qb_json_paths(it)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in _QB_IN_PATH_KEYS and isinstance(v, str) and v:
+                obj[k] = _from_qb_path(v)
+            elif isinstance(v, (dict, list)):
+                _rewrite_qb_json_paths(v)
+    return obj
+
+
 class QB:
     def __init__(self):
 
@@ -8238,6 +8317,22 @@ class QB:
 
         ★ 请求本身在锁外发（见 `_session_headers`），并发调用互不阻塞。
         """
+        pairs = _qb_path_pairs()
+        if pairs and isinstance(form, dict):
+            form = dict(form)
+            for _pk in _QB_OUT_PATH_KEYS:
+                if _pk in form and isinstance(form[_pk], str) and form[_pk]:
+                    form[_pk] = _to_qb_path(form[_pk])
+            if "json" in form and isinstance(form["json"], str) and path.startswith("/api/v2/app/setPreferences"):
+                try:
+                    _jd = json.loads(form["json"])
+                    if isinstance(_jd, dict):
+                        for _pk in ("save_path", "temp_path"):
+                            if _pk in _jd and isinstance(_jd[_pk], str) and _jd[_pk]:
+                                _jd[_pk] = _to_qb_path(_jd[_pk])
+                        form["json"] = json.dumps(_jd, ensure_ascii=False)
+                except ValueError:
+                    pass
         for attempt in (0, 1) if retry else (0,):
             headers = self._session_headers()
             body = None
@@ -8248,7 +8343,15 @@ class QB:
                                          headers=headers)
             try:
                 with OPENER.open(req, timeout=20) as resp:
-                    return resp.read().decode("utf-8", "ignore")
+                    txt = resp.read().decode("utf-8", "ignore")
+                    if pairs and txt and any(path.startswith(ep) for ep in _QB_IN_PATH_ENDPOINTS):
+                        try:
+                            data = json.loads(txt)
+                            _rewrite_qb_json_paths(data)
+                            return json.dumps(data, ensure_ascii=False)
+                        except ValueError:
+                            pass
+                    return txt
             except urllib.error.HTTPError as exc:
                 if exc.code in (401, 403) and attempt == 0:
                     self._drop_session()
@@ -8332,9 +8435,9 @@ class QB:
         cat_key 反推 —— 恢复做种时位置必须和当初一模一样，否则 qB 又要重下一遍。
         """
         boundary = "----seed" + os.urandom(8).hex()
-        fields = {"savepath": save_path, "tags": tags, "autoTMM": "false"}
+        fields = {"savepath": _to_qb_path(save_path), "tags": tags, "autoTMM": "false"}
         if download_path:
-            fields["downloadPath"] = download_path
+            fields["downloadPath"] = _to_qb_path(download_path)
         if paused:
             fields["stopped"] = "true"
         buf = []
@@ -8393,8 +8496,8 @@ class QB:
         self.ensure_category(cat_key, disk_id)
         boundary = "----finder" + os.urandom(8).hex()
         fields = {
-            "savepath": save,
-            "downloadPath": organizer.disk_temp_root(disk_id),
+            "savepath": _to_qb_path(save),
+            "downloadPath": _to_qb_path(organizer.disk_temp_root(disk_id)),
             "category": cat_key,
             "tags": "finder",
         }
@@ -8456,11 +8559,11 @@ class QB:
         def _build(with_dlpath):
             boundary = "----brush" + os.urandom(8).hex()
             fields = {
-                "savepath": save_path,
+                "savepath": _to_qb_path(save_path),
                 "tags": "brush",
             }
             if with_dlpath:
-                fields["downloadPath"] = save_path
+                fields["downloadPath"] = _to_qb_path(save_path)
             if dl_limit and dl_limit > 0:
                 fields["dlLimit"] = str(int(dl_limit))
             buf = []
@@ -8514,8 +8617,8 @@ class QB:
         """
         boundary = "----prev" + os.urandom(8).hex()
         fields = {
-            "savepath": save_path,
-            "downloadPath": save_path,
+            "savepath": _to_qb_path(save_path),
+            "downloadPath": _to_qb_path(save_path),
             "tags": "preview",
             "stopped": "true",
         }

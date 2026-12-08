@@ -112,7 +112,38 @@ class QB:
                 raise
 
     def japi(self, path, data=None):
-        return json.loads(self.api(path, data).decode("utf-8", "replace") or "null")
+        obj = json.loads(self.api(path, data).decode("utf-8", "replace") or "null")
+        raw_map = (os.environ.get("QB_PATH_MAP") or "").strip()
+        if raw_map and isinstance(obj, (list, dict)):
+            pairs = []
+            for seg in re.split(r"[;,\n]+", raw_map):
+                if "=" in seg:
+                    c_r, h_r = seg.split("=", 1)
+                    c_r = c_r.strip().replace("\\", "/").rstrip("/")
+                    h_r = h_r.strip().replace("\\", "/").rstrip("/")
+                    if c_r and h_r:
+                        pairs.append((c_r, h_r))
+            pairs.sort(key=lambda x: len(x[1]), reverse=True)
+            if pairs:
+                def _xlate(p):
+                    if not isinstance(p, str) or not p:
+                        return p
+                    norm = p.replace("\\", "/")
+                    low = norm.lower()
+                    for c_r, h_r in pairs:
+                        hl = h_r.lower()
+                        if low == hl:
+                            return c_r
+                        if low.startswith(hl + "/"):
+                            return c_r + norm[len(h_r):]
+                    return p
+                rows = obj if isinstance(obj, list) else [obj]
+                for it in rows:
+                    if isinstance(it, dict):
+                        for pk in ("save_path", "content_path", "download_path"):
+                            if pk in it and isinstance(it[pk], str):
+                                it[pk] = _xlate(it[pk])
+        return obj
 
     def torrent(self, h):
         lst = self.japi("/api/v2/torrents/info?hashes=" + h)

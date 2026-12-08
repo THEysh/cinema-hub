@@ -283,6 +283,7 @@ services:
       - QB_URL=${QB_URL:-http://qbittorrent:8080}
       - QB_USER=${QB_USER}
       - QB_PASS=${QB_PASS}
+      - QB_PATH_MAP=${QB_PATH_MAP:-}
       # 页面上「Jellyfin / qBittorrent / 边下边播」三个外链按钮的**宿主机**端口。
       # ★ 只影响浏览器跳转（由 /api/portal 下发给前端），与容器间调用无关 ——
       #   容器间一律走服务名 + 容器内端口（qbittorrent:8080 等），永不使用这几个值。
@@ -567,6 +568,7 @@ services:
       - QB_URL=${QB_URL:-http://qbittorrent:8080}
       - QB_USER=${QB_USER}
       - QB_PASS=${QB_PASS}
+      - QB_PATH_MAP=${QB_PATH_MAP:-}
       - PORT=8900
       # 等一个还没下载的分片最多等多久（秒）。超时就断开，播放器会自己重试。
       - WAIT_MAX=${WAIT_MAX:-45}
