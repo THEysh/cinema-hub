@@ -5722,6 +5722,93 @@ def _adult_folder_summary(dir_path, rel_prefix):
     }
 
 
+_ADULT_CODE_EXTRACT_RE = re.compile(r"\b([A-Za-z]{2,6})[-_ ]?(\d{3,5})\b")
+
+
+def _adult_orig_name_index():
+    """从 organizer._state['organized'] 与 resources.db 构建原始种子/文件名索引。
+
+    organizer 整理成人片时会把文件重命名为干净的 `CODE.mp4`，导致磁盘文件名丢失
+    `-UC / -U / -C / 4K / restored` 等规格后缀；此索引把目标目录、目标文件与番号
+    反查回原始入库名，供片库前端解析「无码破解 / 中字 / 4K」等标签。
+    """
+    by_dir = {}   # norm_dir -> list[str]
+    by_file = {}  # norm_file -> list[str]
+    by_code = {}  # UPPER_CODE -> list[str]
+
+    def _add(bucket, key, val):
+        if not key or not val:
+            return
+        lst = bucket.setdefault(key, [])
+        if val not in lst:
+            lst.append(val)
+
+    def _norm(p):
+        if not p:
+            return ""
+        return os.path.normpath(str(p)).replace("\\", "/").rstrip("/")
+
+    try:
+        org_dict = organizer._state.get("organized") or {}
+        if not org_dict and os.path.isfile(organizer.STATE_FILE):
+            with open(organizer.STATE_FILE, "r", encoding="utf-8") as _fp:
+                org_dict = (json.load(_fp) or {}).get("organized") or {}
+        org_items = list(org_dict.items())
+    except Exception:
+        org_items = []
+
+    for src_path, rec in org_items:
+        if not isinstance(rec, dict):
+            continue
+        names = []
+        src_name = str(rec.get("src") or os.path.basename(str(src_path or ""))).strip()
+        if src_name:
+            names.append(src_name)
+        files = rec.get("files") or []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            fr = str(f.get("from") or "").strip()
+            to = _norm(f.get("to") or "")
+            if fr and fr not in names:
+                names.append(fr)
+            if to:
+                tdir = _norm(os.path.dirname(to))
+                for nm in (fr, src_name):
+                    if nm:
+                        _add(by_file, to, nm)
+                        _add(by_dir, tdir, nm)
+        tgt = _norm(rec.get("target") or "")
+        if tgt:
+            tdir = _norm(os.path.dirname(tgt)) if os.path.splitext(tgt)[1] else tgt
+            for nm in names:
+                _add(by_dir, tdir, nm)
+        for nm in names:
+            m = _ADULT_CODE_EXTRACT_RE.search(nm)
+            if m:
+                code = f"{m.group(1).upper()}-{m.group(2)}"
+                _add(by_code, code, nm)
+
+    # 补充从 resources.db 读取种子原名（覆盖手动整理或已从 organized 清理的记录）
+    try:
+        import sqlite3
+        db_path = os.path.join(os.path.dirname(organizer.STATE_FILE), "resources.db")
+        if os.path.isfile(db_path):
+            conn = sqlite3.connect(db_path, timeout=1.0)
+            try:
+                for (rname,) in conn.execute("SELECT name FROM resources WHERE name IS NOT NULL AND name != ''"):
+                    m = _ADULT_CODE_EXTRACT_RE.search(rname)
+                    if m:
+                        code = f"{m.group(1).upper()}-{m.group(2)}"
+                        _add(by_code, code, rname)
+            finally:
+                conn.close()
+    except Exception:
+        pass
+
+    return by_dir, by_file, by_code
+
+
 def adult_fs_list(rel="", q="", show_all=False):
     """按真实磁盘目录结构列出成人库内容（不依赖 organized.json，完整呈现每个文件与子目录）。"""
     clean = _adult_clean_rel(rel)
@@ -5736,6 +5823,21 @@ def adult_fs_list(rel="", q="", show_all=False):
     video_map = {}    # name -> (full_path, stat)
     image_map = {}    # name -> (full_path, stat)
     other_map = {}    # name -> (full_path, stat)
+    orig_by_dir, orig_by_file, orig_by_code = _adult_orig_name_index()
+
+    def _lookup_orig_names(full_path, name_hint="", is_file=False):
+        norm_p = os.path.normpath(full_path).replace("\\", "/").rstrip("/")
+        out = []
+        for nm in (orig_by_file.get(norm_p, []) if is_file else orig_by_dir.get(norm_p, [])):
+            if nm not in out:
+                out.append(nm)
+        m = _ADULT_CODE_EXTRACT_RE.search(name_hint or os.path.basename(norm_p))
+        if m:
+            c = f"{m.group(1).upper()}-{m.group(2)}"
+            for nm in orig_by_code.get(c, []):
+                if nm not in out:
+                    out.append(nm)
+        return out
 
     for d in dirs:
         try:
@@ -5759,6 +5861,7 @@ def adult_fs_list(rel="", q="", show_all=False):
                                 "rel": child_rel,
                                 "host_path": to_host_path(full_p),
                                 "mtime": int(st.st_mtime),
+                                "orig_names": _lookup_orig_names(full_p, nm, is_file=False),
                                 **summ,
                             }
                         else:
@@ -5809,6 +5912,7 @@ def adult_fs_list(rel="", q="", show_all=False):
             "cover_rel": cov_rel,
             "file_url": "/api/adult/file?rel=" + urllib.parse.quote(child_rel, safe="/"),
             "playable_native": ext in _ADULT_NATIVE_VIDEO_EXTS,
+            "orig_names": _lookup_orig_names(full_p, nm, is_file=True),
         })
 
     images = []
@@ -5960,6 +6064,7 @@ def _adult_movies_list_uncached():
     seen_rel = set()
     items = []
     unscraped = 0
+    orig_by_dir, orig_by_file, orig_by_code = _adult_orig_name_index()
 
     for root in dirs:
         for cur_dir, sub_dirs, file_names in os.walk(root):
@@ -6002,6 +6107,7 @@ def _adult_movies_list_uncached():
                     vrel = f"{rel}/{fn}"
                     total_size += sst.st_size
                     latest_mtime = max(latest_mtime, int(sst.st_mtime))
+                    norm_fp = os.path.normpath(fp).replace("\\", "/").rstrip("/")
                     vids.append({
                         "name": fn,
                         "rel": vrel,
@@ -6009,6 +6115,7 @@ def _adult_movies_list_uncached():
                         "ext": ext.lstrip(".").upper(),
                         "file_url": "/api/adult/file?rel=" + urllib.parse.quote(vrel, safe="/"),
                         "playable_native": ext in _ADULT_NATIVE_VIDEO_EXTS,
+                        "orig_names": orig_by_file.get(norm_fp, []),
                     })
 
             if not has_nfo:
@@ -6049,6 +6156,17 @@ def _adult_movies_list_uncached():
                 for fn in file_names if not fn.startswith(".")
             )
 
+            norm_dir = os.path.normpath(cur_dir).replace("\\", "/").rstrip("/")
+            item_orig_names = []
+            for nm in orig_by_dir.get(norm_dir, []):
+                if nm not in item_orig_names:
+                    item_orig_names.append(nm)
+            code_key = (jv.get("code") or "").strip().upper()
+            if code_key:
+                for nm in orig_by_code.get(code_key, []):
+                    if nm not in item_orig_names:
+                        item_orig_names.append(nm)
+
             items.append({
                 "code": jv["code"],
                 "title": jv["title"],
@@ -6063,6 +6181,7 @@ def _adult_movies_list_uncached():
                 "poster_url": poster_url,
                 "fanart_url": fanart_url,
                 "has_sub_file": has_sub_file,
+                "orig_names": item_orig_names,
                 "video_count": len(vids),
                 "total_size": total_size,
                 "videos": vids,

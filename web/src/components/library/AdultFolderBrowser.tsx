@@ -1004,7 +1004,7 @@ export function AdultFolderBrowser({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {videos.map((v, idx) => {
                   const checked = batchMode && selectedRels.has(v.rel)
-                  const vtags = parseAdultVideoTags(v.name, v.rel)
+                  const vtags = parseAdultVideoTags(v.name, v.rel, v.orig_names)
                   return (
                   <div
                     key={v.rel}

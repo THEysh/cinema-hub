@@ -1375,6 +1375,7 @@ export interface AdultFsFolder {
   image_count: number
   cover_url?: string
   jav?: AdultJavMeta | null
+  orig_names?: string[]
 }
 
 export interface AdultFsVideo {
@@ -1390,6 +1391,7 @@ export interface AdultFsVideo {
   cover_rel?: string
   file_url: string
   playable_native: boolean
+  orig_names?: string[]
 }
 
 export interface AdultFsImage {
@@ -1449,6 +1451,7 @@ export interface AdultMovieItem {
   poster_url: string
   fanart_url?: string
   has_sub_file?: boolean
+  orig_names?: string[]
   video_count: number
   total_size: number
   videos: Array<{
@@ -1458,6 +1461,7 @@ export interface AdultMovieItem {
     ext: string
     file_url: string
     playable_native: boolean
+    orig_names?: string[]
   }>
 }
 

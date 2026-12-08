@@ -200,6 +200,7 @@ export function AdultMovieWall({
           name: it.name,
           code: it.code,
           videos: it.videos,
+          origNames: it.orig_names,
           hasSubFile: it.has_sub_file,
         }),
       )
@@ -262,10 +263,19 @@ export function AdultMovieWall({
     const kw = searchQuery.trim().toLowerCase()
     const map = new Map<
       string,
-      { name: string; items: AdultMovieItem[]; cover: string; latestMtime: number; latestDate: string }
+      {
+        name: string
+        items: AdultMovieItem[]
+        cover: string
+        latestMtime: number
+        latestDate: string
+        uncensoredCount: number
+        subCount: number
+      }
     >()
     for (const it of allItems) {
       const acts = it.actresses.length > 0 ? it.actresses : ['未知']
+      const itTags = tagsMap.get(it.rel)
       for (const act of acts) {
         let g = map.get(act)
         if (!g) {
@@ -275,10 +285,14 @@ export function AdultMovieWall({
             cover: it.poster_url || '',
             latestMtime: it.mtime || 0,
             latestDate: it.date || '',
+            uncensoredCount: 0,
+            subCount: 0,
           }
           map.set(act, g)
         }
         g.items.push(it)
+        if (itTags?.isUncensored) g.uncensoredCount += 1
+        if (itTags?.hasSub) g.subCount += 1
         if ((it.mtime || 0) >= g.latestMtime) {
           g.latestMtime = it.mtime || 0
           if (it.poster_url) g.cover = it.poster_url
@@ -310,7 +324,7 @@ export function AdultMovieWall({
       if (b.items.length !== a.items.length) return b.items.length - a.items.length
       return b.latestMtime - a.latestMtime
     })
-  }, [allItems, searchQuery, actressSortBy])
+  }, [allItems, tagsMap, searchQuery, actressSortBy])
 
   const showingActressWall = wallMode === 'actress' && !activeActress
 
@@ -711,6 +725,20 @@ export function AdultMovieWall({
                     </div>
                   )}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
+                  {(g.uncensoredCount > 0 || g.subCount > 0) && (
+                    <div className="pointer-events-none absolute left-2 top-2 flex flex-wrap gap-1 max-w-[65%]">
+                      {g.uncensoredCount > 0 && (
+                        <span className="tnum rounded bg-fuchsia-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          无码 {g.uncensoredCount}
+                        </span>
+                      )}
+                      {g.subCount > 0 && (
+                        <span className="tnum rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          中字 {g.subCount}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div className="absolute right-2 top-2">
                     <span className="tnum rounded-md bg-rose-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow">
                       {g.items.length} 部
@@ -1127,7 +1155,7 @@ export function AdultMovieWall({
                   </h3>
                   <div className="space-y-1.5">
                     {selected.videos.map((v) => {
-                      const vt = parseAdultVideoTags(v.name, v.rel)
+                      const vt = parseAdultVideoTags(v.name, v.rel, v.orig_names?.length ? v.orig_names : selected.orig_names)
                       return (
                       <div
                         key={v.rel}

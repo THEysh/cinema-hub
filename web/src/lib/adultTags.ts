@@ -40,15 +40,22 @@ export function parseAdultTags(opts: {
   rel?: string
   name?: string
   code?: string
-  videos?: Array<{ name?: string; rel?: string }>
+  videos?: Array<{ name?: string; rel?: string; orig_names?: string[] }>
+  origNames?: string[]
   hasSubFile?: boolean
 }): ParsedAdultTags {
   const parts: string[] = []
   if (opts.rel) parts.push(opts.rel)
   if (opts.name) parts.push(opts.name)
   if (opts.code) parts.push(opts.code)
+  for (const nm of opts.origNames || []) {
+    if (nm) parts.push(nm)
+  }
   for (const v of opts.videos || []) {
     if (v.name) parts.push(v.name)
+    for (const nm of v.orig_names || []) {
+      if (nm) parts.push(nm)
+    }
   }
   const combined = parts.join(' ')
 
@@ -85,6 +92,6 @@ export function parseAdultTags(opts: {
 }
 
 /** 单个视频文件的轻量标签解析（供详情弹窗多文件行与目录浏览卡片复用）。 */
-export function parseAdultVideoTags(name: string, rel?: string): ParsedAdultTags {
-  return parseAdultTags({ name, rel })
+export function parseAdultVideoTags(name: string, rel?: string, origNames?: string[]): ParsedAdultTags {
+  return parseAdultTags({ name, rel, origNames })
 }

@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom'
 import { Check, CheckSquare, Film, FolderOpen, LayoutGrid, Lock, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, apiUrl, resolvePortalUrls, waitAsyncJob } from '@/lib/api'
+import { parseTorrentTags, type ParsedTorrentTags } from '@/lib/torrentTags'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -107,6 +108,24 @@ export function LibraryPage() {
 
   const groups = libQ.data?.groups || []
   const mediaGroups = useMemo(() => groups.filter((g) => g.kind !== 'adult'), [groups])
+  const mediaTagsMap = useMemo(() => {
+    const resRank = (r?: string) => (r === '4K' ? 3 : r === '1080p' ? 2 : r === '720p' ? 1 : 0)
+    const hdrRank = (h?: string) => (h === 'DV' ? 3 : h === 'HDR10+' ? 2 : h === 'HDR' ? 1 : 0)
+    const m = new Map<string, ParsedTorrentTags>()
+    for (const g of mediaGroups) {
+      const best: ParsedTorrentTags = {}
+      for (const it of g.items || []) {
+        const t = parseTorrentTags(it.src || '')
+        if (resRank(t.res) > resRank(best.res)) best.res = t.res
+        if (hdrRank(t.hdr) > hdrRank(best.hdr)) best.hdr = t.hdr
+        if (t.source === 'REMUX') best.source = 'REMUX'
+        else if (!best.source && t.source) best.source = t.source
+        if (!best.audio && t.audio) best.audio = t.audio
+      }
+      m.set(g.key, best)
+    }
+    return m
+  }, [mediaGroups])
   const selected = useMemo(
     () => (selectedKey ? mediaGroups.find((g) => g.key === selectedKey) ?? null : null),
     [mediaGroups, selectedKey],
@@ -425,6 +444,7 @@ export function LibraryPage() {
           {filteredMedia.map((g) => {
             const img = g.poster ? apiUrl(g.poster) : ''
             const checked = batchMode && selectedKeys.has(g.key)
+            const mtags = mediaTagsMap.get(g.key)
             return (
               <button
                 key={g.key}
@@ -466,6 +486,36 @@ export function LibraryPage() {
                     >
                       <Check className="h-3.5 w-3.5" />
                     </span>
+                  )}
+
+                  {mtags && (mtags.res || mtags.hdr || mtags.source === 'REMUX') && (
+                    <div
+                      className={cn(
+                        'pointer-events-none absolute top-2 flex flex-wrap gap-1 max-w-[78%]',
+                        batchMode ? 'left-9' : 'left-2',
+                      )}
+                    >
+                      {mtags.res === '4K' && (
+                        <span className="rounded bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          4K
+                        </span>
+                      )}
+                      {mtags.res === '1080p' && (
+                        <span className="rounded bg-slate-800/85 px-1.5 py-0.5 text-[10px] font-semibold text-slate-100 border border-white/15 shadow backdrop-blur-sm">
+                          1080p
+                        </span>
+                      )}
+                      {mtags.hdr && (
+                        <span className="rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950 shadow backdrop-blur-sm">
+                          {mtags.hdr}
+                        </span>
+                      )}
+                      {mtags.source === 'REMUX' && (
+                        <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          REMUX
+                        </span>
+                      )}
+                    </div>
                   )}
 
                   {g.failed ? (
