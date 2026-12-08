@@ -192,6 +192,48 @@ def main():
                                     "state": "stalledDL"}, now),
           "刚加 10 分钟 → 还在宽限期")
 
+    print("\n[8] 优胜劣汰：高产保护 + 低产换血 + 抢占式让位")
+    # 8a. 满 keep_hours 但仍在高速上传（>= 200KB/s）→ 延期保护不删
+    reset({"g" * 40: item("高产神种", size=50 * 1024 ** 3)})
+    brush._cfg["keep_hours"] = 24
+    hot_row = row("g" * 40, "高产神种", "/data/brush", 1.0, seeding=26 * 3600,
+                  state="uploading", size=50 * 1024 ** 3)
+    hot_row["upspeed"] = 500 * 1024
+    qb = FakeQB([hot_row])
+    brush._qb = qb
+    brush._drop = fake_drop(qb)
+    brush._disk_state = lambda progress=None: [
+        {"id": "d1", "root": "/data", "dir": "/data/brush",
+         "free": 1000 * 1024 ** 3, "quota": 500 * 1024 ** 3, "used": 50 * 1024 ** 3}]
+    check(brush.clean() == 0, "满 24h 但 500KB/s 高速上传 → 保护不删")
+
+    # 8b. 低产种（做种 >= 2h 且连续 30 分钟 < 50KB/s）→ 低产换血
+    it_low = {"low_up_since": now - 2000}
+    check(brush._is_low_yield_stale(it_low, {"progress": 1.0, "seeding_time": 3 * 3600,
+                                             "upspeed": 5 * 1024, "state": "stalledUP"}, now),
+          "做种 3h 且持续 30min 低速 → 低产换血")
+    check(not brush._is_low_yield_stale(dict(it_low), {"progress": 1.0, "seeding_time": 3 * 3600,
+                                                       "upspeed": 300 * 1024, "state": "uploading"}, now),
+          "高速上传 300KB/s → 绝不误判低产")
+
+    # 8c. 配额满时抢占式换血：只踢低速老种，绝不踢高速种
+    reset({"h" * 40: item("高速种", size=80 * 1024 ** 3),
+           "l" * 40: item("低速种", size=80 * 1024 ** 3)})
+    r_hi = row("h" * 40, "高速种", "/data/brush", 1.0, seeding=5000, state="uploading", size=80 * 1024 ** 3)
+    r_hi["upspeed"] = 800 * 1024
+    r_lo = row("l" * 40, "低速种", "/data/brush", 1.0, seeding=5000, state="stalledUP", size=80 * 1024 ** 3)
+    r_lo["upspeed"] = 10 * 1024
+    qb = FakeQB([r_hi, r_lo])
+    brush._qb = qb
+    p_order = []
+    brush._drop = fake_drop(qb, p_order)
+    brush._disk_state = lambda progress=None: [
+        {"id": "d1", "root": "/data", "dir": "/data/brush",
+         "free": 500 * 1024 ** 3, "quota": 160 * 1024 ** 3, "used": 160 * 1024 ** 3}]
+    ok_pre = brush._preempt_for_candidate(60 * 1024 ** 3)
+    check(ok_pre and [o[0] for o in p_order] == ["lllll"],
+          "配额满时仅淘汰低速种 l、保留高速种 h", p_order)
+
     print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
                   else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
     for m in FAILED:

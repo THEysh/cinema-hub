@@ -2178,14 +2178,18 @@ def _is_dead(it, info, now):
             and avail <= 0.05)
 
 
-def _is_red_ocean_stale(it, info, now):
-    """已完成做种的「红海低速」提前淘汰判定（把空间和带宽腾给新发免费热种）。
+# 高产保护阈值（>= 200 KB/s 的刷流种受保护，不因到期或抢占被提前踢掉）
+_HIGH_UP_PROTECT_BPS = 200 * 1024
+# 低产淘汰阈值（< 50 KB/s 视为低产）
+_LOW_UP_STALE_BPS = 50 * 1024
 
-    同时满足才淘汰：
-      1. 已完成（progress >= 0.999）且不在暂停态；
-      2. 至少已做种 3 小时（不误杀刚下完还在起速的新种）；
-      3. 已经沦为红海：总做种 >= 30 且 做种/下载比 >= 15（如 225 人抢 3 人）；
-      4. 当前上传 < 50 KB/s，且连续低速满 30 分钟（或已做种 >= 6 小时且上传 < 20 KB/s）。
+
+def _is_low_yield_stale(it, info, now):
+    """已完成做种的「低产换血」判定：直接以真实上传产出为准，不再只卡红海比。
+
+    - 正在高速上传（>= 50 KB/s）的种立即清零低速计时，坚决留住；
+    - 已做种 >= 2 小时且连续 30 分钟上传 < 50 KB/s → 低产淘汰；
+    - 兜底（重启后首轮）：已做种 >= 6 小时且上传 < 20 KB/s，或做种 >= 4 小时且红海比 >= 15 且上传 < 20 KB/s → 立刻换血。
     """
     if str(info.get("state") or "") in _PAUSED_STATES:
         return False
@@ -2200,20 +2204,20 @@ def _is_red_ocean_stale(it, info, now):
     if progress < 0.999:
         it.pop("low_up_since", None)
         return False
-    if upspeed >= 50 * 1024:
+    if upspeed >= _LOW_UP_STALE_BPS:
         it["low_up_since"] = 0.0
         return False
     low_since = float(it.get("low_up_since") or 0)
     if low_since <= 0:
         it["low_up_since"] = now
         low_since = now
-    if seeding < 3 * 3600:
-        return False
-    if seeds < 30 or (seeds / float(max(1, leech))) < 15.0:
+    if seeding < 2 * 3600:
         return False
     if (now - low_since) >= 1800:
         return True
     if seeding >= 6 * 3600 and upspeed < 20 * 1024:
+        return True
+    if seeding >= 4 * 3600 and upspeed < 20 * 1024 and seeds >= 30 and (seeds / float(max(1, leech))) >= 15.0:
         return True
     return False
 
@@ -2286,15 +2290,17 @@ def clean():
             acted += _drop(h, "免费已结束仍未下完")
             continue
         if progress >= 0.999 and seeding >= keep_sec:
-            acted += _drop(h, "做种到期")
-            continue
+            # 高产保护：满 keep_hours 时如果仍在高速飙上传（>= 200 KB/s），自动延期继续赚上传
+            if float(info.get("upspeed") or 0) < _HIGH_UP_PROTECT_BPS:
+                acted += _drop(h, "做种到期")
+                continue
         # ★ 死种清理（2026-11-06）：见 `_is_dead()`。
         if _is_dead(it, info, now):
             acted += _drop(h, "死种（0%无源）")
             continue
-        # ★ 红海低速种提前换血：已做种较久、彻底沦为红海且长期几乎 0 上传，提前腾出空间给新热种
-        if _is_red_ocean_stale(it, info, now):
-            acted += _drop(h, "红海低速（提前换血）")
+        # ★ 低产种提前换血：已做种较久且持续低速上传，提前腾出空间给新热种
+        if _is_low_yield_stale(it, info, now):
+            acted += _drop(h, "低产换血（长期低速）")
             continue
     if frozen:
         # 配额删除同样冻结：它删的正是「已完成、正在做种」的种 —— 一删就不只
@@ -2508,6 +2514,63 @@ def _downloading_count():
     return cnt
 
 
+def _preempt_for_candidate(need_bytes):
+    """配额不足时，为高分新热种执行「抢占式换血」：
+    仅淘汰已完成且低速（< 100 KB/s、至少已做种 30 分钟、非保留）的老种，
+    绝不动正在下载或高速上传（>= 100 KB/s）的种；且先算总可腾空间够用才动手。
+    """
+    if not _qb or need_bytes <= 0:
+        return False
+    alive, ok = _qb_brush_map()
+    if not ok:
+        return False
+    min_free = float(_cfg["min_free_after_gb"]) * 1024 ** 3
+    for ds in _disk_state():
+        # 检查该盘物理空间是否够（即便腾空 brush 也不可能装下的超大种直接跳过）
+        ds_norm = _norm_p(ds["dir"])
+        evictable = []
+        with _lock:
+            snap_items = list(_state["items"].items())
+        for h, it in snap_items:
+            if h in _keeps:
+                continue
+            dr = _norm_p(it.get("dir"))
+            sp = _norm_p(it.get("save_path"))
+            if not (dr == ds_norm or dr.startswith(ds_norm + "/") or sp == ds_norm or sp.startswith(ds_norm + "/")):
+                continue
+            info = alive.get(h) or {}
+            if float(info.get("progress") or 0) < 0.999:
+                continue
+            up = float(info.get("upspeed") or 0)
+            if up >= 100 * 1024:
+                continue               # 高产/中高速上传中的种受保护
+            seeding = float(info.get("seeding_time") or 0)
+            if seeding < 1800:
+                continue               # 刚下完不到 30 分钟的种先给起速机会
+            sz = int(info.get("size") or it.get("size") or 0)
+            if sz > 0:
+                evictable.append((up, -seeding, sz, h))
+        if not evictable:
+            continue
+        room_now = min(ds["quota"] - ds["used"], ds["free"] - min_free)
+        shortfall = need_bytes - max(0, room_now)
+        if shortfall <= 0:
+            return True
+        if sum(x[2] for x in evictable) < shortfall:
+            continue                   # 全部低产种加起来都不够装这个新种，不动
+        # 按「上传速度最低 → 做种最久」逐个淘汰直到凑够空间
+        evictable.sort()
+        freed = 0
+        for _, _, sz, h in evictable:
+            if freed >= shortfall:
+                break
+            if _drop(h, "让位新热种（低产换血）"):
+                freed += sz
+        if freed >= shortfall:
+            return True
+    return False
+
+
 def _auto_fill():
     """有空下载槽就补种。搜馒头有最小间隔，避免触发「請求過於頻繁」。"""
     if _proxy_blocked():
@@ -2549,14 +2612,16 @@ def _auto_fill():
                                      float(cands[0].get("score") or 0)))
             break          # 已按得分倒序，后面只会更低
         if _pick_disk(int(c["size"])) is None:
-            room = _room_bytes()
-            smallest = min(int(x["size"]) for x in cands if x.get("size")) if cands else 0
-            _state["idle_why"] = (
-                "磁盘配额放不下：配额还剩 %.0f GB，最小的候选要 %.0f GB"
-                % (max(0, room if room is not None else 0) / 1024.0 ** 3,
-                   smallest / 1024.0 ** 3)
-                if room is not None else "磁盘配额放不下，而且盘信息读不到")
-            continue       # 跳过这个放不下的大种，继续看后面更小的候选
+            # 配额放不下时尝试「抢占式换血」：仅淘汰低速老种给高分新种腾空间，不动高产种
+            if not (_preempt_for_candidate(int(c["size"])) and _pick_disk(int(c["size"])) is not None):
+                room = _room_bytes()
+                smallest = min(int(x["size"]) for x in cands if x.get("size")) if cands else 0
+                _state["idle_why"] = (
+                    "磁盘配额放不下：配额还剩 %.0f GB，最小的候选要 %.0f GB"
+                    % (max(0, room if room is not None else 0) / 1024.0 ** 3,
+                       smallest / 1024.0 ** 3)
+                    if room is not None else "磁盘配额放不下，而且盘信息读不到")
+                continue       # 跳过这个放不下的大种，继续看后面更小的候选
         ok, msg = add(c["tid"], by="auto")
         if ok:
             added += 1
