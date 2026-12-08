@@ -6044,6 +6044,11 @@ def _adult_movies_list_uncached():
                 poster_url = "/api/adult/thumb?rel=" + urllib.parse.quote(vids[0]["rel"], safe="/")
             fanart_url = _img_url("fanart.jpg")
 
+            has_sub_file = any(
+                os.path.splitext(fn)[1].lower() in (".srt", ".ass", ".ssa", ".vtt", ".sub")
+                for fn in file_names if not fn.startswith(".")
+            )
+
             items.append({
                 "code": jv["code"],
                 "title": jv["title"],
@@ -6057,6 +6062,7 @@ def _adult_movies_list_uncached():
                 "mtime": latest_mtime,
                 "poster_url": poster_url,
                 "fanart_url": fanart_url,
+                "has_sub_file": has_sub_file,
                 "video_count": len(vids),
                 "total_size": total_size,
                 "videos": vids,

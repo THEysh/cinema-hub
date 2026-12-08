@@ -40,6 +40,7 @@ import {
 } from '@/lib/api'
 import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
+import { parseAdultVideoTags } from '@/lib/adultTags'
 import { restoreScrollWhenReady } from '@/lib/scrollMemory'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -1003,6 +1004,7 @@ export function AdultFolderBrowser({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {videos.map((v, idx) => {
                   const checked = batchMode && selectedRels.has(v.rel)
+                  const vtags = parseAdultVideoTags(v.name, v.rel)
                   return (
                   <div
                     key={v.rel}
@@ -1042,7 +1044,22 @@ export function AdultFolderBrowser({
                       )}
 
                       {/* Top Badges */}
-                      <div className="absolute left-2 top-2 flex items-center gap-1">
+                      <div className="absolute left-2 top-2 flex flex-wrap items-center gap-1 max-w-[calc(100%-36px)]">
+                        {vtags.isUncensored && (
+                          <span className="rounded-md bg-fuchsia-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                            {vtags.mosaic}
+                          </span>
+                        )}
+                        {vtags.hasSub && (
+                          <span className="rounded-md bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                            中字
+                          </span>
+                        )}
+                        {vtags.res === '4K' && (
+                          <span className="rounded-md bg-blue-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                            4K
+                          </span>
+                        )}
                         <span className="rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 backdrop-blur-sm border border-white/10">
                           {v.ext}
                         </span>

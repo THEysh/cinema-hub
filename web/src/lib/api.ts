@@ -1448,6 +1448,7 @@ export interface AdultMovieItem {
   mtime: number
   poster_url: string
   fanart_url?: string
+  has_sub_file?: boolean
   video_count: number
   total_size: number
   videos: Array<{

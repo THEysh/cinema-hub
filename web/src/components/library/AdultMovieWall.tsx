@@ -31,6 +31,7 @@ import {
 } from '@/lib/api'
 import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
+import { parseAdultTags, parseAdultVideoTags, type ParsedAdultTags } from '@/lib/adultTags'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -62,6 +63,9 @@ export function AdultMovieWall({
   const [wallMode, setWallMode] = useState<'actress' | 'all'>('actress')
   const [sortBy, setSortBy] = useState<'recent' | 'date' | 'code'>('recent')
   const [actressSortBy, setActressSortBy] = useState<'count' | 'recent' | 'name'>('count')
+  const [mosaicFilter, setMosaicFilter] = useState<'all' | 'uncensored' | 'censored'>('all')
+  const [onlySub, setOnlySub] = useState(false)
+  const [only4k, setOnly4k] = useState(false)
   const [localActress, setLocalActress] = useState('')
   const activeActress = controlledActress !== undefined ? controlledActress : localActress
   const prevActressRef = useRef(activeActress)
@@ -186,9 +190,27 @@ export function AdultMovieWall({
   const allItems = moviesQ.data?.items || []
   const unscraped = moviesQ.data?.unscraped || 0
 
-  const filtered = useMemo(() => {
+  const tagsMap = useMemo(() => {
+    const m = new Map<string, ParsedAdultTags>()
+    for (const it of allItems) {
+      m.set(
+        it.rel,
+        parseAdultTags({
+          rel: it.rel,
+          name: it.name,
+          code: it.code,
+          videos: it.videos,
+          hasSubFile: it.has_sub_file,
+        }),
+      )
+    }
+    return m
+  }, [allItems])
+
+  // 当前范围（某主角或全部影片）下各快捷标签的数量统计
+  const scopeBase = useMemo(() => {
     const kw = searchQuery.trim().toLowerCase()
-    const list = allItems.filter((it) => {
+    return allItems.filter((it) => {
       if (activeActress) {
         const acts = it.actresses.length > 0 ? it.actresses : ['未知']
         if (!acts.includes(activeActress)) return false
@@ -201,12 +223,39 @@ export function AdultMovieWall({
       if (it.genres.some((g) => g.toLowerCase().includes(kw))) return true
       return false
     })
+  }, [allItems, searchQuery, activeActress])
+
+  const tagCounts = useMemo(() => {
+    let uncensored = 0
+    let censored = 0
+    let sub = 0
+    let k4 = 0
+    for (const it of scopeBase) {
+      const t = tagsMap.get(it.rel)
+      if (!t) continue
+      if (t.isUncensored) uncensored++
+      else censored++
+      if (t.hasSub) sub++
+      if (t.res === '4K') k4++
+    }
+    return { total: scopeBase.length, uncensored, censored, sub, k4 }
+  }, [scopeBase, tagsMap])
+
+  const filtered = useMemo(() => {
+    const list = scopeBase.filter((it) => {
+      const t = tagsMap.get(it.rel)
+      if (mosaicFilter === 'uncensored' && !t?.isUncensored) return false
+      if (mosaicFilter === 'censored' && t?.isUncensored) return false
+      if (onlySub && !t?.hasSub) return false
+      if (only4k && t?.res !== '4K') return false
+      return true
+    })
     return [...list].sort((a, b) => {
       if (sortBy === 'date') return (b.date || '').localeCompare(a.date || '')
       if (sortBy === 'code') return a.code.localeCompare(b.code)
       return (b.mtime || 0) - (a.mtime || 0)
     })
-  }, [allItems, searchQuery, activeActress, sortBy])
+  }, [scopeBase, tagsMap, mosaicFilter, onlySub, only4k, sortBy])
 
   // 按主角聚合：一部多人共演片（有 A 也有 B）会同时出现在 A 和 B 的名下；无演员归入「未知」
   const actressGroups = useMemo(() => {
@@ -520,6 +569,86 @@ export function AdultMovieWall({
         </div>
       </div>
 
+      {/* Quick Tag Filter Bar (for All Movies & Actress Detail views) */}
+      {!showingActressWall && scopeBase.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setMosaicFilter('all')}
+            className={cn(
+              'tnum rounded-lg border px-2.5 py-1 font-medium transition-colors cursor-pointer',
+              mosaicFilter === 'all'
+                ? 'border-rose-400/50 bg-rose-500/20 text-rose-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            全部 {tagCounts.total}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMosaicFilter((v) => (v === 'uncensored' ? 'all' : 'uncensored'))}
+            className={cn(
+              'tnum rounded-lg border px-2.5 py-1 font-medium transition-colors cursor-pointer',
+              mosaicFilter === 'uncensored'
+                ? 'border-fuchsia-400/55 bg-fuchsia-500/25 text-fuchsia-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            无码/破解 {tagCounts.uncensored}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMosaicFilter((v) => (v === 'censored' ? 'all' : 'censored'))}
+            className={cn(
+              'tnum rounded-lg border px-2.5 py-1 font-medium transition-colors cursor-pointer',
+              mosaicFilter === 'censored'
+                ? 'border-slate-400/50 bg-slate-500/25 text-slate-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            有码 {tagCounts.censored}
+          </button>
+          <span className="mx-0.5 h-4 w-px bg-white/10" />
+          <button
+            type="button"
+            onClick={() => setOnlySub((v) => !v)}
+            className={cn(
+              'tnum rounded-lg border px-2.5 py-1 font-medium transition-colors cursor-pointer',
+              onlySub
+                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            仅中字 {tagCounts.sub}
+          </button>
+          <button
+            type="button"
+            onClick={() => setOnly4k((v) => !v)}
+            className={cn(
+              'tnum rounded-lg border px-2.5 py-1 font-medium transition-colors cursor-pointer',
+              only4k
+                ? 'border-blue-400/50 bg-blue-500/20 text-blue-100'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+            )}
+          >
+            仅 4K {tagCounts.k4}
+          </button>
+          {(mosaicFilter !== 'all' || onlySub || only4k) && (
+            <button
+              type="button"
+              onClick={() => {
+                setMosaicFilter('all')
+                setOnlySub(false)
+                setOnly4k(false)
+              }}
+              className="rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+            >
+              重置筛选
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Poster Wall Grid (Actress Wall OR Movie Poster Wall) */}
       {moviesQ.isLoading ? (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
@@ -633,6 +762,7 @@ export function AdultMovieWall({
         >
           {filtered.map((it) => {
             const checked = batchMode && selectedRels.has(it.rel)
+            const tags = tagsMap.get(it.rel)
             return (
               <button
                 key={it.rel}
@@ -675,6 +805,32 @@ export function AdultMovieWall({
                     >
                       <Check className="h-3.5 w-3.5" />
                     </span>
+                  )}
+
+                  {/* Top-left / top-right spec badges (无码破解 / 流出 / 无码 · 中字 · 4K) */}
+                  {tags && (tags.isUncensored || tags.hasSub || tags.res === '4K') && (
+                    <div
+                      className={cn(
+                        'pointer-events-none absolute top-2 z-10 flex flex-wrap gap-1 max-w-[calc(100%-16px)]',
+                        batchMode ? 'left-9' : 'left-2',
+                      )}
+                    >
+                      {tags.isUncensored && (
+                        <span className="rounded bg-fuchsia-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          {tags.mosaic}
+                        </span>
+                      )}
+                      {tags.hasSub && (
+                        <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          中字
+                        </span>
+                      )}
+                      {tags.res === '4K' && (
+                        <span className="rounded bg-blue-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow backdrop-blur-sm">
+                          4K
+                        </span>
+                      )}
+                    </div>
                   )}
 
                   <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1 text-[10px]">
@@ -781,6 +937,32 @@ export function AdultMovieWall({
                 <div className="min-w-0 flex-1 space-y-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="primary">JAV · {selected.code}</Badge>
+                    {(() => {
+                      const st = tagsMap.get(selected.rel)
+                      if (!st) return null
+                      return (
+                        <>
+                          <span
+                            className={cn(
+                              'inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold',
+                              st.isUncensored
+                                ? 'border-fuchsia-400/50 bg-fuchsia-500/20 text-fuchsia-200'
+                                : 'border-white/15 bg-white/[0.06] text-slate-300',
+                            )}
+                          >
+                            {st.mosaic}
+                          </span>
+                          {st.hasSub && <Badge variant="ok">中字</Badge>}
+                          {st.res && (
+                            <Badge variant={st.res === '4K' ? 'primary' : 'default'}>
+                              {st.res === '4K' ? '4K' : st.res.toUpperCase()}
+                            </Badge>
+                          )}
+                          {st.fps60 && <Badge variant="warn">60fps</Badge>}
+                          {st.hdr && <Badge variant="default">{st.hdr}</Badge>}
+                        </>
+                      )
+                    })()}
                     {selected.date && <Badge variant="muted">{selected.date}</Badge>}
                     {selected.studio && <Badge variant="default">{selected.studio}</Badge>}
                     {selected.total_size > 0 && (
@@ -944,13 +1126,32 @@ export function AdultMovieWall({
                     视频文件 ({selected.videos.length})
                   </h3>
                   <div className="space-y-1.5">
-                    {selected.videos.map((v) => (
+                    {selected.videos.map((v) => {
+                      const vt = parseAdultVideoTags(v.name, v.rel)
+                      return (
                       <div
                         key={v.rel}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs"
                       >
                         <div className="min-w-0 flex-1">
-                          <p className="truncate font-mono text-[11px] text-slate-200">{v.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {vt.isUncensored && (
+                              <span className="rounded bg-fuchsia-500/25 border border-fuchsia-400/40 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-200">
+                                {vt.mosaic}
+                              </span>
+                            )}
+                            {vt.hasSub && (
+                              <span className="rounded bg-emerald-500/20 border border-emerald-400/35 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200">
+                                中字
+                              </span>
+                            )}
+                            {vt.res && (
+                              <span className="rounded bg-blue-500/20 border border-blue-400/35 px-1.5 py-0.5 text-[10px] font-medium text-blue-200">
+                                {vt.res === '4K' ? '4K' : vt.res.toUpperCase()}
+                              </span>
+                            )}
+                            <p className="truncate font-mono text-[11px] text-slate-200">{v.name}</p>
+                          </div>
                           <p className="tnum text-[10px] text-slate-500">
                             {v.ext} · {fmtBytes(v.size)}
                           </p>
@@ -970,7 +1171,8 @@ export function AdultMovieWall({
                           </Button>
                         </div>
                       </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}
