@@ -1147,7 +1147,7 @@ export function BrushSection() {
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
                 {enabled
-                  ? `自动抢首发免费种（并发上限 ${st?.config?.max_active ?? 3} 个），免费到期未完自动止损，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
+                  ? `自动抢首发免费种（同时下载并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
             </div>
@@ -1385,8 +1385,8 @@ export function BrushSection() {
 
               <label className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
-                  <span>自动并发上限 (1~10)</span>
-                  <span className="text-[10px] text-slate-500">手动加种不限</span>
+                  <span>同时下载并发 (1~10)</span>
+                  <span className="text-[10px] text-slate-500">下完转做种不占名额</span>
                 </span>
                 <Input
                   type="number"

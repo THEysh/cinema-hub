@@ -2178,6 +2178,46 @@ def _is_dead(it, info, now):
             and avail <= 0.05)
 
 
+def _is_red_ocean_stale(it, info, now):
+    """已完成做种的「红海低速」提前淘汰判定（把空间和带宽腾给新发免费热种）。
+
+    同时满足才淘汰：
+      1. 已完成（progress >= 0.999）且不在暂停态；
+      2. 至少已做种 3 小时（不误杀刚下完还在起速的新种）；
+      3. 已经沦为红海：总做种 >= 30 且 做种/下载比 >= 15（如 225 人抢 3 人）；
+      4. 当前上传 < 50 KB/s，且连续低速满 30 分钟（或已做种 >= 6 小时且上传 < 20 KB/s）。
+    """
+    if str(info.get("state") or "") in _PAUSED_STATES:
+        return False
+    try:
+        progress = float(info.get("progress") or 0)
+        seeding = float(info.get("seeding_time") or 0)
+        upspeed = float(info.get("upspeed") or 0)
+        seeds = int(info.get("num_complete") or 0)
+        leech = int(info.get("num_incomplete") or 0)
+    except (TypeError, ValueError):
+        return False
+    if progress < 0.999:
+        it.pop("low_up_since", None)
+        return False
+    if upspeed >= 50 * 1024:
+        it["low_up_since"] = 0.0
+        return False
+    low_since = float(it.get("low_up_since") or 0)
+    if low_since <= 0:
+        it["low_up_since"] = now
+        low_since = now
+    if seeding < 3 * 3600:
+        return False
+    if seeds < 30 or (seeds / float(max(1, leech))) < 15.0:
+        return False
+    if (now - low_since) >= 1800:
+        return True
+    if seeding >= 6 * 3600 and upspeed < 20 * 1024:
+        return True
+    return False
+
+
 def clean():
     """一轮清理。返回动作条数。
 
@@ -2252,6 +2292,10 @@ def clean():
         if _is_dead(it, info, now):
             acted += _drop(h, "死种（0%无源）")
             continue
+        # ★ 红海低速种提前换血：已做种较久、彻底沦为红海且长期几乎 0 上传，提前腾出空间给新热种
+        if _is_red_ocean_stale(it, info, now):
+            acted += _drop(h, "红海低速（提前换血）")
+            continue
     if frozen:
         # 配额删除同样冻结：它删的正是「已完成、正在做种」的种 —— 一删就不只
         # 是停了下载，连上传也没了。磁盘告急由页面提示 + 用户手动清理。
@@ -2273,8 +2317,10 @@ def clean():
             if dr == ds_norm or dr.startswith(ds_norm + "/") or sp == ds_norm or sp.startswith(ds_norm + "/"):
                 info = alive.get(h) or {}
                 if float(info.get("progress") or 0) >= 0.999:
-                    alive_done.append((float(info.get("seeding_time") or 0), h))
-        for _, h in sorted(alive_done, reverse=True):
+                    # 优先淘汰低速（<50KB/s）老种，保留正在高速上传的种
+                    low_up = 1 if float(info.get("upspeed") or 0) < 50 * 1024 else 0
+                    alive_done.append((low_up, float(info.get("seeding_time") or 0), h))
+        for _, _, h in sorted(alive_done, reverse=True):
             if over <= 0:
                 break
             with _lock:
@@ -2434,8 +2480,36 @@ def _active_count():
     return len(_state["items"])
 
 
+def _downloading_count():
+    """正在下载中的刷流种数量（progress < 99.9%）。下完转入做种不再占下载并发槽位，
+    总占用由磁盘配额（quota_ratio / min_free_after_gb）兜底控制。"""
+    with _lock:
+        items = dict(_state["items"])
+    if not items:
+        return 0
+    if not _qb:
+        return len(items)
+    alive, ok = _qb_brush_map()
+    if not ok:
+        return len(items)
+    cnt = 0
+    for h in items:
+        if h in _keeps:
+            continue
+        info = alive.get(h)
+        if not info:
+            cnt += 1
+            continue
+        try:
+            if float(info.get("progress") or 0) < 0.999:
+                cnt += 1
+        except (TypeError, ValueError):
+            cnt += 1
+    return cnt
+
+
 def _auto_fill():
-    """有空槽就补种。搜馒头有最小间隔，避免触发「請求過於頻繁」。"""
+    """有空下载槽就补种。搜馒头有最小间隔，避免触发「請求過於頻繁」。"""
     if _proxy_blocked():
         nv = _net_view()
         _state["idle_why"] = (
@@ -2447,7 +2521,13 @@ def _auto_fill():
     if now - float(_state["last_api"]) < float(_cfg["api_gap_sec"]):
         return 0
     _state["last_api"] = now
-    need = int(_cfg["max_active"]) - _active_count()
+    max_dl = int(_cfg["max_active"])
+    # 安全总任务上限：防止小体积免费种无限堆积，总占用仍以磁盘配额为准
+    max_total = max(20, max_dl * 5)
+    if _active_count() >= max_total:
+        _state["idle_why"] = ""
+        return 0
+    need = min(max_dl - _downloading_count(), max_total - _active_count())
     if need <= 0:
         _state["idle_why"] = ""
         return 0
