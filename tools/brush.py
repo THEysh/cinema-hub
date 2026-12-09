@@ -98,6 +98,9 @@ DEFAULTS = {
     # ★ 刷流上传优先调度：队列置顶 + 上行高峰期自动让路（平时全员不限速，拥堵时保障刷流种吃满上行）
     "upload_prio_enabled": True,
     "upload_cap_mbps": 0,      # 家宽上行参考值（Mbps）；0 = 按历史实测峰值自动估算（下限 30 Mbps）
+    # ★ 用户下载优先 · 刷流下行自动避让：检测到普通影片下载时，置顶用户任务 + 刷流下载限速 1 MB/s + 暂缓拉新
+    "dl_yield_enabled": True,
+    "dl_yield_mbps": 1.0,      # 避让期间刷流种下载软上限（MB/s，默认 1 MB/s，不断连且不影响已做种上传）
 }
 
 _lock = threading.RLock()   # RLock：读侧也要加锁（见 _disk_state），
@@ -2580,6 +2583,15 @@ def _auto_fill():
             "已触发自动保护暂停补种，恢复家宽直连后自动继续"
         )
         return 0
+    if _dl_yield_active():
+        with _lock:
+            u_cnt = int(_DL_YIELD.get("user_dl_count") or 0)
+            lim = float(_DL_YIELD.get("limit_mbps") or 1.0)
+        _state["idle_why"] = (
+            f"检测到 {u_cnt} 部普通影片正在下载，已自动避让"
+            f"（刷流下载限 {lim:g} MB/s 并暂缓拉新，下完自动恢复）"
+        )
+        return 0
     now = time.time()
     if now - float(_state["last_api"]) < float(_cfg["api_gap_sec"]):
         return 0
@@ -2881,6 +2893,207 @@ def _upload_prio_tick():
         _UP_PRIO["updated"] = now
 
 
+# ----------------------------------------------------------------------------
+# 用户下载优先 · 刷流下行自动避让（用户任务 topPrio 置顶 + 刷流下载软限速 + 暂缓拉新）
+# ----------------------------------------------------------------------------
+# 设计原则：
+#   1. 平时无普通影片下载时，刷流种按策略原限速（默认 0 不限速）全速跑。
+#   2. 检测到非 brush 标签的普通影片正在下载（downloading/forcedDL/metaDL/stalledDL/queuedDL 等）：
+#        - 排队层面：对新出现的用户下载任务调 qB topPrio 置顶，绝不被刷流种挤进排队；
+#        - 带宽层面：对正在下载的 brush 刷流种调 setDownloadLimit 压到 dl_yield_mbps（默认 1 MB/s），
+#          不断连且完全不影响已下完正在做种的刷流种满速上传；
+#        - 拉新层面：_auto_fill() 见 _dl_yield_active() 为真即暂缓抢新刷流种。
+#   3. 用户影片全部下完或暂停后，自动把之前临时降速的 brush 刷流种恢复为策略原限速（默认 0 不限速）。
+
+_USER_DL_ACTIVE_STATES = frozenset({
+    "downloading", "forcedDL", "metaDL", "stalledDL",
+    "queuedDL", "allocating", "checkingDL", "checkingResumeData",
+})
+
+_BRUSH_DL_SKIP_STATES = frozenset({
+    "pausedDL", "stoppedDL", "pausedUP", "stoppedUP",
+    "uploading", "stalledUP", "forcedUP", "queuedUP",
+})
+
+_DL_YIELD = {
+    "throttled": {},       # {hash: limit_bps} 仅记录本调度器临时压低过下载速度的刷流种
+    "top_priod": set(),    # 已置顶过的用户下载任务 hash（避免每轮重复调 topPrio）
+    "mode": "idle",        # "off" | "idle" | "yielding"
+    "summary": "空闲（不限速）",
+    "user_dl_count": 0,    # 当前正在下载的普通用户影片数
+    "throttled_count": 0,  # 当前被临时降速的刷流种数
+    "limit_mbps": 1.0,
+    "updated": 0.0,
+}
+
+
+def _base_brush_dl_limit():
+    """策略里配置的刷流基础下载限速（B/s，0 = 不限速）。"""
+    try:
+        v = float(_cfg.get("dl_limit_mbps") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    return int(max(0.0, v) * 1024 * 1024)
+
+
+def _qb_set_dl_limit(hashes, limit_bps):
+    if not _qb or not hashes:
+        return False
+    try:
+        _qb.call("/api/v2/torrents/setDownloadLimit", {
+            "hashes": "|".join(hashes),
+            "limit": str(int(max(0, limit_bps))),
+        })
+        return True
+    except Exception:              # noqa: BLE001
+        return False
+
+
+def _dl_yield_active():
+    with _lock:
+        return _DL_YIELD["mode"] == "yielding"
+
+
+def _dl_yield_restore_all(reason="空闲（不限速）", mode="idle"):
+    base_bps = _base_brush_dl_limit()
+    with _lock:
+        old = list(_DL_YIELD["throttled"].keys())
+    if old:
+        _qb_set_dl_limit(old, base_bps)
+    with _lock:
+        _DL_YIELD["throttled"].clear()
+        _DL_YIELD["top_priod"].clear()
+        _DL_YIELD["mode"] = mode
+        _DL_YIELD["user_dl_count"] = 0
+        _DL_YIELD["throttled_count"] = 0
+        _DL_YIELD["limit_mbps"] = round(float(_cfg.get("dl_yield_mbps") or 1.0), 2)
+        _DL_YIELD["summary"] = reason
+        _DL_YIELD["updated"] = time.time()
+
+
+def _dl_yield_view():
+    with _lock:
+        return {
+            "enabled": bool(_cfg.get("dl_yield_enabled", True)),
+            "mode": _DL_YIELD["mode"],
+            "summary": _DL_YIELD["summary"],
+            "user_dl_count": _DL_YIELD["user_dl_count"],
+            "throttled_count": _DL_YIELD["throttled_count"],
+            "limit_mbps": round(float(_DL_YIELD["limit_mbps"]), 2),
+            "updated": _DL_YIELD["updated"],
+        }
+
+
+def _dl_yield_tick():
+    if not _cfg.get("dl_yield_enabled", True):
+        _dl_yield_restore_all("已关闭", mode="off")
+        return
+    if not _qb:
+        return
+    try:
+        all_torrents = _qb.torrents()
+    except Exception:              # noqa: BLE001
+        return
+    if all_torrents is None:
+        return
+
+    now = time.time()
+    base_bps = _base_brush_dl_limit()
+    limit_mbps = max(0.1, float(_cfg.get("dl_yield_mbps") or 1.0))
+    yield_bps = int(limit_mbps * 1024 * 1024)
+    # 若策略自身已设置了更严格的单种限速，不反向放宽
+    target_bps = min(base_bps, yield_bps) if base_bps > 0 else yield_bps
+
+    with _lock:
+        tracked_brush = set(_state["items"].keys())
+        prev_throttled = dict(_DL_YIELD["throttled"])
+        prev_top = set(_DL_YIELD["top_priod"])
+
+    user_dls = []
+    brush_dls = {}
+    alive_hashes = set()
+    for t in all_torrents:
+        h = str(t.get("hash") or "").lower()
+        if not h:
+            continue
+        alive_hashes.add(h)
+        tags = {x.strip().lower() for x in str(t.get("tags") or "").split(",") if x.strip()}
+        is_brush = ("brush" in tags) or (h in tracked_brush)
+        st_name = str(t.get("state") or "")
+        prog = _num_or(t.get("progress"), 0.0)
+        if not is_brush:
+            if prog < 0.999 and st_name in _USER_DL_ACTIVE_STATES:
+                user_dls.append(h)
+        else:
+            if prog < 0.999 and st_name not in _BRUSH_DL_SKIP_STATES:
+                brush_dls[h] = int(t.get("dl_limit") or 0)
+
+    if not user_dls:
+        # 没有普通影片在下载：恢复所有之前临时降速的刷流种
+        was_yielding = False
+        with _lock:
+            was_yielding = (_DL_YIELD["mode"] == "yielding")
+        _dl_yield_restore_all("空闲（不限速）", mode="idle")
+        if was_yielding:
+            _log("用户下载已结束，刷流下载限速与拉新已自动恢复")
+        return
+
+    # 1) 排队层面：把新发现的普通影片置顶，绝不被刷流种挤进排队
+    new_user_dls = [h for h in user_dls if h not in prev_top]
+    if new_user_dls:
+        _qb_top_prio(new_user_dls)
+    next_top = (prev_top & set(user_dls)) | set(new_user_dls)
+
+    # 2) 带宽层面：对正在下载的刷流种压到 target_bps（默认 1 MB/s），已做种的刷流种完全不动
+    to_throttle = [
+        h for h, cur_lim in brush_dls.items()
+        if cur_lim != target_bps or h not in prev_throttled
+    ]
+    if to_throttle:
+        _qb_set_dl_limit(to_throttle, target_bps)
+
+    # 之前降过速但此刻已经下完转做种的刷流种，顺手把它的 dl_limit 恢复干净
+    finished_brush = [
+        h for h in prev_throttled
+        if h in alive_hashes and h not in brush_dls
+    ]
+    if finished_brush:
+        _qb_set_dl_limit(finished_brush, base_bps)
+
+    next_throttled = {h: target_bps for h in brush_dls}
+    with _lock:
+        was_yielding = (_DL_YIELD["mode"] == "yielding")
+        _DL_YIELD["throttled"] = next_throttled
+        _DL_YIELD["top_priod"] = next_top
+        _DL_YIELD["mode"] = "yielding"
+        _DL_YIELD["user_dl_count"] = len(user_dls)
+        _DL_YIELD["throttled_count"] = len(next_throttled)
+        _DL_YIELD["limit_mbps"] = round(target_bps / (1024 * 1024), 2)
+        _DL_YIELD["summary"] = (
+            f"避让中（{len(user_dls)} 部影片下载中 · 刷流限 {target_bps / (1024 * 1024):g} MB/s"
+            + (f" [{len(next_throttled)} 个]" if next_throttled else "")
+            + " · 暂缓拉新）"
+        )
+        _DL_YIELD["updated"] = now
+    if not was_yielding:
+        _log(
+            f"检测到 {len(user_dls)} 部普通影片下载中：已置顶用户任务，"
+            f"刷流下载限速 {target_bps / (1024 * 1024):g} MB/s 并暂缓拉新"
+        )
+
+
+def trigger_dl_yield_async(delay=1.5):
+    """用户刚在网页端提交新下载后异步触发一次下行避让，不必等下一轮 60s 循环。"""
+    def _run():
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            _dl_yield_tick()
+        except Exception:          # noqa: BLE001
+            pass
+    threading.Thread(target=_run, name="brush-dl-yield", daemon=True).start()
+
+
 def _loop():
     global _started
     time.sleep(15)         # 让 organizer / qB 先就绪
@@ -2899,6 +3112,12 @@ def _loop():
                 _apply_engine_switch()
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 收敛开关状态失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+            # 用户下载优先：先检测普通影片下载并置顶/压低刷流下载速度，再决定是否 _auto_fill 拉新
+            try:
+                _dl_yield_tick()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 下行避让调度失败：{type(exc).__name__}: {exc}",
                       flush=True)
             if _cfg.get("enabled") and not _proxy_blocked():
                 clean()
@@ -3011,6 +3230,8 @@ def set_config(patch):
                 v = max(0, min(24, v))
             if k == "upload_cap_mbps":
                 v = max(0, min(10000, int(v)))
+            if k == "dl_yield_mbps":
+                v = round(max(0.1, min(100.0, float(v))), 2)
             if k == "default_disk":
                 # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
                 # 而失败原因藏在「配额不足」里，很难看出是配置写错了。
@@ -3040,6 +3261,11 @@ def set_config(patch):
             _upload_prio_tick()
         except Exception as exc:      # noqa: BLE001
             print(f"[brush] 上传调度配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
+    if "dl_yield_enabled" in changed or "dl_yield_mbps" in changed or "dl_limit_mbps" in changed:
+        try:
+            _dl_yield_tick()
+        except Exception as exc:      # noqa: BLE001
+            print(f"[brush] 下行避让配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
     return {"ok": True, "changed": changed, "config": dict(_cfg)}
 
 
@@ -3175,6 +3401,7 @@ def status():
         "frozen": (not bool(_cfg["enabled"])) or bool(net_info.get("guard_active")),
         "net": net_info,
         "upload_prio": _upload_prio_view(),
+        "dl_yield": _dl_yield_view(),
         "paused_count": sum(1 for x in items if x.get("paused")),
         "holds": sum(1 for x in items if x.get("hold")),
         # 保留（下完自动转正入库）：名单 + 各状态计数

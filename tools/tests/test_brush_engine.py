@@ -234,6 +234,58 @@ def main():
     check(ok_pre and [o[0] for o in p_order] == ["lllll"],
           "配额满时仅淘汰低速种 l、保留高速种 h", p_order)
 
+    print("\n[9] 用户下载优先：topPrio 置顶 + 刷流下载限 1 MB/s + 暂缓拉新 + 下完恢复")
+    reset({"b" * 40: item("刷流下载中", size=50 * 1024 ** 3),
+           "s" * 40: item("刷流做种中", size=50 * 1024 ** 3)})
+    brush._cfg["dl_yield_enabled"] = True
+    brush._cfg["dl_yield_mbps"] = 1.0
+    brush._cfg["dl_limit_mbps"] = 0
+    brush._DL_YIELD["throttled"].clear()
+    brush._DL_YIELD["top_priod"].clear()
+    brush._DL_YIELD["mode"] = "idle"
+
+    u_dl = {"hash": "u" * 40, "name": "用户电影", "tags": "finder",
+            "progress": 0.25, "state": "downloading", "dl_limit": 0}
+    b_dl = {"hash": "b" * 40, "name": "刷流下载中", "tags": "brush",
+            "progress": 0.4, "state": "downloading", "dl_limit": 0}
+    b_up = {"hash": "s" * 40, "name": "刷流做种中", "tags": "brush",
+            "progress": 1.0, "state": "uploading", "dl_limit": 0}
+
+    calls = []
+    class YieldQB:
+        def __init__(self, rows):
+            self.rows = rows
+        def torrents(self, tag=None):
+            return list(self.rows)
+        def call(self, path, data=None):
+            calls.append((path, dict(data or {})))
+            if path == "/api/v2/torrents/setDownloadLimit":
+                hs = set((data or {}).get("hashes", "").split("|"))
+                lim = int((data or {}).get("limit", "0"))
+                for r in self.rows:
+                    if r["hash"] in hs:
+                        r["dl_limit"] = lim
+            return ""
+
+    yqb = YieldQB([u_dl, b_dl, b_up])
+    brush._qb = yqb
+    brush._dl_yield_tick()
+    check(brush._dl_yield_active(), "检测到用户影片下载 → 进入下行避让模式")
+    check(("u" * 40) in brush._DL_YIELD["top_priod"] and
+          any(c[0] == "/api/v2/torrents/topPrio" and "u" * 40 in c[1].get("hashes", "") for c in calls),
+          "用户下载任务已调用 topPrio 置顶", calls)
+    check(b_dl["dl_limit"] == 1024 * 1024, "正在下载的刷流种被压到 1 MB/s", b_dl["dl_limit"])
+    check(b_up["dl_limit"] == 0, "正在做种的刷流种不受任何影响", b_up["dl_limit"])
+    check(brush._auto_fill() == 0 and "避让" in brush._state.get("idle_why", ""),
+          "避让期间 _auto_fill 暂缓抢新刷流种", brush._state.get("idle_why"))
+
+    # 用户影片下完 → 自动恢复刷流下载原限速（0 = 不限速）
+    u_dl["progress"] = 1.0
+    u_dl["state"] = "uploading"
+    brush._dl_yield_tick()
+    check(not brush._dl_yield_active(), "用户影片下完 → 自动退出避让模式")
+    check(b_dl["dl_limit"] == 0, "刷流种自动恢复原限速（0 不限速）", b_dl["dl_limit"])
+
     print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
                   else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
     for m in FAILED:

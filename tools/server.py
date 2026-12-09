@@ -8657,6 +8657,11 @@ class QB:
             accepted = ("Ok" in res or res == "")
         if not accepted:
             return False
+        if not paused:
+            try:
+                brush.trigger_dl_yield_async(delay=1.5)
+            except Exception:      # noqa: BLE001
+                pass
         if not info_hash:
             return True
         for _ in range(20):
@@ -8856,6 +8861,11 @@ class QB:
             accepted = ("Ok" in res or res == "")
         if not accepted:
             return False
+        if not paused:
+            try:
+                brush.trigger_dl_yield_async(delay=1.5)
+            except Exception:  # noqa: BLE001
+                pass
 
         # 落库确认最多等 3 秒：磁力要先向 tracker/DHT 取元数据，
         # 条目通常一两百毫秒内就出现，慢的时候 qB 还没建好。

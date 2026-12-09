@@ -954,6 +954,17 @@ export function BrushSection() {
                     · 上传调度：{st.upload_prio.summary}
                   </span>
                 )}
+                {st?.dl_yield?.summary && (
+                  <span
+                    className={cn(
+                      'text-[11px]',
+                      st.dl_yield.mode === 'yielding' ? 'text-sky-300 font-medium' : 'text-slate-400',
+                    )}
+                    title={`检测到普通影片下载时，自动置顶用户任务并把刷流下载软限速至 ${st.dl_yield.limit_mbps ?? 1} MB/s，暂缓拉新；下完自动恢复`}
+                  >
+                    · 下行避让：{st.dl_yield.summary}
+                  </span>
+                )}
               </>
             ) : (
               <span className="text-slate-400">

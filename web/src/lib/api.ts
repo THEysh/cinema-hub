@@ -779,6 +779,15 @@ export interface BrushStatusResp {
     cap_mbps?: number
     updated?: number
   }
+  dl_yield?: {
+    enabled?: boolean
+    mode?: 'off' | 'idle' | 'yielding' | string
+    summary?: string
+    user_dl_count?: number
+    throttled_count?: number
+    limit_mbps?: number
+    updated?: number
+  }
   active?: number
   paused_count?: number
   holds?: number
@@ -808,6 +817,8 @@ export interface BrushStatusResp {
     expect_loc?: string
     upload_prio_enabled?: boolean
     upload_cap_mbps?: number
+    dl_yield_enabled?: boolean
+    dl_yield_mbps?: number
   }
   disks?: Array<{ id: string; free: number; quota: number; used: number }>
   items?: BrushItem[]
