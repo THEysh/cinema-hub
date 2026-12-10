@@ -48,6 +48,7 @@ import {
   type TmdbItem,
 } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
+import { parseAdultTags } from '@/lib/adultTags'
 import { cn, fmtBytes, fmtSpeed, qbStateLabel } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -1814,6 +1815,22 @@ export function BrushSection() {
               const pickingKeep = keepTargetHash === it.hash
               const freeLeft = it.free_left_h
               const meta = metaMap[it.name]
+              const parsed = parseTorrentTags(it.name)
+              const adultParsed =
+                it.mode === 'adult' ? parseAdultTags({ name: it.name, code: meta?.jav_code }) : null
+              const resLabel = parsed.res
+                ? parsed.res.toUpperCase()
+                : adultParsed?.res
+                  ? adultParsed.res.toUpperCase()
+                  : undefined
+              const videoSpecs = [parsed.hdr, parsed.source, parsed.codec, parsed.audio]
+                .filter((v): v is NonNullable<typeof v> => Boolean(v))
+                .slice(0, 3)
+              const hasSub = adultParsed
+                ? adultParsed.hasSub
+                : /(?:中字|中文|国语|國語|简中|繁中|双语|雙語|字幕|\bchs\b|\bcht\b|\bzh\b)/i.test(
+                    it.name || '',
+                  )
               return (
                 <div
                   key={it.hash}
@@ -1838,7 +1855,34 @@ export function BrushSection() {
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {renderActiveBadge(it)}
-                          <Badge variant="muted">{it.mode === 'adult' ? '成人区' : '综合区'}</Badge>
+                          {it.mode === 'adult' ? (
+                            <span className="rounded-md border border-pink-500/35 bg-pink-500/15 px-1.5 py-0.5 text-[11px] font-medium text-pink-200">
+                              {adultParsed?.isUncensored ? `成人 · ${adultParsed.mosaic}` : '成人区'}
+                            </span>
+                          ) : (
+                            <Badge variant="muted">综合区</Badge>
+                          )}
+                          {resLabel && (
+                            <span
+                              className={cn(
+                                'rounded-md border px-1.5 py-0.5 text-[11px] font-semibold',
+                                resLabel === '4K'
+                                  ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
+                                  : 'border-white/10 bg-white/[0.06] text-slate-200',
+                              )}
+                            >
+                              {resLabel}
+                            </span>
+                          )}
+                          {videoSpecs.map((spec) => (
+                            <span
+                              key={spec}
+                              className="rounded-md border border-violet-400/30 bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-200"
+                            >
+                              {spec}
+                            </span>
+                          ))}
+                          {hasSub && <Badge variant="ok">中字</Badge>}
                           {meta?.jav_code && <Badge variant="primary">JAV · {meta.jav_code}</Badge>}
                           <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
                           {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
