@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   BellRing,
   Compass,
   Download,
@@ -12,7 +13,9 @@ import {
   PlayCircle,
   Search,
   Sparkles,
+  Wrench,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { api, apiUrl, resolvePortalUrls } from '@/lib/api'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
@@ -33,6 +36,7 @@ export function AppShell() {
   const navigate = useNavigate()
   const location = useLocation()
   const navType = useNavigationType()
+  const qc = useQueryClient()
   const toggleDownloads = useAppStore((s) => s.toggleDownloads)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardAutoDismissed, setWizardAutoDismissed] = useState(false)
@@ -139,7 +143,24 @@ export function AppShell() {
     return () => window.removeEventListener('keydown', onKey)
   }, [navigate])
 
+  const fixIfaceMut = useMutation({
+    mutationFn: api.fixQbIface,
+    onSuccess: (res) => {
+      if (res.ok) {
+        toast.success(res.msg || '已修复 qB 网卡并重新汇报')
+        qc.invalidateQueries({ queryKey: ['brush-status'] })
+      } else {
+        toast.error(res.error || '修复失败')
+      }
+    },
+    onError: (err: Error) => toast.error(err.message || '修复失败'),
+  })
+
   const smartHasAlert = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'alert')
+  const qbDown = brushStQ.data?.qb_ok === false
+  const qbIfaceDead = Boolean(brushStQ.data?.qb_iface?.dead)
+  const qbNetDisconnected = !qbDown && (brushStQ.data?.net?.qb_conn === 'disconnected' || qbIfaceDead)
+  const qbHasAlert = qbDown || qbNetDisconnected
   const subHasUnread = (subStQ.data?.unread_hits || 0) > 0
   const jobs = jobsQ.data?.jobs || jobsQ.data?.items || []
   const dlSpeed = brushStQ.data?.qb?.dl_speed || 0
@@ -332,6 +353,68 @@ export function AppShell() {
             </button>
           </div>
         </header>
+
+        {/* Global qBittorrent Health Alert Banner (visible on ALL pages when qB is down or disconnected) */}
+        {qbHasAlert && (
+          <div className="border-b border-red-500/35 bg-red-500/15 px-4 py-2.5 text-xs text-red-100 md:px-7">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+                {qbDown ? (
+                  <span className="leading-snug">
+                    <strong className="font-semibold text-red-200">qBittorrent 无法连接</strong>
+                    <span className="ml-1.5 text-red-200/85">
+                      请确认本机 qB 已启动，或电脑局域网 IP 变化后在系统设置更新 qB 地址（推荐填{' '}
+                      <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px] text-red-100">
+                        http://host.docker.internal:39990
+                      </code>
+                      ，换 IP 永不断连）
+                    </span>
+                  </span>
+                ) : (
+                  <span className="leading-snug">
+                    <strong className="font-semibold text-red-200">qBittorrent 网络已断开（当前 0 上传）</strong>
+                    <span className="ml-1.5 text-red-200/85">
+                      {qbIfaceDead
+                        ? `绑定网卡 ${brushStQ.data?.qb_iface?.bound || ''} 已失效，请一键切换到活跃物理网卡`
+                        : 'qB 未连上 Tracker 或网络接口异常，所有做种任务暂无法上传'}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {qbDown ? (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin?tab=settings')}
+                    className="rounded-lg border border-red-400/40 bg-red-500/25 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-500/40 cursor-pointer"
+                  >
+                    前往系统设置
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={fixIfaceMut.isPending}
+                      onClick={() => fixIfaceMut.mutate()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-400/45 bg-red-500/30 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-500/45 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Wrench className="h-3 w-3" />
+                      {fixIfaceMut.isPending ? '修复中…' : '一键修复网卡'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/admin?tab=brush')}
+                      className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-red-100 hover:bg-white/20 cursor-pointer"
+                    >
+                      查看刷流中心
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Page Outlet */}
         <main className="flex-1 px-4 py-5 pb-24 md:px-7 md:py-6 md:pb-10 max-w-[1440px] w-full mx-auto">

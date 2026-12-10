@@ -3094,6 +3094,128 @@ def trigger_dl_yield_async(delay=1.5):
     threading.Thread(target=_run, name="brush-dl-yield", daemon=True).start()
 
 
+# ----------------------------------------------------------------------------
+# qB 绑定网卡健康巡检与失效自动自愈（防 Windows 网卡编号变化导致全员 disconnected / 0 上传）
+# ----------------------------------------------------------------------------
+_IFACE_SKIP_KW = (
+    "tun", "singbox", "wintun", "vethernet", "wsl", "default switch",
+    "loopback", "蓝牙", "bluetooth", "本地连接*", "virtual", "vmware",
+    "docker", "tailscale", "zerotier", "clash", "mihomo", "hyper-v",
+)
+
+_QB_IFACE = {
+    "bound": "",
+    "dead": False,
+    "suggest_name": "",
+    "suggest_value": "",
+    "checked_at": 0.0,
+    "last_healed_at": 0.0,
+    "last_healed_msg": "",
+}
+
+
+def _pick_best_physical_iface(ifaces):
+    """从 qB networkInterfaceList 挑最合适的物理网卡（优先有线以太网，避开 TUN/WSL/蓝牙/虚拟网卡）。"""
+    cands = []
+    for item in (ifaces or []):
+        name = str(item.get("name") or "").strip()
+        val = str(item.get("value") or "").strip()
+        if not val:
+            continue
+        low = (name + " " + val).lower()
+        if any(k in low for k in _IFACE_SKIP_KW):
+            continue
+        # 有线以太网优先于无线
+        prio = 0 if ("以太网" in name or "ethernet" in low) else 1
+        cands.append((prio, name, val))
+    cands.sort(key=lambda x: (x[0], x[1]))
+    if not cands:
+        return None
+    return {"name": cands[0][1], "value": cands[0][2]}
+
+
+def _qb_iface_view():
+    with _lock:
+        return dict(_QB_IFACE)
+
+
+def fix_qb_iface():
+    """手动一键或后台自愈：把 qB 绑定网卡切到当前活跃物理网卡（无合适网卡则回退任意网卡），并重新汇报。"""
+    if not _qb:
+        return {"ok": False, "error": "qBittorrent 未配置"}
+    try:
+        raw_list = _qb.call("/api/v2/app/networkInterfaceList")
+        ifaces = json.loads(raw_list) if isinstance(raw_list, str) else (raw_list or [])
+    except Exception as exc:       # noqa: BLE001
+        return {"ok": False, "error": f"读取 qB 网卡列表失败：{exc}"}
+
+    best = _pick_best_physical_iface(ifaces)
+    new_val = best["value"] if best else ""
+    new_name = best["name"] if best else "任意网卡"
+    try:
+        _qb.call("/api/v2/app/setPreferences", {
+            "json": json.dumps({
+                "current_network_interface": new_val,
+                "current_interface_address": "",
+            }),
+        })
+        try:
+            _qb.call("/api/v2/torrents/reannounce", {"hashes": "all"})
+        except Exception:          # noqa: BLE001
+            pass
+    except Exception as exc:       # noqa: BLE001
+        return {"ok": False, "error": f"切换 qB 网卡失败：{exc}"}
+
+    msg = f"已切换 qB 网卡至 {new_name}" + (f"（{new_val}）" if new_val else "") + "并重新汇报"
+    now = time.time()
+    with _lock:
+        _QB_IFACE["bound"] = new_val
+        _QB_IFACE["dead"] = False
+        _QB_IFACE["suggest_name"] = new_name
+        _QB_IFACE["suggest_value"] = new_val
+        _QB_IFACE["checked_at"] = now
+        _QB_IFACE["last_healed_at"] = now
+        _QB_IFACE["last_healed_msg"] = msg
+        _QB_OV_CACHE["ts"] = 0.0   # 立刻失效 qB 概览缓存，刷新 conn_status
+    _log(msg)
+    return {"ok": True, "iface": new_val, "name": new_name, "msg": msg}
+
+
+def _qb_iface_check(auto_heal=False, force=False):
+    """检查 qB 当前绑定的网卡是否仍存在；仅当绑定网卡已彻底失效（不存在于列表）时才自动自愈。"""
+    if not _qb:
+        return _qb_iface_view()
+    now = time.time()
+    with _lock:
+        if not force and (now - float(_QB_IFACE["checked_at"])) < 30:
+            return dict(_QB_IFACE)
+    try:
+        raw_p = _qb.call("/api/v2/app/preferences")
+        prefs = json.loads(raw_p) if isinstance(raw_p, str) else (raw_p or {})
+        bound = str(prefs.get("current_network_interface") or "").strip()
+        raw_l = _qb.call("/api/v2/app/networkInterfaceList")
+        ifaces = json.loads(raw_l) if isinstance(raw_l, str) else (raw_l or [])
+    except Exception:              # noqa: BLE001
+        return _qb_iface_view()
+
+    live_vals = {str(x.get("value") or "").strip() for x in (ifaces or [])}
+    dead = bool(bound) and (bound not in live_vals)
+    best = _pick_best_physical_iface(ifaces)
+    with _lock:
+        _QB_IFACE["bound"] = bound
+        _QB_IFACE["dead"] = dead
+        _QB_IFACE["suggest_name"] = best["name"] if best else ""
+        _QB_IFACE["suggest_value"] = best["value"] if best else ""
+        _QB_IFACE["checked_at"] = now
+
+    if dead and auto_heal:
+        old_bound = bound
+        res = fix_qb_iface()
+        if res.get("ok"):
+            _log(f"检测到 qB 绑定网卡 {old_bound} 已失效，已自动自愈：{res.get('msg')}")
+    return _qb_iface_view()
+
+
 def _loop():
     global _started
     time.sleep(15)         # 让 organizer / qB 先就绪
@@ -3105,6 +3227,12 @@ def _loop():
                 netcheck(force=False)
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 出口合规检测失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+            # 检测 qB 绑定网卡是否失效（如 Windows 网卡重排导致全员 disconnected / 0 上传），失效即自动自愈
+            try:
+                _qb_iface_check(auto_heal=True)
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] qB 网卡自检失败：{type(exc).__name__}: {exc}",
                       flush=True)
             # 每轮先把「跑 / 停」收敛到开关状态：qB 里被手动动过、上次 pause
             # 请求超时、进程刚重启 —— 都靠这一步纠回来（幂等，不会反复停/开）。
@@ -3402,6 +3530,7 @@ def status():
         "net": net_info,
         "upload_prio": _upload_prio_view(),
         "dl_yield": _dl_yield_view(),
+        "qb_iface": _qb_iface_view(),
         "paused_count": sum(1 for x in items if x.get("paused")),
         "holds": sum(1 for x in items if x.get("hold")),
         # 保留（下完自动转正入库）：名单 + 各状态计数

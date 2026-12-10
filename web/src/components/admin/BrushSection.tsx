@@ -403,6 +403,19 @@ export function BrushSection() {
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const fixIfaceMut = useMutation({
+    mutationFn: api.fixQbIface,
+    onSuccess: (r) => {
+      refreshAll()
+      if (r.ok) {
+        toast.success(r.msg || '已修复 qB 网卡并重新汇报')
+      } else {
+        toast.error(r.error || '修复 qB 网卡失败')
+      }
+    },
+    onError: (e: Error) => toast.error(e.message || '修复 qB 网卡失败'),
+  })
+
   const netcheckMut = useMutation({
     mutationFn: api.brushNetcheck,
     onSuccess: (r) => {
@@ -935,14 +948,38 @@ export function BrushSection() {
                   {net.colo ? ` (${net.colo})` : ''}
                 </span>
                 {net.qb_conn && (
-                  <span className="text-[11px] text-slate-500">
+                  <span
+                    className={cn(
+                      'text-[11px]',
+                      net.qb_conn === 'disconnected' || st?.qb_iface?.dead
+                        ? 'font-semibold text-red-400'
+                        : 'text-slate-500',
+                    )}
+                  >
                     · qB 网络：
                     {net.qb_conn === 'connected'
                       ? '公网可连'
                       : net.qb_conn === 'firewalled'
                         ? '受防火墙限制'
-                        : net.qb_conn}
+                        : net.qb_conn === 'disconnected'
+                          ? '已断开（0 上传）'
+                          : net.qb_conn}
                   </span>
+                )}
+                {(net.qb_conn === 'disconnected' || st?.qb_iface?.dead) && (
+                  <button
+                    type="button"
+                    disabled={fixIfaceMut.isPending}
+                    onClick={() => fixIfaceMut.mutate()}
+                    className="rounded-md border border-red-400/45 bg-red-500/20 px-2 py-0.5 text-[11px] font-semibold text-red-200 hover:bg-red-500/35 disabled:opacity-50 cursor-pointer"
+                    title={
+                      st?.qb_iface?.dead
+                        ? `绑定网卡 ${st.qb_iface.bound} 已失效，点击切到 ${st.qb_iface.suggest_name || '活跃物理网卡'}`
+                        : '重新绑定活跃物理网卡并全部重新汇报'
+                    }
+                  >
+                    {fixIfaceMut.isPending ? '修复中…' : '一键修复网卡'}
+                  </button>
                 )}
                 {st?.upload_prio?.summary && (
                   <span

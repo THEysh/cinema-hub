@@ -13707,6 +13707,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if parsed.path == "/api/qb/fix_iface":
+            try:
+                self._json(brush.fix_qb_iface())
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
         if parsed.path == "/api/brush/config":
             # 前端既可能发 {"config": {...}} 也可能直接发扁平对象，两种都收
             patch = payload.get("config") if isinstance(payload.get("config"), dict) \

@@ -788,6 +788,15 @@ export interface BrushStatusResp {
     limit_mbps?: number
     updated?: number
   }
+  qb_iface?: {
+    bound?: string
+    dead?: boolean
+    suggest_name?: string
+    suggest_value?: string
+    checked_at?: number
+    last_healed_at?: number
+    last_healed_msg?: string
+  }
   active?: number
   paused_count?: number
   holds?: number
@@ -1057,6 +1066,11 @@ export const api = {
     apiPost<{ ok: boolean; cat?: string; kind?: string; message?: string; error?: string }>('/api/categories', { cat }),
   brushStatus: () => apiFetch<BrushStatusResp>('/api/brush/status'),
   brushNetcheck: () => apiPost<BrushNetCheck>('/api/brush/netcheck', {}),
+  fixQbIface: () =>
+    apiPost<{ ok: boolean; iface?: string; name?: string; msg?: string; error?: string }>(
+      '/api/qb/fix_iface',
+      {},
+    ),
   brushCandidates: (force = false, includeAll = true) => {
     const sp = new URLSearchParams()
     if (force) sp.set('force', '1')
