@@ -4695,20 +4695,19 @@ def _jav_match(raw, parsed):
     }
 
 
-def meta_lookup(raw, jav=True):
-    """点击单条结果时调用：解析片名 → 查 TMDB → 返回详情卡数据。
+def meta_lookup(raw, jav=False):
+    """点击单条结果或批量预取时调用：解析片名 → 识别元数据。
 
-    带内存缓存（按解析后的片名 key，同一部片的几十个种子只查一次 TMDB）。
-    match 为 None 表示没识别出来，前端降级为「未能识别 + 手动改词」。
+    - 成人上下文（jav=True）：**只**做「番号 → JavBus」识别；提取不到番号或 JavBus
+      未命中直接返回空，绝不回落 TMDB（防止写真集 / SiteRip / 合集等无番号成人资源
+      被 TMDB 模糊撞车成无关老电影，同时节省 TMDB 额度）。
+    - 普通上下文（jav=False）：走 TMDB 识别（带内存缓存与单飞去重）。
     """
     parsed = parse_release(raw)
 
-    # JAV 分支：仅在成人上下文（jav=True）且命中番号时走 JavBus；
-    # 普通影片列表传 jav=False，避免类似 THX-1138 / AK-47 的片名误触外网。
     if jav:
         jav_res = _jav_match(raw, parsed)
-        if jav_res is not None:
-            return {"parsed": parsed, "match": jav_res, "alts": []}
+        return {"parsed": parsed, "match": jav_res, "alts": []}
 
     t = (parsed.get("title") or "").strip()
     if not t:
@@ -11540,8 +11539,9 @@ class Handler(BaseHTTPRequestHandler):
             if not t:
                 self._json({"error": "缺少种子名"}, 400)
                 return
+            want_jav = (qs.get("jav") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
-                self._json(meta_lookup(t))
+                self._json(meta_lookup(t, jav=want_jav))
             except Exception as exc:
                 self._err(exc)
             return

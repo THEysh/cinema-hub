@@ -2121,7 +2121,7 @@ export function BrushSection() {
               )}
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              自动识别 TMDB 海报与评分（成人区跳过），优先展示高收益刷流种，同时也展示更多免费好片方便直接挑片观看
+              综合区自动识别 TMDB 海报与评分，成人区仅识别番号（JavBus），无番号资源原样展示
             </p>
           </div>
 
