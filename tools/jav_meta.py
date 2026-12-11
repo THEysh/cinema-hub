@@ -99,11 +99,21 @@ def extract_code(text):
 
 
 # ---------------------------------------------------------------- 多源抓取与网络层
-# 按数据源熔断冷却：连续网络失败 3 次后冷却 3 分钟（HTTP 404 不触发熔断），避免无代理环境卡死列表
+# 1) 每源并发信号量：避免 /api/meta/batch 的 8 线程同时轰炸 JavBus 触发 503/限流断连
+# 2) 按数据源熔断冷却：连续网络失败 5 次后冷却 60 秒（HTTP 404 不触发熔断）
 _BREAKER_LOCK = threading.Lock()
 _SOURCE_BREAKER: dict[str, dict] = {}
-_BREAKER_FAILS = 3
-_BREAKER_COOLDOWN = 180.0
+_SOURCE_SEM: dict[str, threading.Semaphore] = {
+    "javbus": threading.Semaphore(2),
+    "mgstage": threading.Semaphore(2),
+    "fc2": threading.Semaphore(2),
+}
+_BREAKER_FAILS = 5
+_BREAKER_COOLDOWN = 60.0
+
+
+class _SourceTransientError(RuntimeError):
+    """临时网络失败或源级熔断跳过（不写入 5 分钟负缓存，避免误杀有效番号）。"""
 
 
 def _breaker_open(source: str) -> bool:
@@ -134,12 +144,13 @@ def _breaker_fail(source: str) -> None:
 
 def _http_get_smart(url, source="", cookie="", timeout=12):
     """自适应直连/代理抓取网页：
+    - 每源最多 2 并发（防 batch 8 线程瞬间打爆 JavBus 触发限流/熔断）；
     - 有配置代理时「代理优先，代理不通再快速退直连」（国内环境 0.7s 秒回，避免先等 8s 直连超时）；
     - 无代理时走短超时直连（5s）；
-    - 404 返回 None（不记网络故障）；连续网络异常触发源级熔断冷却。
+    - 404 返回 None（不记网络故障）；连续网络异常触发源级熔断冷却并抛 _SourceTransientError。
     """
     if _breaker_open(source):
-        return None
+        raise _SourceTransientError(f"{source} breaker open")
     px = _proxy_url()
     hdrs = {
         "User-Agent": UA,
@@ -150,27 +161,32 @@ def _http_get_smart(url, source="", cookie="", timeout=12):
 
     # 有代理先走代理（快、稳），代理本身不可达才退直连；无代理直接短超时直连
     attempts = [(True, timeout), (False, 5)] if px else [(False, 5)]
+    sem = _SOURCE_SEM.get(source)
     last_err = None
-    for use_px, tout in attempts:
-        req = urllib.request.Request(url, headers=hdrs)
-        handlers = [urllib.request.ProxyHandler({"http": px, "https": px} if use_px else {})]
-        opener = urllib.request.build_opener(*handlers)
-        try:
-            with opener.open(req, timeout=tout) as r:
-                body = r.read().decode("utf-8", "replace")
-                _breaker_ok(source)
-                return body
-        except urllib.error.HTTPError as exc:
-            if exc.code in (404, 410):
-                _breaker_ok(source)
-                return None
-            last_err = exc
-        except Exception as exc:   # noqa: BLE001
-            last_err = exc
+    if sem is not None:
+        sem.acquire()
+    try:
+        for use_px, tout in attempts:
+            req = urllib.request.Request(url, headers=hdrs)
+            handlers = [urllib.request.ProxyHandler({"http": px, "https": px} if use_px else {})]
+            opener = urllib.request.build_opener(*handlers)
+            try:
+                with opener.open(req, timeout=tout) as r:
+                    body = r.read().decode("utf-8", "replace")
+                    _breaker_ok(source)
+                    return body
+            except urllib.error.HTTPError as exc:
+                if exc.code in (404, 410):
+                    _breaker_ok(source)
+                    return None
+                last_err = exc
+            except Exception as exc:   # noqa: BLE001
+                last_err = exc
+    finally:
+        if sem is not None:
+            sem.release()
     _breaker_fail(source)
-    if last_err:
-        raise last_err
-    return None
+    raise _SourceTransientError(str(last_err or "network error"))
 
 
 def _http_get(url, timeout=15):
@@ -459,7 +475,7 @@ def scrape_fc2(code):
 
 
 def _scrape_routed(code: str):
-    """按番号形态精准路由多源抓取（不发无效请求）。"""
+    """按番号形态精准路由多源抓取（不发无效请求）。返回 (meta_or_None, had_transient_error)。"""
     if _FC2.search(code):
         chain = (scrape_fc2,)
     elif _MGS_CODE_RE.match(code):
@@ -467,14 +483,19 @@ def _scrape_routed(code: str):
     else:
         chain = (scrape_javbus, scrape_mgstage)
 
+    had_transient = False
     for fn in chain:
         try:
             res = fn(code)
             if res and res.get("title"):
-                return res
-        except Exception:          # noqa: BLE001
+                return res, False
+        except _SourceTransientError:
+            had_transient = True
             continue
-    return None
+        except Exception:          # noqa: BLE001
+            had_transient = True
+            continue
+    return None, had_transient
 
 
 # ---------------------------------------------------------------- 缓存
@@ -535,14 +556,17 @@ def get_meta(code, refresh=False, ttl=7 * 24 * 3600):
 
     try:
         try:
-            d = _scrape_routed(key)
+            d, had_transient = _scrape_routed(key)
         except Exception:
-            d = None
+            d, had_transient = None, True
         if not d:
-            with _META_LOCK:
-                if len(_NEG_CACHE) > 2048:
-                    _NEG_CACHE.clear()
-                _NEG_CACHE[key] = time.time()
+            # 只有所有源均明确 404/无此番号时才写入 5 分钟负缓存；
+            # 若因临时网络抖动/熔断跳过，绝不写入负缓存，避免误杀像 SONE-460 这样的有效番号！
+            if not had_transient:
+                with _META_LOCK:
+                    if len(_NEG_CACHE) > 2048:
+                        _NEG_CACHE.clear()
+                    _NEG_CACHE[key] = time.time()
             # 极端无网/无代理保底：若本地有旧缓存，降级返回旧缓存而不是空
             return stale_cached if (stale_cached and stale_cached.get("title")) else None
         try:

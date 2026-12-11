@@ -772,15 +772,22 @@ export function BrushSection() {
     setMetaLoading(true)
     const ac = new AbortController()
     metaAbortRef.current = ac
+    const received = new Set<string>()
     streamMetaBatch(
       pending,
       (title, meta) => {
+        received.add(title)
         setMetaMap((prev) => ({ ...prev, [title]: meta }))
       },
       ac.signal,
       { jav: useJav },
     )
-      .catch(() => {})
+      .catch(() => {
+        // 请求异常/中断时把未返回的标题移出已抓取集合，允许下次重试
+        for (const t of pending) {
+          if (!received.has(t)) metaFetchedRef.current.delete(t)
+        }
+      })
       .finally(() => {
         metaInFlightRef.current = false
         setMetaLoading(false)
