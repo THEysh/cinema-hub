@@ -18,6 +18,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -36,6 +37,10 @@ _FC2 = re.compile(r"\bFC2[-_ ]?PPV[-_ ]?(\d{6,8})\b", re.I)
 _DATED = re.compile(r"^([A-Z0-9]{2,10})-(\d{6})-(\d{1,4})$")
 # 普通型：SSIS-001 / IPX123 / MIDV-001 / HEYZO-1234
 _NORMAL = re.compile(r"^([A-Z]{2,6})-?(\d{2,6})$")
+# MGS 数字前缀素人型：259LUXU-1000 / 300MIUM-999 / 200GANA-2890 / 261ARA-512
+_MGS_TOKEN = re.compile(r"^(\d{3}[A-Z]{2,5})-?(\d{2,5})$")
+_MGS_HYPHEN_RE = re.compile(r"(?<![A-Z0-9])(\d{3}[A-Z]{2,5})-(\d{2,5})(?![0-9-])")
+_MGS_CODE_RE = re.compile(r"^\d{3}[A-Z]{2,5}-\d{2,5}$")
 _BAD_PREFIX = {
     "HD", "SD", "BD", "DVD", "FHD", "UHD", "DL", "ISO", "VR", "MKV", "MP4",
     "HDR", "SDR", "DV", "EP", "OVA", "OAD", "SP", "VOL", "CH", "PT",
@@ -70,15 +75,21 @@ def extract_code(text):
         m = _DATED.match(tok)
         if m and re.search(r"[A-Z]", m.group(1)):
             return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        m = _MGS_TOKEN.match(tok)
+        if m:
+            return f"{m.group(1)}-{m.group(2)}"
         m = _NORMAL.match(tok)
         if m:
             letters, digits = m.group(1), m.group(2)
             if letters in _BAD_PREFIX:
                 continue
             return f"{letters}-{digits}"
-    # 兜底：处理无空格拼接文件名（如 ABF-399_restoredLTX / MXGS-1398-U.2026.1080p.DMM.WEB-DL...）
-    # 仅匹配显式带连字符的 `LETTERS-DIGITS`（避免误判 H.264 / X265 / S01E01）
+    # 兜底：处理无空格拼接文件名（如 ABF-399_restoredLTX / 259LUXU-1000.mp4 / MXGS-1398-U.2026.1080p...）
+    # 仅匹配显式带连字符的番号（避免误判 H.264 / X265 / S01E01 或合集区间 259LUXU 1000-1099）
     upper = re.sub(r"[._/]", " ", s).upper()
+    m = _MGS_HYPHEN_RE.search(upper)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
     for m in _HYPHEN_CODE_RE.finditer(upper):
         letters, digits = m.group(1), m.group(2)
         if letters in _BAD_PREFIX:
@@ -87,15 +98,87 @@ def extract_code(text):
     return None
 
 
-# ---------------------------------------------------------------- JavBus 抓取
+# ---------------------------------------------------------------- 多源抓取与网络层
+# 按数据源熔断冷却：连续网络失败 3 次后冷却 3 分钟（HTTP 404 不触发熔断），避免无代理环境卡死列表
+_BREAKER_LOCK = threading.Lock()
+_SOURCE_BREAKER: dict[str, dict] = {}
+_BREAKER_FAILS = 3
+_BREAKER_COOLDOWN = 180.0
+
+
+def _breaker_open(source: str) -> bool:
+    if not source:
+        return False
+    with _BREAKER_LOCK:
+        st = _SOURCE_BREAKER.get(source)
+        return bool(st and time.time() < float(st.get("until") or 0))
+
+
+def _breaker_ok(source: str) -> None:
+    if not source:
+        return
+    with _BREAKER_LOCK:
+        _SOURCE_BREAKER[source] = {"fails": 0, "until": 0.0}
+
+
+def _breaker_fail(source: str) -> None:
+    if not source:
+        return
+    with _BREAKER_LOCK:
+        st = _SOURCE_BREAKER.setdefault(source, {"fails": 0, "until": 0.0})
+        st["fails"] = int(st.get("fails") or 0) + 1
+        if st["fails"] >= _BREAKER_FAILS:
+            st["until"] = time.time() + _BREAKER_COOLDOWN
+            st["fails"] = 0
+
+
+def _http_get_smart(url, source="", cookie="", timeout=12):
+    """自适应直连/代理抓取网页：
+    - 有配置代理时「代理优先，代理不通再快速退直连」（国内环境 0.7s 秒回，避免先等 8s 直连超时）；
+    - 无代理时走短超时直连（5s）；
+    - 404 返回 None（不记网络故障）；连续网络异常触发源级熔断冷却。
+    """
+    if _breaker_open(source):
+        return None
+    px = _proxy_url()
+    hdrs = {
+        "User-Agent": UA,
+        "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8",
+    }
+    if cookie:
+        hdrs["Cookie"] = cookie
+
+    # 有代理先走代理（快、稳），代理本身不可达才退直连；无代理直接短超时直连
+    attempts = [(True, timeout), (False, 5)] if px else [(False, 5)]
+    last_err = None
+    for use_px, tout in attempts:
+        req = urllib.request.Request(url, headers=hdrs)
+        handlers = [urllib.request.ProxyHandler({"http": px, "https": px} if use_px else {})]
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            with opener.open(req, timeout=tout) as r:
+                body = r.read().decode("utf-8", "replace")
+                _breaker_ok(source)
+                return body
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):
+                _breaker_ok(source)
+                return None
+            last_err = exc
+        except Exception as exc:   # noqa: BLE001
+            last_err = exc
+    _breaker_fail(source)
+    if last_err:
+        raise last_err
+    return None
+
+
 def _http_get(url, timeout=15):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+    return _http_get_smart(url, timeout=timeout)
 
 
 _MAX_IMG_BYTES = 15 * 1024 * 1024
-_PROXY_FIRST_DOMAINS = ("mgstage.com", "dmm.co.jp", "dmm.com")
+_PROXY_FIRST_DOMAINS = ("mgstage.com", "dmm.co.jp", "dmm.com", "fc2.com", "javbus.com")
 
 
 def _proxy_url():
@@ -122,23 +205,49 @@ def _is_image_bytes(head: bytes) -> bool:
     )
 
 
-def _http_download(url, path, timeout=20, use_proxy=False):
-    """下载二进制图片到文件（JavBus 封面要带 Referer 才放行），校验图片魔数与大小上限。"""
-    req = urllib.request.Request(url, headers={
+def _referer_for(url: str) -> str:
+    low = (url or "").lower()
+    if "mgstage.com" in low:
+        return "https://www.mgstage.com/"
+    if "fc2.com" in low:
+        return "https://adult.contents.fc2.com/"
+    return JAVBUS + "/"
+
+
+def _http_download(url, path, timeout=20, use_proxy=None):
+    """下载二进制图片到文件（自动配对应站点 Referer），校验图片魔数与大小上限。
+    use_proxy=None 时：有配置代理则先代理、失败退直连；无代理直接直连。
+    """
+    px = _proxy_url()
+    hdrs = {
         "User-Agent": UA,
-        "Referer": JAVBUS + "/",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-    })
-    if use_proxy:
-        px = _proxy_url()
+        "Referer": _referer_for(url),
+        "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8",
+    }
+    if use_proxy is True:
         if not px:
             raise RuntimeError("no proxy configured")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
-        with opener.open(req, timeout=timeout) as r:
-            data = r.read(_MAX_IMG_BYTES + 1)
+        attempts = [(True, timeout)]
+    elif use_proxy is False:
+        attempts = [(False, timeout)]
     else:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read(_MAX_IMG_BYTES + 1)
+        attempts = [(True, timeout), (False, min(8, timeout))] if px else [(False, min(10, timeout))]
+
+    data = None
+    last_err = None
+    for via_px, tout in attempts:
+        req = urllib.request.Request(url, headers=hdrs)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": px, "https": px} if via_px else {})
+        )
+        try:
+            with opener.open(req, timeout=tout) as r:
+                data = r.read(_MAX_IMG_BYTES + 1)
+                break
+        except Exception as exc:   # noqa: BLE001
+            last_err = exc
+    if data is None:
+        raise last_err or RuntimeError("image download failed")
     if len(data) > _MAX_IMG_BYTES or not _is_image_bytes(data[:16]):
         raise ValueError("invalid or oversized image payload")
     with open(path, "wb") as fh:
@@ -160,8 +269,14 @@ def _abs(url):
 
 
 def scrape_javbus(code):
-    """抓取单个番号的元数据；页面不存在返回 None；网络错误抛异常。"""
-    html = _http_get(f"{JAVBUS}/{urllib.parse.quote(code)}")
+    """抓取单个番号的 JavBus 元数据；页面不存在返回 None；网络错误抛异常。"""
+    html = _http_get_smart(
+        f"{JAVBUS}/{urllib.parse.quote(code)}",
+        source="javbus",
+        cookie="existmag=all",
+    )
+    if not html:
+        return None
     m = re.search(r"<h3>([\s\S]*?)</h3>", html)
     if not m:
         return None
@@ -206,6 +321,160 @@ def scrape_javbus(code):
         "source": "javbus",
         "fetched_at": int(time.time()),
     }
+
+
+def _mgs_cell(html, label):
+    m = re.search(r"<th[^>]*>\s*" + re.escape(label) + r"[\s：:]*</th>\s*<td[^>]*>([\s\S]*?)</td>", html)
+    if not m:
+        return None
+    raw = m.group(1)
+    val = re.sub(r"<[^>]+>", " ", raw)
+    val = _html.unescape(val).replace("\xa0", " ")
+    val = re.sub(r"\s+", " ", val).strip()
+    return val or None
+
+
+def scrape_mgstage(code):
+    """抓取 MGStage 素人/独占番号详情页（259LUXU-1000 / 300MIUM-999 / SIRO-5000 等）。"""
+    html = _http_get_smart(
+        f"https://www.mgstage.com/product/product_detail/{urllib.parse.quote(code)}/",
+        source="mgstage",
+        cookie="adc=1",
+    )
+    if not html or "not available in your region" in html.lower():
+        return None
+    # 标题通常在 <h1 class="tag">...</h1>，跳过顶部空 logo <h1><a href="/"></a></h1>
+    title = ""
+    for h1 in re.findall(r"<h1[^>]*>([\s\S]*?)</h1>", html):
+        t = re.sub(r"<[^>]+>", " ", h1)
+        t = re.sub(r"\s+", " ", _html.unescape(t)).strip()
+        if t:
+            title = t
+            break
+    if not title:
+        return None
+
+    cm = (
+        re.search(r'class="link_magnify"[^>]*href="([^"]+)"', html)
+        or re.search(r'property="og:image"[^>]*content="([^"]+)"', html)
+    )
+    cover = cm.group(1).strip() if cm else None
+
+    act_raw = _mgs_cell(html, "出演")
+    acts = []
+    if act_raw and act_raw != "-":
+        # 素人页可能带多个 <a> 或纯文本「上山瑞樹 26歳 研究員」
+        td_m = re.search(r"<th[^>]*>\s*出演[\s：:]*</th>\s*<td[^>]*>([\s\S]*?)</td>", html)
+        if td_m:
+            links = [_html.unescape(a).strip() for a in re.findall(r"<a[^>]*>([^<]+)</a>", td_m.group(1)) if a.strip()]
+            acts = links if links else [act_raw]
+
+    genres = []
+    g_m = re.search(r"<th[^>]*>\s*ジャンル[\s：:]*</th>\s*<td[^>]*>([\s\S]*?)</td>", html)
+    if g_m:
+        genres = [_html.unescape(g).strip() for g in re.findall(r"<a[^>]*>([^<]+)</a>", g_m.group(1)) if g.strip()]
+
+    samples = list(dict.fromkeys(re.findall(r'class="sample_image"[^>]*href="([^"]+)"', html)))
+    date_raw = _mgs_cell(html, "配信開始日") or _mgs_cell(html, "商品発売日") or ""
+    dm = re.search(r"(\d{4})[/-](\d{2})[/-](\d{2})", date_raw)
+    date = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}" if dm else None
+
+    return {
+        "code": code,
+        "title": title,
+        "title_full": f"{code} {title}",
+        "actresses": acts,
+        "genres": genres,
+        "date": date,
+        "length": _mgs_cell(html, "収録時間"),
+        "director": None,
+        "maker": _mgs_cell(html, "メーカー"),
+        "label": _mgs_cell(html, "レーベル"),
+        "series": _mgs_cell(html, "シリーズ"),
+        "cover": cover,
+        "samples": samples,
+        "sample_thumbs": samples,
+        "source": "mgstage",
+        "fetched_at": int(time.time()),
+    }
+
+
+def scrape_fc2(code):
+    """抓取 FC2-PPV 官方详情页（adult.contents.fc2.com/article/<id>/）。"""
+    m = _FC2.search(code)
+    if not m:
+        return None
+    aid = m.group(1)
+    html = _http_get_smart(
+        f"https://adult.contents.fc2.com/article/{aid}/",
+        source="fc2",
+        cookie="wei6H=1",
+    )
+    if not html:
+        return None
+    if "お探しの商品が見つかりませんでした" in html or "未找到您要找的商品" in html:
+        return None
+
+    tm = re.search(r'property="og:title"[^>]*content="([^"]+)"', html)
+    raw_title = _html.unescape(tm.group(1)).strip() if tm else ""
+    if not raw_title or "FC2" == raw_title:
+        return None
+    title = re.sub(r"^FC2[-_ ]?PPV[-_ ]?\d+\s*", "", raw_title, flags=re.I).strip() or raw_title
+
+    cm = re.search(r'property="og:image"[^>]*content="([^"]+)"', html)
+    cover = cm.group(1).strip() if cm else None
+    if cover and cover.startswith("//"):
+        cover = "https:" + cover
+
+    sm = re.search(r'/users/[^"]+">([^<]+)</a>', html)
+    seller = _html.unescape(sm.group(1)).strip() if sm else None
+
+    dm = re.search(r"(\d{4})/(\d{2})/(\d{2})", html)
+    date = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}" if dm else None
+
+    genres = list(dict.fromkeys(
+        _html.unescape(g).strip()
+        for g in re.findall(r'class="tag tagTag"[^>]*>([^<]+)</a>', html)
+        if g.strip()
+    ))
+
+    return {
+        "code": code,
+        "title": title,
+        "title_full": f"{code} {title}",
+        "actresses": [seller] if seller else [],
+        "genres": genres,
+        "date": date,
+        "length": None,
+        "director": None,
+        "maker": seller or "FC2",
+        "label": "FC2-PPV",
+        "series": None,
+        "cover": cover,
+        "samples": [],
+        "sample_thumbs": [],
+        "source": "fc2",
+        "fetched_at": int(time.time()),
+    }
+
+
+def _scrape_routed(code: str):
+    """按番号形态精准路由多源抓取（不发无效请求）。"""
+    if _FC2.search(code):
+        chain = (scrape_fc2,)
+    elif _MGS_CODE_RE.match(code):
+        chain = (scrape_mgstage, scrape_javbus)
+    else:
+        chain = (scrape_javbus, scrape_mgstage)
+
+    for fn in chain:
+        try:
+            res = fn(code)
+            if res and res.get("title"):
+                return res
+        except Exception:          # noqa: BLE001
+            continue
+    return None
 
 
 # ---------------------------------------------------------------- 缓存
@@ -257,9 +526,16 @@ def get_meta(code, refresh=False, ttl=7 * 24 * 3600):
             waiter.wait(timeout=20)
             refresh = False
 
+    stale_cached = None
+    if p.exists():
+        try:
+            stale_cached = json.loads(p.read_text("utf-8"))
+        except Exception:
+            stale_cached = None
+
     try:
         try:
-            d = scrape_javbus(key)
+            d = _scrape_routed(key)
         except Exception:
             d = None
         if not d:
@@ -267,7 +543,8 @@ def get_meta(code, refresh=False, ttl=7 * 24 * 3600):
                 if len(_NEG_CACHE) > 2048:
                     _NEG_CACHE.clear()
                 _NEG_CACHE[key] = time.time()
-            return None
+            # 极端无网/无代理保底：若本地有旧缓存，降级返回旧缓存而不是空
+            return stale_cached if (stale_cached and stale_cached.get("title")) else None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
