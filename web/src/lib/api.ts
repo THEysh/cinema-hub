@@ -1294,6 +1294,10 @@ export const api = {
       { rels, async: true },
     ),
   adultMovies: () => apiFetch<AdultMoviesResp>('/api/adult/movies'),
+  adultPreviewGrid: (rel: string, generate = true) =>
+    apiFetch<AdultPreviewGridResp>(
+      `/api/adult/preview_grid?rel=${encodeURIComponent(rel)}&generate=${generate ? '1' : '0'}`,
+    ),
   adultMoviesScan: () =>
     apiPost<{ ok: boolean; async?: boolean; job?: AsyncJobRef; msg?: string; error?: string }>(
       '/api/adult/movies/scan',
@@ -1495,6 +1499,19 @@ export interface AdultMoviesResp {
   items: AdultMovieItem[]
   total: number
   unscraped: number
+  error?: string
+}
+
+export interface AdultPreviewGridResp {
+  ok: boolean
+  ready: boolean
+  image_url?: string
+  duration?: number
+  cols?: number
+  rows?: number
+  cell_w?: number
+  cell_h?: number
+  timestamps?: number[]
   error?: string
 }
 

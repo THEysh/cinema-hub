@@ -5522,6 +5522,19 @@ def _write_jav_nfo(folder, code, refresh=False):
             os.replace(dst_f + ".tmp", dst_f)
     except Exception:
         pass
+    # 后台低优先级生成 8×8（64帧）时间轴拼图预览（单线程队列，绝不阻塞入库）
+    try:
+        vids = []
+        for fn in os.listdir(folder):
+            if os.path.splitext(fn)[1].lower() in (".mp4", ".mkv", ".wmv", ".avi", ".mov", ".ts", ".m2ts"):
+                fp = os.path.join(folder, fn)
+                if os.path.isfile(fp):
+                    vids.append((os.path.getsize(fp), fp))
+        if vids:
+            vids.sort(reverse=True)
+            jav_meta.enqueue_preview_sheet(vids[0][1])
+    except Exception:
+        pass
 
 
 # 海报下载的熔断状态：连续失败 3 次就歇 10 分钟（见 _save_local_poster）

@@ -20,6 +20,7 @@ export interface AdultVideoPlayerProps {
   posterUrl?: string
   ext?: string
   playbackRate?: number
+  initialTime?: number
   videoRef?: RefObject<HTMLVideoElement | null>
   style?: CSSProperties
   className?: string
@@ -39,6 +40,7 @@ export function AdultVideoPlayer({
   posterUrl,
   ext,
   playbackRate = 1,
+  initialTime = 0,
   videoRef,
   style,
   className,
@@ -65,7 +67,7 @@ export function AdultVideoPlayer({
     setErrMsg(null)
 
     api
-      .adultHlsStart(rel, 0)
+      .adultHlsStart(rel, Math.max(0, Math.floor(initialTime || 0)))
       .then((res) => {
         if (cancelled) {
           if (res.sid) api.adultHlsStop(res.sid).catch(() => {})
@@ -91,15 +93,16 @@ export function AdultVideoPlayer({
         api.adultHlsStop(activeSid).catch(() => {})
       }
     }
-  }, [rel, useNativeHls])
+  }, [rel, useNativeHls, initialTime])
 
+  const seekQuery = initialTime && initialTime > 0 ? `&t=${Math.floor(initialTime)}` : ''
   const src = !forceTranscode
     ? apiUrl(fileUrl)
     : useNativeHls
       ? hlsUrl
         ? apiUrl(hlsUrl)
         : ''
-      : apiUrl(`/api/adult/stream?rel=${encodeURIComponent(rel)}`)
+      : apiUrl(`/api/adult/stream?rel=${encodeURIComponent(rel)}${seekQuery}`)
 
   return (
     <div className="relative flex w-full flex-col items-center justify-center bg-black">
@@ -123,7 +126,7 @@ export function AdultVideoPlayer({
       {!hlsLoading && !errMsg && src && (
         <>
           <video
-            key={src}
+            key={`${src}#${Math.floor(initialTime || 0)}`}
             ref={videoRef}
             src={src}
             poster={posterUrl ? apiUrl(posterUrl) : undefined}
@@ -135,6 +138,13 @@ export function AdultVideoPlayer({
               e.currentTarget.muted = false
               e.currentTarget.volume = 1
               e.currentTarget.playbackRate = playbackRate
+              if (!forceTranscode && initialTime && initialTime > 0) {
+                try {
+                  e.currentTarget.currentTime = initialTime
+                } catch {
+                  // ignore seek before ready
+                }
+              }
             }}
             onError={() => {
               if (!forceTranscode) {

@@ -9,8 +9,10 @@ import {
   ExternalLink,
   Film,
   FolderOpen,
+  Grid2x2,
   LayoutGrid,
   Loader2,
+  Maximize2,
   Play,
   RefreshCw,
   ScanSearch,
@@ -112,6 +114,10 @@ export function AdultMovieWall({
   }, [activeActress, wallMode])
   const [selectedRel, setSelectedRel] = useState<string | null>(null)
   const [playingRel, setPlayingRel] = useState<string | null>(null)
+  const [playingTime, setPlayingTime] = useState<number>(0)
+  const [sheetZoomOpen, setSheetZoomOpen] = useState(false)
+  const [sheetHoverIdx, setSheetHoverIdx] = useState<number | null>(null)
+  const modalBodyRef = useRef<HTMLDivElement | null>(null)
   const [rescrapeOpen, setRescrapeOpen] = useState(false)
   const [rescrapeCode, setRescrapeCode] = useState('')
   const [batchMode, setBatchMode] = useState(false)
@@ -403,6 +409,9 @@ export function AdultMovieWall({
     }
     setSelectedRel(it.rel)
     setPlayingRel(null)
+    setPlayingTime(0)
+    setSheetZoomOpen(false)
+    setSheetHoverIdx(null)
     setRescrapeOpen(false)
     setRescrapeCode(it.code)
   }
@@ -410,6 +419,9 @@ export function AdultMovieWall({
   const closeModal = () => {
     setSelectedRel(null)
     setPlayingRel(null)
+    setPlayingTime(0)
+    setSheetZoomOpen(false)
+    setSheetHoverIdx(null)
     setRescrapeOpen(false)
     if (modalHistPushedRef.current) {
       modalHistPushedRef.current = false
@@ -427,6 +439,33 @@ export function AdultMovieWall({
       toast.success('已复制路径')
     } catch {
       toast.info(p)
+    }
+  }
+
+  const primaryVideo = selected?.videos?.[0] || null
+  const previewGridQ = useQuery({
+    queryKey: ['adult-preview-grid', primaryVideo?.rel || ''],
+    queryFn: () => api.adultPreviewGrid(primaryVideo!.rel, true),
+    enabled: Boolean(selected && primaryVideo?.rel),
+    staleTime: 600_000,
+    retry: 1,
+  })
+
+  const fmtTimecode = (sec: number) => {
+    const s = Math.max(0, Math.floor(sec || 0))
+    const hh = Math.floor(s / 3600)
+    const mm = Math.floor((s % 3600) / 60)
+    const ss = s % 60
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return hh > 0 ? `${hh}:${pad(mm)}:${pad(ss)}` : `${pad(mm)}:${pad(ss)}`
+  }
+
+  const jumpToPlayAt = (rel: string, sec: number) => {
+    setPlayingRel(rel)
+    setPlayingTime(Math.max(0, Math.floor(sec)))
+    setSheetZoomOpen(false)
+    if (modalBodyRef.current) {
+      modalBodyRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
   }
 
@@ -922,13 +961,22 @@ export function AdultMovieWall({
             )}
 
             {/* Inline Web Video Player (supports native MP4 + real-time transcoding for WMV/MKV/AVI/HEVC) */}
+            <div ref={modalBodyRef} />
             {activeVideo && (
               <div className="border-b border-white/[0.08] bg-black">
                 <div className="flex items-center justify-between px-4 py-2 text-xs text-slate-300 bg-[#0B0E16]">
-                  <span className="truncate">{activeVideo.name}</span>
+                  <span className="truncate">
+                    {activeVideo.name}
+                    {playingTime > 0 ? (
+                      <span className="ml-2 tnum text-rose-300">从 {fmtTimecode(playingTime)} 播放</span>
+                    ) : null}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => setPlayingRel(null)}
+                    onClick={() => {
+                      setPlayingRel(null)
+                      setPlayingTime(0)
+                    }}
                     className="ml-3 shrink-0 rounded-md border border-white/15 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/10 cursor-pointer"
                   >
                     收起播放器
@@ -940,6 +988,7 @@ export function AdultMovieWall({
                   playableNative={activeVideo.playable_native}
                   posterUrl={selected.fanart_url || selected.poster_url}
                   ext={activeVideo.ext}
+                  initialTime={playingTime}
                   className="max-h-[60vh]"
                 />
               </div>
@@ -1147,6 +1196,90 @@ export function AdultMovieWall({
                 </form>
               )}
 
+              {/* 8×8 (64帧) 时间轴拼图大图（点击任意格直接跳转该时间点播放） */}
+              {primaryVideo && (
+                <div className="space-y-2.5 border-t border-white/[0.07] pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Grid2x2 className="h-3.5 w-3.5 text-rose-400" />
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        时间轴拼图（8×8 · 64 帧）
+                      </h3>
+                      {previewGridQ.data?.ready && previewGridQ.data.duration ? (
+                        <span className="tnum rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
+                          总时长 {fmtTimecode(previewGridQ.data.duration)}
+                        </span>
+                      ) : null}
+                      {sheetHoverIdx !== null && previewGridQ.data?.timestamps?.[sheetHoverIdx] != null && (
+                        <span className="tnum rounded bg-rose-500/20 border border-rose-400/35 px-1.5 py-0.5 text-[10px] font-medium text-rose-200">
+                          点击跳转 {fmtTimecode(previewGridQ.data.timestamps[sheetHoverIdx])} 播放
+                        </span>
+                      )}
+                    </div>
+                    {previewGridQ.data?.ready && previewGridQ.data.image_url && (
+                      <div className="flex items-center gap-1.5">
+                        <Button size="xs" variant="secondary" onClick={() => setSheetZoomOpen(true)}>
+                          <Maximize2 className="h-3 w-3" />
+                          全屏大图
+                        </Button>
+                        <a
+                          href={apiUrl(previewGridQ.data.image_url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          原图
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  {previewGridQ.isLoading ? (
+                    <div className="flex aspect-video w-full flex-col items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0B0E16] text-xs text-slate-400">
+                      <Loader2 className="h-5 w-5 animate-spin text-rose-400" />
+                      <span>正在抽取 8×8（64 帧）时间轴拼图（首次约 4~8 秒，后续秒开）…</span>
+                    </div>
+                  ) : previewGridQ.data?.ready && previewGridQ.data.image_url ? (
+                    <div
+                      className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.1] bg-black shadow-lg"
+                      onMouseLeave={() => setSheetHoverIdx(null)}
+                    >
+                      <img
+                        src={apiUrl(previewGridQ.data.image_url)}
+                        alt={`${selected.code} 8×8 时间轴拼图`}
+                        className="h-full w-full object-fill select-none"
+                      />
+                      {/* 8×8 透明交互层：悬停高亮时间点，点击直接跳到该秒开播 */}
+                      <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
+                        {(previewGridQ.data.timestamps || []).map((sec, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onMouseEnter={() => setSheetHoverIdx(idx)}
+                            onClick={() => jumpToPlayAt(primaryVideo.rel, sec)}
+                            title={`跳转到 ${fmtTimecode(sec)} 播放`}
+                            className="group relative border border-transparent hover:border-rose-400/90 hover:bg-rose-500/10 focus:outline-none cursor-pointer transition-colors"
+                          >
+                            <span className="pointer-events-none tnum absolute bottom-0.5 right-0.5 rounded bg-black/80 px-1 py-0.2 text-[9px] font-medium text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                              {fmtTimecode(sec)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between rounded-xl border border-dashed border-white/[0.1] bg-white/[0.02] px-3.5 py-3 text-xs text-slate-500">
+                      <span>未能生成时间轴拼图</span>
+                      <Button size="xs" variant="ghost" onClick={() => previewGridQ.refetch()}>
+                        <RefreshCw className="h-3 w-3" />
+                        重试
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Video Files List (when > 1 video or for explicit file inspection) */}
               {selected.videos.length > 0 && (
                 <div className="space-y-2 border-t border-white/[0.07] pt-4">
@@ -1273,6 +1406,57 @@ export function AdultMovieWall({
           )}
         </ul>
       </ConfirmDialog>
+
+      {/* 全屏 8×8 (64帧) 拼图大图预览（同样支持点击任意格直接跳转播放） */}
+      {sheetZoomOpen && selected && primaryVideo && previewGridQ.data?.ready && previewGridQ.data.image_url && (
+        <div
+          className="fixed inset-0 z-[70] flex flex-col items-center justify-center bg-black/92 p-3 sm:p-6 backdrop-blur-md"
+          onClick={() => setSheetZoomOpen(false)}
+        >
+          <div
+            className="mb-2.5 flex w-full max-w-[96vw] items-center justify-between text-xs text-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="truncate font-medium">
+              <span className="mr-2 font-mono text-rose-300">{selected.code}</span>
+              8×8（64 帧）时间轴拼图 · 点击任意格子直接跳转该时间点播放
+            </span>
+            <button
+              type="button"
+              onClick={() => setSheetZoomOpen(false)}
+              className="ml-3 inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-xs text-white hover:bg-white/20 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              关闭
+            </button>
+          </div>
+          <div
+            className="relative aspect-video w-full max-w-[96vw] max-h-[86vh] overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={apiUrl(previewGridQ.data.image_url)}
+              alt={`${selected.code} 8×8 全屏拼图`}
+              className="h-full w-full object-fill select-none"
+            />
+            <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
+              {(previewGridQ.data.timestamps || []).map((sec, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => jumpToPlayAt(primaryVideo.rel, sec)}
+                  title={`跳转到 ${fmtTimecode(sec)} 播放`}
+                  className="group relative border border-transparent hover:border-rose-400 hover:bg-rose-500/15 focus:outline-none cursor-pointer transition-colors"
+                >
+                  <span className="pointer-events-none tnum absolute bottom-1 right-1 rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                    {fmtTimecode(sec)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

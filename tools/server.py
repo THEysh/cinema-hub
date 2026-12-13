@@ -12849,6 +12849,50 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, jpg, "image/jpeg", cache="public, max-age=86400")
             return
 
+        if path == "/api/adult/preview_grid":
+            # 8×8（64帧）时间轴拼图元数据与按需生成接口
+            rel = (qs.get("rel") or [""])[0]
+            fpath = _adult_resolve_file(rel)
+            if not fpath:
+                self._json({"ok": False, "error": "文件不存在"}, 404)
+                return
+            want_gen = (qs.get("generate") or ["1"])[0].strip().lower() not in ("0", "false", "no")
+            info = jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=want_gen)
+            if not info:
+                self._json({"ok": True, "ready": False})
+                return
+            img_url = "/api/adult/preview_grid_img?rel=" + urllib.parse.quote(rel, safe="/") + f"&v={info.get('mtime', 0)}"
+            self._json({
+                "ok": True,
+                "ready": True,
+                "image_url": img_url,
+                "duration": info.get("duration") or 0,
+                "cols": info.get("cols") or 8,
+                "rows": info.get("rows") or 8,
+                "cell_w": info.get("cell_w") or 320,
+                "cell_h": info.get("cell_h") or 180,
+                "timestamps": info.get("timestamps") or [],
+            })
+            return
+
+        if path == "/api/adult/preview_grid_img":
+            rel = (qs.get("rel") or [""])[0]
+            fpath = _adult_resolve_file(rel)
+            if not fpath:
+                self._send(404, "文件不存在", "text/plain; charset=utf-8", cache="no-store")
+                return
+            info = jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=True)
+            if not info or not info.get("img_path") or not os.path.isfile(info["img_path"]):
+                self._send(404, "生成拼图失败", "text/plain; charset=utf-8", cache="no-store")
+                return
+            try:
+                data = Path(info["img_path"]).read_bytes()
+            except OSError:
+                self._send(404, "读取拼图失败", "text/plain; charset=utf-8", cache="no-store")
+                return
+            self._send(200, data, "image/jpeg", cache="public, max-age=604800")
+            return
+
         if path == "/api/adult/stream":
             # 成人视频实时转码流（fragmented MP4: H.264 + AAC），解决 WMV/MKV/AVI/HEVC 网页播放黑屏。
             rel = (qs.get("rel") or [""])[0]

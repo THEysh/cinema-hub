@@ -875,6 +875,219 @@ def get_fanart_path(code, refresh=False):
         return None
 
 
+# ---------------------------------------------------------------- 8×8 (64帧) 时间轴拼图预览
+PREVIEW_DIR = os.path.join(CACHE_DIR, "previews")
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_INFLIGHT: dict[str, threading.Event] = {}
+_PREVIEW_BG_Q: list[str] = []
+_PREVIEW_BG_SET: set[str] = set()
+_PREVIEW_BG_EV = threading.Event()
+_PREVIEW_BG_STARTED = False
+
+
+def _preview_cache_key(video_path: str, st, cols: int, rows: int, cell_w: int, cell_h: int) -> str:
+    import hashlib
+    raw = f"{os.path.abspath(video_path)}|{st.st_size}|{int(st.st_mtime)}|{cols}x{rows}|{cell_w}x{cell_h}"
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def _probe_duration(video_path: str) -> float:
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                video_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        val = float(out.decode("utf-8", "replace").strip())
+        return val if val > 0 else 0.0
+    except Exception:              # noqa: BLE001
+        return 0.0
+
+
+def _extract_one_frame(video_path: str, sec: float, cell_w: int, cell_h: int):
+    import io
+    import subprocess
+    from PIL import Image
+    vf = (
+        f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,"
+        f"pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:black"
+    )
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error",
+                "-ss", f"{max(0.0, sec):.2f}",
+                "-i", video_path,
+                "-frames:v", "1",
+                "-vf", vf,
+                "-f", "image2pipe",
+                "-vcodec", "mjpeg",
+                "-q:v", "5",
+                "pipe:1",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        if not raw:
+            return None
+        with Image.open(io.BytesIO(raw)) as im:
+            return im.convert("RGB")
+    except Exception:              # noqa: BLE001
+        return None
+
+
+def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int = 320, cell_h: int = 180, generate: bool = True):
+    """生成或读取单张 8×8（64帧）时间轴拼图大图（2560×1440 JPEG）及对应时间戳元数据。
+
+    返回 dict: {key, img_path, duration, cols, rows, cell_w, cell_h, timestamps, mtime}；
+    未命中且 generate=False 时返回 None。
+    """
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    try:
+        st = os.stat(video_path)
+    except OSError:
+        return None
+
+    key = _preview_cache_key(video_path, st, cols, rows, cell_w, cell_h)
+    img_path = os.path.join(PREVIEW_DIR, f"{key}.jpg")
+    meta_path = os.path.join(PREVIEW_DIR, f"{key}.json")
+
+    def _read_cached():
+        if os.path.isfile(img_path) and os.path.getsize(img_path) > 0 and os.path.isfile(meta_path):
+            try:
+                info = json.loads(Path(meta_path).read_text("utf-8"))
+                info["img_path"] = img_path
+                info["key"] = key
+                info["mtime"] = int(os.path.getmtime(img_path))
+                return info
+            except Exception:
+                pass
+        return None
+
+    cached = _read_cached()
+    if cached is not None:
+        return cached
+    if not generate:
+        return None
+
+    while True:
+        with _PREVIEW_LOCK:
+            waiter = _PREVIEW_INFLIGHT.get(key)
+            if waiter is None:
+                ev = threading.Event()
+                _PREVIEW_INFLIGHT[key] = ev
+                break
+        waiter.wait(timeout=60)
+        cached = _read_cached()
+        if cached is not None:
+            return cached
+        return None
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from PIL import Image
+
+        duration = _probe_duration(video_path)
+        if duration <= 1.0:
+            return None
+        total = cols * rows
+        # 避开片头 3% 与片尾 3%，均匀覆盖全片 64 个时间节点
+        start_t = duration * 0.03
+        end_t = duration * 0.97
+        step = (end_t - start_t) / max(1, total - 1)
+        timestamps = [round(start_t + i * step, 1) for i in range(total)]
+
+        frames = [None] * total
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="jav-sheet") as pool:
+            futs = {pool.submit(_extract_one_frame, video_path, sec, cell_w, cell_h): idx for idx, sec in enumerate(timestamps)}
+            for fut, idx in futs.items():
+                try:
+                    frames[idx] = fut.result()
+                except Exception:
+                    frames[idx] = None
+
+        if not any(f is not None for f in frames):
+            return None
+
+        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (12, 15, 22))
+        for idx, im in enumerate(frames):
+            if im is None:
+                continue
+            r, c = divmod(idx, cols)
+            sheet.paste(im, (c * cell_w, r * cell_h))
+
+        os.makedirs(PREVIEW_DIR, exist_ok=True)
+        tid = threading.get_ident()
+        tmp_img = f"{img_path}.{tid}.tmp"
+        sheet.save(tmp_img, format="JPEG", quality=82, optimize=True)
+        os.replace(tmp_img, img_path)
+
+        info = {
+            "duration": round(duration, 1),
+            "cols": cols,
+            "rows": rows,
+            "cell_w": cell_w,
+            "cell_h": cell_h,
+            "timestamps": timestamps,
+            "created_at": int(time.time()),
+        }
+        tmp_meta = f"{meta_path}.{tid}.tmp"
+        Path(tmp_meta).write_text(json.dumps(info, ensure_ascii=False), "utf-8")
+        os.replace(tmp_meta, meta_path)
+
+        info["img_path"] = img_path
+        info["key"] = key
+        info["mtime"] = int(os.path.getmtime(img_path))
+        return info
+    except Exception:              # noqa: BLE001
+        return None
+    finally:
+        with _PREVIEW_LOCK:
+            done_ev = _PREVIEW_INFLIGHT.pop(key, None)
+            if done_ev is not None:
+                done_ev.set()
+
+
+def _preview_bg_worker():
+    while True:
+        _PREVIEW_BG_EV.wait(timeout=30)
+        while True:
+            with _PREVIEW_LOCK:
+                if not _PREVIEW_BG_Q:
+                    _PREVIEW_BG_EV.clear()
+                    break
+                vp = _PREVIEW_BG_Q.pop(0)
+                _PREVIEW_BG_SET.discard(vp)
+            try:
+                get_preview_sheet(vp, generate=True)
+            except Exception:      # noqa: BLE001
+                pass
+            time.sleep(0.5)
+
+
+def enqueue_preview_sheet(video_path: str) -> None:
+    """新片入库后丢进单线程低优先级后台队列生成 8×8 拼图，绝不阻塞入库。"""
+    global _PREVIEW_BG_STARTED
+    if not video_path or not os.path.isfile(video_path):
+        return
+    with _PREVIEW_LOCK:
+        if video_path in _PREVIEW_BG_SET or len(_PREVIEW_BG_Q) >= 200:
+            return
+        _PREVIEW_BG_Q.append(video_path)
+        _PREVIEW_BG_SET.add(video_path)
+        if not _PREVIEW_BG_STARTED:
+            _PREVIEW_BG_STARTED = True
+            threading.Thread(target=_preview_bg_worker, name="jav-preview-bg", daemon=True).start()
+        _PREVIEW_BG_EV.set()
+
+
 if __name__ == "__main__":
     import sys
     for arg in sys.argv[1:]:
