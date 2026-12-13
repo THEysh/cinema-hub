@@ -270,8 +270,8 @@ export function SubDetailModal({
 
   return (
     <ModalShell open={!!sub} onOpenChange={(o) => !o && onClose()} maxWidthClass="md:max-w-3xl">
-      <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] px-5 py-4">
-        <div className="flex items-center gap-3.5 min-w-0">
+      <div className="flex flex-col gap-3 border-b border-white/[0.07] px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4 sm:px-5 sm:py-4">
+        <div className="flex items-start gap-3 min-w-0 flex-1">
           <div className="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#151B2A]">
             {posterSrc ? (
               <img src={posterSrc} alt={target.title} className="h-full w-full object-cover" />
@@ -281,22 +281,32 @@ export function SubDetailModal({
               </div>
             )}
           </div>
-          <div className="min-w-0">
-            <DialogPrimitive.Title className="flex flex-wrap items-center gap-2 text-base font-semibold text-white">
-              <span className="truncate">{target.title}</span>
-              {target.type === 'tv' && (
-                <Badge variant="primary">
-                  {target.season != null ? `S${String(target.season).padStart(2, '0')}` : '全季'}
-                </Badge>
-              )}
-              {target.year && <span className="text-xs font-normal text-slate-400">({target.year})</span>}
-              {target.imdb_id && (
-                <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
-                  {target.imdb_id}
-                </span>
-              )}
-            </DialogPrimitive.Title>
-            <DialogPrimitive.Description className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-2">
+              <DialogPrimitive.Title className="flex flex-wrap items-center gap-1.5 text-base font-semibold text-white min-w-0">
+                <span className="truncate max-w-full">{target.title}</span>
+                {target.type === 'tv' && (
+                  <Badge variant="primary">
+                    {target.season != null ? `S${String(target.season).padStart(2, '0')}` : '全季'}
+                  </Badge>
+                )}
+                {target.year && <span className="text-xs font-normal text-slate-400">({target.year})</span>}
+                {target.imdb_id && (
+                  <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
+                    {target.imdb_id}
+                  </span>
+                )}
+              </DialogPrimitive.Title>
+              <button
+                type="button"
+                onClick={onClose}
+                className="sm:hidden shrink-0 rounded-lg p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                aria-label="关闭"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <DialogPrimitive.Description className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-400">
               <span>{rule.res.length ? rule.res.join(' / ') : '任意分辨率'}</span>
               <span>·</span>
               <span>{rule.subtitle === 'zh' ? '必须中字' : '字幕不限'}</span>
@@ -310,7 +320,7 @@ export function SubDetailModal({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {onDryrun && (
             <Button size="xs" variant="secondary" onClick={() => onDryrun(sub)}>
               <Sparkles className="h-3.5 w-3.5 text-amber-400" />
@@ -332,7 +342,8 @@ export function SubDetailModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+            className="hidden sm:inline-flex rounded-lg p-1.5 text-slate-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+            aria-label="关闭"
           >
             <X className="h-4 w-4" />
           </button>
