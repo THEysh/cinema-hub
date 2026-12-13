@@ -1242,13 +1242,16 @@ export function AdultMovieWall({
                     </div>
                   ) : previewGridQ.data?.ready && previewGridQ.data.image_url ? (
                     <div
-                      className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.1] bg-black shadow-lg"
+                      className="relative w-full overflow-hidden rounded-xl border border-white/[0.1] bg-black shadow-lg"
+                      style={{
+                        aspectRatio: `${(previewGridQ.data.cols || 8) * (previewGridQ.data.cell_w || 320)} / ${(previewGridQ.data.rows || 8) * (previewGridQ.data.cell_h || 180)}`,
+                      }}
                       onMouseLeave={() => setSheetHoverIdx(null)}
                     >
                       <img
                         src={apiUrl(previewGridQ.data.image_url)}
                         alt={`${selected.code} 8×8 时间轴拼图`}
-                        className="h-full w-full object-fill select-none"
+                        className="block h-full w-full select-none"
                       />
                       {/* 8×8 透明交互层：悬停高亮时间点，点击直接跳到该秒开播 */}
                       <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
@@ -1431,28 +1434,37 @@ export function AdultMovieWall({
             </button>
           </div>
           <div
-            className="relative aspect-video w-full max-w-[96vw] max-h-[86vh] overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="flex min-h-0 flex-1 w-full items-center justify-center"
+            onClick={() => setSheetZoomOpen(false)}
           >
-            <img
-              src={apiUrl(previewGridQ.data.image_url)}
-              alt={`${selected.code} 8×8 全屏拼图`}
-              className="h-full w-full object-fill select-none"
-            />
-            <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
-              {(previewGridQ.data.timestamps || []).map((sec, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => jumpToPlayAt(primaryVideo.rel, sec)}
-                  title={`跳转到 ${fmtTimecode(sec)} 播放`}
-                  className="group relative border border-transparent hover:border-rose-400 hover:bg-rose-500/15 focus:outline-none cursor-pointer transition-colors"
-                >
-                  <span className="pointer-events-none tnum absolute bottom-1 right-1 rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                    {fmtTimecode(sec)}
-                  </span>
-                </button>
-              ))}
+            <div
+              className="relative max-h-[86vh] max-w-[96vw] overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl"
+              style={{
+                aspectRatio: `${(previewGridQ.data.cols || 8) * (previewGridQ.data.cell_w || 320)} / ${(previewGridQ.data.rows || 8) * (previewGridQ.data.cell_h || 180)}`,
+                width: `min(96vw, calc(86vh * ${((previewGridQ.data.cols || 8) * (previewGridQ.data.cell_w || 320)) / ((previewGridQ.data.rows || 8) * (previewGridQ.data.cell_h || 180))}))`,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <img
+                src={apiUrl(previewGridQ.data.image_url)}
+                alt={`${selected.code} 8×8 全屏拼图`}
+                className="block h-full w-full select-none"
+              />
+              <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
+                {(previewGridQ.data.timestamps || []).map((sec, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => jumpToPlayAt(primaryVideo.rel, sec)}
+                    title={`跳转到 ${fmtTimecode(sec)} 播放`}
+                    className="group relative border border-transparent hover:border-rose-400 hover:bg-rose-500/15 focus:outline-none cursor-pointer transition-colors"
+                  >
+                    <span className="pointer-events-none tnum absolute bottom-1 right-1 rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                      {fmtTimecode(sec)}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>

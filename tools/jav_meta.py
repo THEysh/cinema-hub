@@ -891,33 +891,71 @@ def _preview_cache_key(video_path: str, st, cols: int, rows: int, cell_w: int, c
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
 
 
-def _probe_duration(video_path: str) -> float:
+def _probe_video_info(video_path: str):
+    """用 ffprobe 读取视频总时长与真实显示宽高比 (duration, dar)。"""
     import subprocess
     try:
         out = subprocess.check_output(
             [
                 "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
+                "-select_streams", "v:0",
+                "-show_entries", "format=duration:stream=width,height,sample_aspect_ratio,display_aspect_ratio",
+                "-of", "json",
                 video_path,
             ],
             stderr=subprocess.DEVNULL,
             timeout=15,
         )
-        val = float(out.decode("utf-8", "replace").strip())
-        return val if val > 0 else 0.0
+        data = json.loads(out.decode("utf-8", "replace"))
+        dur = float((data.get("format") or {}).get("duration") or 0)
+        dar = 16.0 / 9.0
+        streams = data.get("streams") or []
+        if streams:
+            st0 = streams[0]
+            w = float(st0.get("width") or 0)
+            h = float(st0.get("height") or 0)
+            dar_str = str(st0.get("display_aspect_ratio") or "")
+            sar_str = str(st0.get("sample_aspect_ratio") or "")
+            if ":" in dar_str:
+                try:
+                    a, b = dar_str.split(":", 1)
+                    if float(a) > 0 and float(b) > 0:
+                        dar = float(a) / float(b)
+                except ValueError:
+                    pass
+            elif w > 0 and h > 0:
+                sar = 1.0
+                if ":" in sar_str:
+                    try:
+                        a, b = sar_str.split(":", 1)
+                        if float(a) > 0 and float(b) > 0:
+                            sar = float(a) / float(b)
+                    except ValueError:
+                        pass
+                dar = (w * sar) / h
+        dar = max(0.4, min(3.0, dar))
+        return (dur if dur > 0 else 0.0), dar
     except Exception:              # noqa: BLE001
-        return 0.0
+        return 0.0, 16.0 / 9.0
+
+
+def _cell_dims_for_dar(dar: float, base: int = 320):
+    """按视频真实显示比例计算每格偶像素宽高，零黑边、零拉伸。"""
+    if dar >= 1.0:
+        cw = base
+        ch = max(100, int(round(base / dar / 2.0) * 2))
+    else:
+        ch = base
+        cw = max(100, int(round(base * dar / 2.0) * 2))
+    return cw, ch
 
 
 def _extract_one_frame(video_path: str, sec: float, cell_w: int, cell_h: int):
     import io
     import subprocess
     from PIL import Image
-    vf = (
-        f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,"
-        f"pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:black"
-    )
+    # 先校正非方形像素（SAR），再按原比例精准缩放到 (cell_w, cell_h)，绝不拉伸变形
+    vf = f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={cell_w}:{cell_h}"
     try:
         raw = subprocess.check_output(
             [
@@ -942,8 +980,8 @@ def _extract_one_frame(video_path: str, sec: float, cell_w: int, cell_h: int):
         return None
 
 
-def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int = 320, cell_h: int = 180, generate: bool = True):
-    """生成或读取单张 8×8（64帧）时间轴拼图大图（2560×1440 JPEG）及对应时间戳元数据。
+def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int = 0, cell_h: int = 0, generate: bool = True):
+    """生成或读取单张 8×8（64帧）时间轴拼图大图（按原视频真实比例）及对应时间戳元数据。
 
     返回 dict: {key, img_path, duration, cols, rows, cell_w, cell_h, timestamps, mtime}；
     未命中且 generate=False 时返回 None。
@@ -955,7 +993,8 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
     except OSError:
         return None
 
-    key = _preview_cache_key(video_path, st, cols, rows, cell_w, cell_h)
+    # v2 key：按原视频真实比例自适应尺寸（不写死 16:9）
+    key = _preview_cache_key(video_path, st, cols, rows, cell_w or -1, cell_h or -1)
     img_path = os.path.join(PREVIEW_DIR, f"{key}.jpg")
     meta_path = os.path.join(PREVIEW_DIR, f"{key}.json")
 
@@ -994,9 +1033,11 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
         from concurrent.futures import ThreadPoolExecutor
         from PIL import Image
 
-        duration = _probe_duration(video_path)
+        duration, dar = _probe_video_info(video_path)
         if duration <= 1.0:
             return None
+        if cell_w <= 0 or cell_h <= 0:
+            cell_w, cell_h = _cell_dims_for_dar(dar, base=320)
         total = cols * rows
         # 避开片头 3% 与片尾 3%，均匀覆盖全片 64 个时间节点
         start_t = duration * 0.03
