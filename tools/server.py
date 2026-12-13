@@ -12886,7 +12886,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, "生成拼图失败", "text/plain; charset=utf-8", cache="no-store")
                 return
             try:
-                data = Path(info["img_path"]).read_bytes()
+                with open(info["img_path"], "rb") as _fp:
+                    data = _fp.read()
             except OSError:
                 self._send(404, "读取拼图失败", "text/plain; charset=utf-8", cache="no-store")
                 return
