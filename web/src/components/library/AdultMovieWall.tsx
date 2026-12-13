@@ -40,6 +40,7 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ModalShell } from '@/components/ui/ModalShell'
 import { AdultVideoPlayer } from '@/components/library/AdultVideoPlayer'
+import { PreviewSheetLightbox } from '@/components/library/PreviewSheetLightbox'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PlayerPicker } from '@/components/shared/PlayerPicker'
@@ -1410,64 +1411,20 @@ export function AdultMovieWall({
         </ul>
       </ConfirmDialog>
 
-      {/* 全屏 8×8 (64帧) 拼图大图预览（同样支持点击任意格直接跳转播放） */}
+      {/* 全屏 8×8 (64帧) 拼图大图预览（支持手机双指缩放、单指拖拽移动视角、轻点选时间点播放、顶部/底部醒目关闭） */}
       {sheetZoomOpen && selected && primaryVideo && previewGridQ.data?.ready && previewGridQ.data.image_url && (
-        <div
-          className="fixed inset-0 z-[70] flex flex-col items-center justify-center bg-black/92 p-3 sm:p-6 backdrop-blur-md"
-          onClick={() => setSheetZoomOpen(false)}
-        >
-          <div
-            className="mb-2.5 flex w-full max-w-[96vw] items-center justify-between text-xs text-slate-200"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span className="truncate font-medium">
-              <span className="mr-2 font-mono text-rose-300">{selected.code}</span>
-              8×8（64 帧）时间轴拼图 · 点击任意格子直接跳转该时间点播放
-            </span>
-            <button
-              type="button"
-              onClick={() => setSheetZoomOpen(false)}
-              className="ml-3 inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-xs text-white hover:bg-white/20 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-              关闭
-            </button>
-          </div>
-          <div
-            className="flex min-h-0 flex-1 w-full items-center justify-center"
-            onClick={() => setSheetZoomOpen(false)}
-          >
-            <div
-              className="relative max-h-[86vh] max-w-[96vw] overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl"
-              style={{
-                aspectRatio: `${(previewGridQ.data.cols || 8) * (previewGridQ.data.cell_w || 320)} / ${(previewGridQ.data.rows || 8) * (previewGridQ.data.cell_h || 180)}`,
-                width: `min(96vw, calc(86vh * ${((previewGridQ.data.cols || 8) * (previewGridQ.data.cell_w || 320)) / ((previewGridQ.data.rows || 8) * (previewGridQ.data.cell_h || 180))}))`,
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <img
-                src={apiUrl(previewGridQ.data.image_url)}
-                alt={`${selected.code} 8×8 全屏拼图`}
-                className="block h-full w-full select-none"
-              />
-              <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
-                {(previewGridQ.data.timestamps || []).map((sec, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => jumpToPlayAt(primaryVideo.rel, sec)}
-                    title={`跳转到 ${fmtTimecode(sec)} 播放`}
-                    className="group relative border border-transparent hover:border-rose-400 hover:bg-rose-500/15 focus:outline-none cursor-pointer transition-colors"
-                  >
-                    <span className="pointer-events-none tnum absolute bottom-1 right-1 rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                      {fmtTimecode(sec)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <PreviewSheetLightbox
+          code={selected.code}
+          imageUrl={previewGridQ.data.image_url}
+          cols={previewGridQ.data.cols || 8}
+          rows={previewGridQ.data.rows || 8}
+          cellW={previewGridQ.data.cell_w || 320}
+          cellH={previewGridQ.data.cell_h || 180}
+          timestamps={previewGridQ.data.timestamps || []}
+          fmtTimecode={fmtTimecode}
+          onJumpToTime={(sec) => jumpToPlayAt(primaryVideo.rel, sec)}
+          onClose={() => setSheetZoomOpen(false)}
+        />
       )}
     </div>
   )
