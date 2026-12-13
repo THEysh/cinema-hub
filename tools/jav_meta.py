@@ -939,14 +939,14 @@ def _probe_video_info(video_path: str):
         return 0.0, 16.0 / 9.0
 
 
-def _cell_dims_for_dar(dar: float, base: int = 480):
-    """按视频真实显示比例计算每格偶像素宽高（默认每格 480px 宽 → 8×8 输出 3840×2160 4K 高清大图），零黑边、零拉伸。"""
+def _cell_dims_for_dar(dar: float, base: int = 720):
+    """按视频真实显示比例计算每格偶像素宽高（默认每格 720px 宽 → 8×8 输出 5760×3240 超高清大图），零黑边、零拉伸。"""
     if dar >= 1.0:
         cw = base
-        ch = max(120, int(round(base / dar / 2.0) * 2))
+        ch = max(160, int(round(base / dar / 2.0) * 2))
     else:
         ch = base
-        cw = max(120, int(round(base * dar / 2.0) * 2))
+        cw = max(160, int(round(base * dar / 2.0) * 2))
     return cw, ch
 
 
@@ -993,8 +993,8 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
     except OSError:
         return None
 
-    # v3 key：4K 高清（每格 480px，lanczos + Q92 4:4:4）
-    key = _preview_cache_key(video_path, st, cols, rows, cell_w or -480, cell_h or -480)
+    # v4 key：超高清（每格 720px → 5760×3240，lanczos + Q92 4:4:4）
+    key = _preview_cache_key(video_path, st, cols, rows, cell_w or -720, cell_h or -720)
     img_path = os.path.join(PREVIEW_DIR, f"{key}.jpg")
     meta_path = os.path.join(PREVIEW_DIR, f"{key}.json")
 
@@ -1037,7 +1037,7 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
         if duration <= 1.0:
             return None
         if cell_w <= 0 or cell_h <= 0:
-            cell_w, cell_h = _cell_dims_for_dar(dar, base=480)
+            cell_w, cell_h = _cell_dims_for_dar(dar, base=720)
         total = cols * rows
         # 避开片头 3% 与片尾 3%，均匀覆盖全片 64 个时间节点
         start_t = duration * 0.03
