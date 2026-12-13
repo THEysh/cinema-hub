@@ -12894,6 +12894,34 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, data, "image/jpeg", cache="public, max-age=604800")
             return
 
+        if path == "/api/adult/preview_grid_view":
+            # 纯原生居中大图查看页（无 JS 手势劫持，手机/桌面原生双指缩放平移，打开即完美居中）
+            rel = (qs.get("rel") or [""])[0]
+            fpath = _adult_resolve_file(rel)
+            if not fpath:
+                self._send(404, "文件不存在", "text/plain; charset=utf-8", cache="no-store")
+                return
+            info = jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=True)
+            if not info:
+                self._send(404, "生成拼图失败", "text/plain; charset=utf-8", cache="no-store")
+                return
+            import html as _html
+            img_u = "/api/adult/preview_grid_img?rel=" + urllib.parse.quote(rel, safe="/") + f"&v={info.get('mtime', 0)}"
+            title = _html.escape(os.path.basename(fpath))
+            page = (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=10,user-scalable=yes'>"
+                f"<title>{title} - 8×8 高清拼图</title>"
+                "<style>"
+                "html,body{margin:0;padding:0;background:#000;min-height:100dvh;display:flex;align-items:center;justify-content:center;}"
+                "img{display:block;max-width:100vw;max-height:100dvh;width:auto;height:auto;}"
+                "</style></head><body>"
+                f"<img src='{img_u}' alt='{title}' />"
+                "</body></html>"
+            )
+            self._send(200, page, "text/html; charset=utf-8", cache="no-store")
+            return
+
         if path == "/api/adult/stream":
             # 成人视频实时转码流（fragmented MP4: H.264 + AAC），解决 WMV/MKV/AVI/HEVC 网页播放黑屏。
             rel = (qs.get("rel") or [""])[0]

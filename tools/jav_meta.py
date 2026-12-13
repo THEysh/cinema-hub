@@ -939,14 +939,14 @@ def _probe_video_info(video_path: str):
         return 0.0, 16.0 / 9.0
 
 
-def _cell_dims_for_dar(dar: float, base: int = 320):
-    """按视频真实显示比例计算每格偶像素宽高，零黑边、零拉伸。"""
+def _cell_dims_for_dar(dar: float, base: int = 480):
+    """按视频真实显示比例计算每格偶像素宽高（默认每格 480px 宽 → 8×8 输出 3840×2160 4K 高清大图），零黑边、零拉伸。"""
     if dar >= 1.0:
         cw = base
-        ch = max(100, int(round(base / dar / 2.0) * 2))
+        ch = max(120, int(round(base / dar / 2.0) * 2))
     else:
         ch = base
-        cw = max(100, int(round(base * dar / 2.0) * 2))
+        cw = max(120, int(round(base * dar / 2.0) * 2))
     return cw, ch
 
 
@@ -954,8 +954,8 @@ def _extract_one_frame(video_path: str, sec: float, cell_w: int, cell_h: int):
     import io
     import subprocess
     from PIL import Image
-    # 先校正非方形像素（SAR），再按原比例精准缩放到 (cell_w, cell_h)，绝不拉伸变形
-    vf = f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={cell_w}:{cell_h}"
+    # 先校正非方形像素（SAR），再用 lanczos 高清缩放到 (cell_w, cell_h)，-q:v 2 保留最高细节
+    vf = f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={cell_w}:{cell_h}:flags=lanczos"
     try:
         raw = subprocess.check_output(
             [
@@ -966,7 +966,7 @@ def _extract_one_frame(video_path: str, sec: float, cell_w: int, cell_h: int):
                 "-vf", vf,
                 "-f", "image2pipe",
                 "-vcodec", "mjpeg",
-                "-q:v", "5",
+                "-q:v", "2",
                 "pipe:1",
             ],
             stderr=subprocess.DEVNULL,
@@ -993,8 +993,8 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
     except OSError:
         return None
 
-    # v2 key：按原视频真实比例自适应尺寸（不写死 16:9）
-    key = _preview_cache_key(video_path, st, cols, rows, cell_w or -1, cell_h or -1)
+    # v3 key：4K 高清（每格 480px，lanczos + Q92 4:4:4）
+    key = _preview_cache_key(video_path, st, cols, rows, cell_w or -480, cell_h or -480)
     img_path = os.path.join(PREVIEW_DIR, f"{key}.jpg")
     meta_path = os.path.join(PREVIEW_DIR, f"{key}.json")
 
@@ -1037,7 +1037,7 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
         if duration <= 1.0:
             return None
         if cell_w <= 0 or cell_h <= 0:
-            cell_w, cell_h = _cell_dims_for_dar(dar, base=320)
+            cell_w, cell_h = _cell_dims_for_dar(dar, base=480)
         total = cols * rows
         # 避开片头 3% 与片尾 3%，均匀覆盖全片 64 个时间节点
         start_t = duration * 0.03
@@ -1067,7 +1067,7 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
         os.makedirs(PREVIEW_DIR, exist_ok=True)
         tid = threading.get_ident()
         tmp_img = f"{img_path}.{tid}.tmp"
-        sheet.save(tmp_img, format="JPEG", quality=82, optimize=True)
+        sheet.save(tmp_img, format="JPEG", quality=92, subsampling=0, optimize=True)
         os.replace(tmp_img, img_path)
 
         info = {

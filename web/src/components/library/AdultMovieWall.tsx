@@ -12,7 +12,6 @@ import {
   Grid2x2,
   LayoutGrid,
   Loader2,
-  Maximize2,
   Play,
   RefreshCw,
   ScanSearch,
@@ -40,7 +39,6 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ModalShell } from '@/components/ui/ModalShell'
 import { AdultVideoPlayer } from '@/components/library/AdultVideoPlayer'
-import { PreviewSheetLightbox } from '@/components/library/PreviewSheetLightbox'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PlayerPicker } from '@/components/shared/PlayerPicker'
@@ -116,7 +114,6 @@ export function AdultMovieWall({
   const [selectedRel, setSelectedRel] = useState<string | null>(null)
   const [playingRel, setPlayingRel] = useState<string | null>(null)
   const [playingTime, setPlayingTime] = useState<number>(0)
-  const [sheetZoomOpen, setSheetZoomOpen] = useState(false)
   const [sheetHoverIdx, setSheetHoverIdx] = useState<number | null>(null)
   const modalBodyRef = useRef<HTMLDivElement | null>(null)
   const [rescrapeOpen, setRescrapeOpen] = useState(false)
@@ -411,7 +408,6 @@ export function AdultMovieWall({
     setSelectedRel(it.rel)
     setPlayingRel(null)
     setPlayingTime(0)
-    setSheetZoomOpen(false)
     setSheetHoverIdx(null)
     setRescrapeOpen(false)
     setRescrapeCode(it.code)
@@ -421,7 +417,6 @@ export function AdultMovieWall({
     setSelectedRel(null)
     setPlayingRel(null)
     setPlayingTime(0)
-    setSheetZoomOpen(false)
     setSheetHoverIdx(null)
     setRescrapeOpen(false)
     if (modalHistPushedRef.current) {
@@ -464,7 +459,6 @@ export function AdultMovieWall({
   const jumpToPlayAt = (rel: string, sec: number) => {
     setPlayingRel(rel)
     setPlayingTime(Math.max(0, Math.floor(sec)))
-    setSheetZoomOpen(false)
     if (modalBodyRef.current) {
       modalBodyRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
@@ -1219,18 +1213,16 @@ export function AdultMovieWall({
                     </div>
                     {previewGridQ.data?.ready && previewGridQ.data.image_url && (
                       <div className="flex items-center gap-1.5">
-                        <Button size="xs" variant="secondary" onClick={() => setSheetZoomOpen(true)}>
-                          <Maximize2 className="h-3 w-3" />
-                          全屏大图
-                        </Button>
                         <a
-                          href={apiUrl(previewGridQ.data.image_url)}
+                          href={apiUrl(
+                            `/api/adult/preview_grid_view?rel=${encodeURIComponent(primaryVideo.rel)}`,
+                          )}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/[0.12] hover:text-white"
                         >
                           <ExternalLink className="h-3 w-3" />
-                          原图
+                          高清原图
                         </a>
                       </div>
                     )}
@@ -1410,22 +1402,6 @@ export function AdultMovieWall({
           )}
         </ul>
       </ConfirmDialog>
-
-      {/* 全屏 8×8 (64帧) 拼图大图预览（支持手机双指缩放、单指拖拽移动视角、轻点选时间点播放、顶部/底部醒目关闭） */}
-      {sheetZoomOpen && selected && primaryVideo && previewGridQ.data?.ready && previewGridQ.data.image_url && (
-        <PreviewSheetLightbox
-          code={selected.code}
-          imageUrl={previewGridQ.data.image_url}
-          cols={previewGridQ.data.cols || 8}
-          rows={previewGridQ.data.rows || 8}
-          cellW={previewGridQ.data.cell_w || 320}
-          cellH={previewGridQ.data.cell_h || 180}
-          timestamps={previewGridQ.data.timestamps || []}
-          fmtTimecode={fmtTimecode}
-          onJumpToTime={(sec) => jumpToPlayAt(primaryVideo.rel, sec)}
-          onClose={() => setSheetZoomOpen(false)}
-        />
-      )}
     </div>
   )
 }
