@@ -845,28 +845,21 @@ export function BrushSection() {
   const edgeCidrs = (net?.edge_ips && net.edge_ips.length > 0 ? net.edge_ips : ['188.114.97.1', '104.21.48.1']).map(
     (ip) => (ip.includes('/') ? ip : `${ip}/32`),
   )
-  // 只认 qB 自己的进程（Windows 原生客户端）。★ 以前这里塞了 vmmem/vmmemWSL/
-  //   com.docker.backend.exe/vpnkit.exe，等于把**整个 Docker 和 WSL 的出口**都按直连处理：
-  // ★ 2026-12-03 改为「vmmem 进程直连 + docker-compose.proxy.yml 按需显式代理」：
-  //   qB 开启强制加密（encryption = 1）时，protocol: bittorrent 无法嗅探加密握手，
-  //   仅靠协议规则会导致全部 peer 流量泄漏到机场并触发 PT 双出口风控。
-  //   现在把 Docker 网络后端（com.docker.backend.exe）与 WSL（vmmem/vmmemWSL）放行直连，
-  //   确保 qB 100% 家宽直连（0 机场流量）；需要外网的模块（字幕 / JAV /
-  //   可选 TMDB）由 docker-compose.proxy.yml 显式走 host.docker.internal:10808，docker pull 走 Docker Desktop 代理。
+  // ★ 进程直连列表：放行宿主机原生 qB（qbittorrent.exe）与 WSL（vmmem/vmmemWSL）直连，
+  //   确保加密 BT 流量与容器内 M-Team API 100% 走家宽（0 机场流量、无 PT 双出口风险）；
+  //   不再把 com.docker.backend.exe 列入直连，避免 Docker Desktop 拉取 GHCR 镜像时走家宽直连触发 EOF。
   const v2rayProcessList = [
-    'com.docker.backend.exe',
-    'com.docker.backend',
+    'qbittorrent.exe',
     'vmmem',
     'vmmemWSL',
     'vmmem.exe',
     'vmmemWSL.exe',
-    'qbittorrent.exe',
   ]
   // 4 条互相独立的 direct 规则（每条只用一个匹配字段，Xray/sing-box 才会按 OR 处理，不会变 AND）
   const v2rayJsonRules = JSON.stringify(
     [
       {
-        remarks: 'Docker/WSL与qB-进程直连(加密BT不耗机场流量)',
+        remarks: 'qB与WSL-进程直连(加密BT与馒头走家宽,不拦Docker拉镜像)',
         outboundTag: 'direct',
         process: v2rayProcessList,
         enabled: true,
@@ -1124,9 +1117,10 @@ export function BrushSection() {
               配套设置（防止 docker pull 拉镜像失败）：在 Docker Desktop 配置拉镜像代理
             </div>
             <p className="text-[11px] leading-relaxed text-amber-100/80">
-              放行 <code className="text-amber-200">com.docker.backend.exe / vmmem</code> 直连后，容器默认走家宽（外网字幕/刮削
-              已通过 <code className="text-amber-200">docker-compose.proxy.yml</code> 显式走{' '}
-              <code className="text-amber-200">host.docker.internal:10808</code>），拉取镜像按以下配置：
+              放行 <code className="text-amber-200">qbittorrent.exe / vmmem</code> 直连（不再直连{' '}
+              <code className="text-emerald-300">com.docker.backend.exe</code>）后，qB 与馒头默认走家宽，Docker 拉镜像稳定走代理；外网字幕/刮削已通过{' '}
+              <code className="text-amber-200">docker-compose.proxy.yml</code> 显式走{' '}
+              <code className="text-amber-200">host.docker.internal:10808</code>。如需显式指定拉镜像代理，按以下配置：
             </p>
             <ol className="list-decimal pl-5 space-y-1 text-[11px] leading-relaxed text-amber-100/85">
               <li>
