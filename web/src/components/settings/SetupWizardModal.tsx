@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   ArrowRight,
@@ -17,7 +17,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, type RuntimeSettingsResp, type SettingsTestResp } from '@/lib/api'
+import { api, buildJellyfinApiKeysUrl, type RuntimeSettingsResp, type SettingsTestResp } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { ModalShell } from '@/components/ui/ModalShell'
 import { Button } from '@/components/ui/button'
@@ -44,6 +44,7 @@ const STEPS = [
 
 export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizardModalProps) {
   const qc = useQueryClient()
+  const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, enabled: open, staleTime: 60_000 })
   const [step, setStep] = useState(0)
   const [mode, setMode] = useState<'fullstack' | 'existing'>('fullstack')
   const [form, setForm] = useState<Record<string, string>>({})
@@ -54,6 +55,11 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const [detectingQb, setDetectingQb] = useState(false)
   const [syncingQbPath, setSyncingQbPath] = useState(false)
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
+  const [detectingJf, setDetectingJf] = useState(false)
+  const [jfCandidates, setJfCandidates] = useState<Array<{ url: string; server_name?: string; version?: string; is_builtin?: boolean }>>([])
+  const [detectingProxy, setDetectingProxy] = useState(false)
+  const [proxyCandidates, setProxyCandidates] = useState<Array<{ url: string; label: string; port: number }>>([])
+  const [autoDetectedMode, setAutoDetectedMode] = useState<'fullstack' | 'existing' | null>(null)
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
   const [showMteamGuide, setShowMteamGuide] = useState(false)
 
@@ -87,6 +93,27 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       tv_dir: v.tv_dir || '/data/media/tv',
       adult_dir: v.adult_dir || '/data/media/adult',
     })
+    // 打开向导时自动静默识别部署模式（3 容器内置 Jellyfin vs 2 容器轻量接入）
+    let cancelled = false
+    void api
+      .detectDeployMode()
+      .then((r) => {
+        if (cancelled || !r.ok) return
+        setAutoDetectedMode(r.mode)
+        setMode(r.mode)
+        if (initialData?.needs_setup) {
+          setForm((prev) => ({
+            ...prev,
+            jellyfin_url: r.mode === 'fullstack' ? 'http://jellyfin:8096' : prev.jellyfin_url === 'http://jellyfin:8096' ? 'http://host.docker.internal:8096' : prev.jellyfin_url,
+          }))
+        }
+      })
+      .catch(() => {
+        // 静默忽略，保持默认选择
+      })
+    return () => {
+      cancelled = true
+    }
   }, [open, initialData])
 
   const secrets = initialData?.secrets || {}
@@ -150,6 +177,49 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       setSyncingQbPath(false)
     }
   }
+
+  const runDetectJf = async () => {
+    setDetectingJf(true)
+    setJfCandidates([])
+    try {
+      const r = await api.detectJellyfin(form.jellyfin_url)
+      if (r.found && r.found.length > 0) {
+        setJfCandidates(r.found)
+        setVal('jellyfin_url', r.found[0].url)
+        toast.success(
+          `已检测到 Jellyfin：${r.found[0].server_name || 'Jellyfin'} ${r.found[0].version ? `v${r.found[0].version} ` : ''}(${r.found[0].url})`,
+        )
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见地址/端口（${r.elapsed_ms}ms），未发现 Jellyfin 服务`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '自动检测 Jellyfin 失败')
+    } finally {
+      setDetectingJf(false)
+    }
+  }
+
+  const runDetectProxy = async () => {
+    setDetectingProxy(true)
+    setProxyCandidates([])
+    try {
+      const r = await api.detectProxy()
+      if (r.found && r.found.length > 0) {
+        setProxyCandidates(r.found)
+        setVal('tmdb_proxy', r.found[0].url)
+        toast.success(`已检测到本地代理：${r.found[0].label} (${r.found[0].url})`)
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见代理端口（10808/7890/7897 等），未检测到可用代理；TMDB 内置直连也可直接使用`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '检测代理失败')
+    } finally {
+      setDetectingProxy(false)
+    }
+  }
+
+  const buildJfKeyPageUrl = () =>
+    buildJellyfinApiKeysUrl(form.jellyfin_url, form.jellyfin_public_url, portalQ.data)
 
   const runTest = async (target: TestTarget, overrideForm?: Record<string, string>) => {
     const payload = overrideForm || form
@@ -321,9 +391,12 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                         : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.06]',
                     )}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-white">基础 + Jellyfin（3 容器）</span>
-                      <Badge variant={mode === 'fullstack' ? 'primary' : 'muted'}>docker-compose.yml</Badge>
+                      <div className="flex items-center gap-1.5">
+                        {autoDetectedMode === 'fullstack' && <Badge variant="ok">已自动识别</Badge>}
+                        <Badge variant={mode === 'fullstack' ? 'primary' : 'muted'}>docker-compose.yml</Badge>
+                      </div>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
                       内置 finder + streamer + Jellyfin，自动预填 Jellyfin 容器地址；宿主机 qBittorrent 可在下一步自动检测端口。
@@ -340,9 +413,12 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                         : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.06]',
                     )}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-white">基础轻量接入（2 容器）</span>
-                      <Badge variant={mode === 'existing' ? 'primary' : 'muted'}>docker-compose.lite.yml</Badge>
+                      <div className="flex items-center gap-1.5">
+                        {autoDetectedMode === 'existing' && <Badge variant="ok">已自动识别</Badge>}
+                        <Badge variant={mode === 'existing' ? 'primary' : 'muted'}>docker-compose.lite.yml</Badge>
+                      </div>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
                       仅运行 finder + streamer，适合已有现成 Jellyfin 与 qBittorrent 的设备，填写局域网地址或自动检测即可接管。
@@ -494,23 +570,50 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
 
           {step === 2 && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-white">3. 连接 Jellyfin 媒体服务器</h3>
                   <p className="mt-0.5 text-xs text-slate-400">
                     在 Jellyfin 控制台 → API 密钥 中新建一把密钥填入即可同步片库与直连播放。
                   </p>
                 </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={testing.jellyfin}
-                  onClick={() => void runTest('jellyfin')}
-                >
-                  {testing.jellyfin ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
-                  测试连接
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={detectingJf}
+                    onClick={() => void runDetectJf()}
+                  >
+                    {detectingJf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    自动检测端口
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={testing.jellyfin}
+                    onClick={() => void runTest('jellyfin')}
+                  >
+                    {testing.jellyfin ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                    测试连接
+                  </Button>
+                </div>
               </div>
+
+              {jfCandidates.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>检测到多个 Jellyfin：</span>
+                  {jfCandidates.map((c) => (
+                    <button
+                      key={c.url}
+                      type="button"
+                      onClick={() => setVal('jellyfin_url', c.url)}
+                      className="rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
+                    >
+                      {c.url}{c.version ? ` (v${c.version})` : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">
@@ -522,7 +625,17 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] text-slate-400">Jellyfin API Key</label>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="text-[11px] text-slate-400">Jellyfin API Key</label>
+                    <a
+                      href={buildJfKeyPageUrl()}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-sky-400 hover:underline"
+                    >
+                      打开 Jellyfin API 密钥页 →
+                    </a>
+                  </div>
                   <Input
                     type="password"
                     value={form.jellyfin_api_key || ''}
@@ -560,13 +673,34 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
 
               {/* TMDB */}
               <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white">TMDB（电影/剧集海报与热榜推荐）</span>
-                  <Button size="sm" variant="ghost" disabled={testing.tmdb} onClick={() => void runTest('tmdb')}>
-                    {testing.tmdb ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                    测试 TMDB
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button size="sm" variant="ghost" disabled={detectingProxy} onClick={() => void runDetectProxy()}>
+                      {detectingProxy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      自动检测代理
+                    </Button>
+                    <Button size="sm" variant="ghost" disabled={testing.tmdb} onClick={() => void runTest('tmdb')}>
+                      {testing.tmdb ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                      测试 TMDB
+                    </Button>
+                  </div>
                 </div>
+                {proxyCandidates.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                    <span>检测到多个本地代理：</span>
+                    {proxyCandidates.map((c) => (
+                      <button
+                        key={c.url}
+                        type="button"
+                        onClick={() => setVal('tmdb_proxy', c.url)}
+                        className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-sky-200 hover:bg-sky-500/20 cursor-pointer"
+                      >
+                        {c.label} ({c.port})
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <Input
                     type="password"

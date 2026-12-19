@@ -948,6 +948,30 @@ def test_connection(
 _COMMON_QB_PORTS: Tuple[int, ...] = (8080, 8081, 8085, 8090, 8999, 6363, 9090, 9091, 39990, 8888, 18080)
 
 
+def _is_safe_scan_host(host: str) -> bool:
+    """仅允许扫描本机、私有局域网 IP 或 Docker 服务名，防止扫描公网或云元数据地址。"""
+    import ipaddress
+
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h in ("localhost", "127.0.0.1", "host.docker.internal", "jellyfin", "qbittorrent"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return False
+        return ip.is_private or ip.is_loopback
+    except ValueError:
+        pass
+    # 允许单段 Docker 服务名（不含点）或 .local / .lan 局域网域名
+    if "." not in h and re.match(r"^[a-z0-9][a-z0-9_-]{0,62}$", h):
+        return True
+    if h.endswith((".local", ".lan", ".home", ".internal")):
+        return True
+    return False
+
+
 def _fingerprint_qb(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
     """探测单个 URL 是否为 qBittorrent WebUI（严格指纹校验，避免误认其他 Web 服务）。"""
     t0 = time.time()
@@ -1001,7 +1025,7 @@ def detect_qb_services(
 
     def add_host(h: str) -> None:
         hh = (h or "").strip()
-        if hh and hh not in hosts:
+        if hh and _is_safe_scan_host(hh) and hh not in hosts:
             hosts.append(hh)
 
     def add_port(p: Any) -> None:
@@ -1056,6 +1080,180 @@ def detect_qb_services(
         "ok": True,
         "found": found,
         "scanned": len(candidates),
+        "elapsed_ms": int((time.time() - t0) * 1000),
+    }
+
+
+# ---------------------------------------------------------------- Jellyfin / 部署模式 / 本地代理自动检测
+_COMMON_JF_PORTS: Tuple[int, ...] = (8096, 8920, 26296, 8097, 8098, 18096, 8099)
+_COMMON_PROXY_PORTS: Tuple[Tuple[int, str], ...] = (
+    (10808, "v2rayN"),
+    (10809, "v2rayN HTTP"),
+    (7890, "Clash / Mihomo"),
+    (7897, "Clash Verge"),
+    (20171, "v2rayA"),
+    (1081, "HTTP 代理"),
+    (8118, "Privoxy / HTTP 代理"),
+)
+
+
+def _fingerprint_jellyfin(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+    """通过免鉴权公开接口 /System/Info/Public 精准识别 Jellyfin 服务（零误报）。"""
+    t0 = time.time()
+    op = _http_opener()
+    try:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/System/Info/Public",
+            headers={"Accept": "application/json", "User-Agent": "CinemaHub/2.3"},
+        )
+        with op.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            info = json.loads(resp.read(8192).decode("utf-8", "replace") or "{}")
+            if isinstance(info, dict) and info.get("Version") and (info.get("ServerName") or info.get("ProductName")):
+                return {
+                    "url": url.rstrip("/"),
+                    "server_name": str(info.get("ServerName") or info.get("ProductName") or "Jellyfin"),
+                    "version": str(info.get("Version") or ""),
+                    "is_builtin": url.rstrip("/") == "http://jellyfin:8096",
+                    "latency_ms": int((time.time() - t0) * 1000),
+                }
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def detect_jellyfin_services(
+    hint_url: str = "",
+    extra_ports: Optional[List[int]] = None,
+    override_state_dir: Optional[str] = None,
+    timeout: float = 1.5,
+) -> Dict[str, Any]:
+    """并发扫描容器内网与宿主机常见端口，自动发现正在运行的 Jellyfin 服务。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    t0 = time.time()
+    hosts: List[str] = []
+    ports: List[int] = []
+
+    def add_host(h: str) -> None:
+        hh = (h or "").strip()
+        if hh and _is_safe_scan_host(hh) and hh not in hosts:
+            hosts.append(hh)
+
+    def add_port(p: Any) -> None:
+        try:
+            pi = int(p)
+        except (TypeError, ValueError):
+            return
+        if 1 <= pi <= 65535 and pi not in ports:
+            ports.append(pi)
+
+    if _in_docker():
+        add_host("jellyfin")
+        add_host("host.docker.internal")
+    else:
+        add_host("127.0.0.1")
+
+    for raw_u in (hint_url, effective_values(override_state_dir)[0].get("jellyfin_url", "")):
+        if raw_u:
+            try:
+                pu = urllib.parse.urlparse(raw_u)
+                if pu.hostname and not (_in_docker() and _is_loopback_url(raw_u)):
+                    add_host(pu.hostname)
+                if pu.port:
+                    add_port(pu.port)
+            except ValueError:
+                pass
+
+    for env_k in ("JELLYFIN_PORT", "HOST_PORT_JELLYFIN"):
+        add_port(os.environ.get(env_k))
+    for ep in (extra_ports or []):
+        add_port(ep)
+    for cp in _COMMON_JF_PORTS:
+        add_port(cp)
+
+    candidates: List[str] = []
+    for h in hosts:
+        if h == "jellyfin":
+            candidates.append("http://jellyfin:8096")
+        else:
+            for p in ports:
+                candidates.append(f"http://{h}:{p}")
+
+    found: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(16, max(4, len(candidates)))) as pool:
+        futs = {pool.submit(_fingerprint_jellyfin, u, timeout): u for u in candidates}
+        for fut in as_completed(futs):
+            try:
+                hit = fut.result()
+                if hit:
+                    found.append(hit)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 内置 jellyfin:8096 排最前，其次按延迟排序
+    found.sort(key=lambda x: (0 if x.get("is_builtin") else 1, x.get("latency_ms", 9999), x.get("url", "")))
+    return {
+        "ok": True,
+        "found": found,
+        "has_builtin_jellyfin": any(bool(x.get("is_builtin")) for x in found),
+        "scanned": len(candidates),
+        "elapsed_ms": int((time.time() - t0) * 1000),
+    }
+
+
+def detect_deploy_mode(timeout: float = 1.0) -> Dict[str, Any]:
+    """自动识别当前是模式一（3 容器内置 Jellyfin）还是模式二（2 容器轻量接入）。"""
+    builtin = _fingerprint_jellyfin("http://jellyfin:8096", timeout=timeout) if _in_docker() else None
+    mode = "fullstack" if builtin else "existing"
+    return {
+        "ok": True,
+        "mode": mode,
+        "has_builtin_jellyfin": bool(builtin),
+        "jellyfin": builtin,
+    }
+
+
+def detect_local_proxies(timeout: float = 0.8) -> Dict[str, Any]:
+    """并发探测宿主机常见本地代理端口（v2rayN 10808 / Clash 7890 / 7897 等）。"""
+    import socket
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    t0 = time.time()
+    host = "host.docker.internal" if _in_docker() else "127.0.0.1"
+
+    def probe(port: int, label: str) -> Optional[Dict[str, Any]]:
+        pt0 = time.time()
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return {
+                    "url": f"http://{host}:{port}",
+                    "host": host,
+                    "port": port,
+                    "label": label,
+                    "latency_ms": int((time.time() - pt0) * 1000),
+                }
+        except OSError:
+            return None
+
+    found: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=len(_COMMON_PROXY_PORTS)) as pool:
+        futs = {pool.submit(probe, p, lbl): (p, lbl) for p, lbl in _COMMON_PROXY_PORTS}
+        for fut in as_completed(futs):
+            try:
+                hit = fut.result()
+                if hit:
+                    found.append(hit)
+            except Exception:  # noqa: BLE001
+                pass
+
+    order = {p: idx for idx, (p, _l) in enumerate(_COMMON_PROXY_PORTS)}
+    found.sort(key=lambda x: (order.get(int(x.get("port") or 0), 99), x.get("latency_ms", 9999)))
+    return {
+        "ok": True,
+        "found": found,
+        "scanned": len(_COMMON_PROXY_PORTS),
         "elapsed_ms": int((time.time() - t0) * 1000),
     }
 

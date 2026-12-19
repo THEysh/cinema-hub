@@ -173,6 +173,44 @@ export function resolvePortalUrls(portal?: PortalResp | null): { jellyfin: strin
 }
 
 /**
+ * Build a clickable Jellyfin Dashboard API Keys page URL for the user's browser.
+ * Respects custom JELLYFIN_PORT from /api/portal when jellyfin_url uses the internal Docker hostname.
+ */
+export function buildJellyfinApiKeysUrl(
+  jellyfinUrl?: string,
+  jellyfinPublicUrl?: string,
+  portal?: PortalResp | null,
+): string {
+  const suffix = '/web/index.html#!/apikeys.html'
+  const pub = (jellyfinPublicUrl || '').trim().replace(/\/+$/, '')
+  if (pub && /^https?:\/\//i.test(pub)) {
+    return `${pub}${suffix}`
+  }
+  const raw = (jellyfinUrl || '').trim()
+  const browserHost = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'
+  try {
+    if (raw) {
+      const u = new URL(raw)
+      if (u.hostname === 'jellyfin') {
+        const resolved = resolvePortalUrls(portal).jellyfin
+        if (resolved) return `${resolved}${suffix}`
+      }
+      const host =
+        u.hostname === 'jellyfin' || u.hostname === 'host.docker.internal'
+          ? browserHost
+          : u.hostname
+      const port = u.port || (u.protocol === 'https:' ? '' : '8096')
+      return `${u.protocol}//${host}${port ? `:${port}` : ''}${suffix}`
+    }
+  } catch {
+    // fallback below
+  }
+  const resolved = resolvePortalUrls(portal).jellyfin
+  if (resolved) return `${resolved}${suffix}`
+  return `http://${browserHost}:8096${suffix}`
+}
+
+/**
  * Split a category path like "tv/日番" into server's { cat_key: "tv", cat_path: "tv/日番" }.
  */
 export function splitCategoryPath(cat?: string): { cat_key: string; cat_path?: string } {
@@ -1327,6 +1365,12 @@ export const api = {
     apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
   detectQb: (hint_url?: string) =>
     apiPost<DetectQbResp>('/api/settings/detect-qb', hint_url ? { hint_url } : {}),
+  detectJellyfin: (hint_url?: string) =>
+    apiPost<DetectJellyfinResp>('/api/settings/detect-jellyfin', hint_url ? { hint_url } : {}),
+  detectProxy: () =>
+    apiPost<DetectProxyResp>('/api/settings/detect-proxy', {}),
+  detectDeployMode: () =>
+    apiFetch<{ ok: boolean; mode: 'fullstack' | 'existing'; has_builtin_jellyfin: boolean }>('/api/settings/detect-mode'),
   syncQbPath: (config?: Record<string, string>) =>
     apiPost<{ ok: boolean; save_path?: string; message?: string; error?: string }>('/api/settings/sync-qb-path', { config: config || {} }),
   browseFs: (path = '') =>
@@ -1393,6 +1437,35 @@ export interface DetectQbResp {
     url: string
     version?: string
     needs_auth?: boolean
+    latency_ms?: number
+  }>
+  scanned: number
+  elapsed_ms: number
+  error?: string
+}
+
+export interface DetectJellyfinResp {
+  ok: boolean
+  found: Array<{
+    url: string
+    server_name?: string
+    version?: string
+    is_builtin?: boolean
+    latency_ms?: number
+  }>
+  has_builtin_jellyfin?: boolean
+  scanned: number
+  elapsed_ms: number
+  error?: string
+}
+
+export interface DetectProxyResp {
+  ok: boolean
+  found: Array<{
+    url: string
+    host: string
+    port: number
+    label: string
     latency_ms?: number
   }>
   scanned: number

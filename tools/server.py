@@ -11034,6 +11034,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if path == "/api/settings/detect-mode":
+            try:
+                self._json(settings_store.detect_deploy_mode())
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/settings":
             try:
                 snap = settings_store.public_snapshot(STATE_DIR)
@@ -13098,6 +13105,27 @@ class Handler(BaseHTTPRequestHandler):
                 draft = payload.get("config") if isinstance(payload.get("config"), dict) else {}
                 res = settings_store.sync_qb_save_path(draft=draft, override_state_dir=STATE_DIR)
                 self._json(res)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/settings/detect-jellyfin":
+            try:
+                hint_url = str(payload.get("hint_url") or "").strip()
+                extra_ports = payload.get("ports") if isinstance(payload.get("ports"), list) else None
+                res = settings_store.detect_jellyfin_services(
+                    hint_url=hint_url,
+                    extra_ports=extra_ports,
+                    override_state_dir=STATE_DIR,
+                )
+                self._json(res)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/settings/detect-proxy":
+            try:
+                self._json(settings_store.detect_local_proxies())
             except Exception as exc:  # noqa: BLE001
                 self._err(exc)
             return

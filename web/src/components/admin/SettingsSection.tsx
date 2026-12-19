@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   HardDrive,
   Loader2,
@@ -15,7 +16,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, type SettingsTestResp } from '@/lib/api'
+import { api, buildJellyfinApiKeysUrl, type SettingsTestResp } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -39,6 +40,7 @@ function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
 export function SettingsSection() {
   const qc = useQueryClient()
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 30_000 })
+  const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, staleTime: 60_000 })
 
   const [form, setForm] = useState<Record<string, string>>({})
   const [touched, setTouched] = useState<Record<string, boolean>>({})
@@ -49,6 +51,10 @@ export function SettingsSection() {
   const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
   const [detectingQb, setDetectingQb] = useState(false)
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
+  const [detectingJf, setDetectingJf] = useState(false)
+  const [jfCandidates, setJfCandidates] = useState<Array<{ url: string; server_name?: string; version?: string; is_builtin?: boolean }>>([])
+  const [detectingProxy, setDetectingProxy] = useState(false)
+  const [proxyCandidates, setProxyCandidates] = useState<Array<{ url: string; label: string; port: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [showMteamGuide, setShowMteamGuide] = useState(false)
@@ -119,6 +125,48 @@ export function SettingsSection() {
       setDetectingQb(false)
     }
   }
+
+  const runDetectJf = async () => {
+    setDetectingJf(true)
+    setJfCandidates([])
+    try {
+      const r = await api.detectJellyfin(form.jellyfin_url)
+      if (r.found && r.found.length > 0) {
+        setJfCandidates(r.found)
+        setVal('jellyfin_url', r.found[0].url)
+        toast.success(
+          `已检测到 ${r.found.length} 个 Jellyfin 服务，已自动填入 ${r.found[0].url}${r.found[0].server_name ? ` (${r.found[0].server_name})` : ''}`,
+        )
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见地址/端口（${r.elapsed_ms}ms），未发现 Jellyfin 服务`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '自动检测 Jellyfin 失败')
+    } finally {
+      setDetectingJf(false)
+    }
+  }
+
+  const runDetectProxy = async () => {
+    setDetectingProxy(true)
+    setProxyCandidates([])
+    try {
+      const r = await api.detectProxy()
+      if (r.found && r.found.length > 0) {
+        setProxyCandidates(r.found)
+        setVal('tmdb_proxy', r.found[0].url)
+        toast.success(`已检测到本地代理：${r.found[0].label} (${r.found[0].url})`)
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见代理端口（10808/7890/7897 等），未检测到可用代理`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '自动检测代理失败')
+    } finally {
+      setDetectingProxy(false)
+    }
+  }
+
+  const jfKeyPageUrl = buildJellyfinApiKeysUrl(form.jellyfin_url, form.jellyfin_public_url, portalQ.data)
 
   const saveAll = async () => {
     setSaving(true)
@@ -337,16 +385,39 @@ export function SettingsSection() {
 
         {/* Card 2: Jellyfin */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Film className="h-4 w-4 text-indigo-400" />
               <h3 className="text-sm font-semibold text-white">Jellyfin 媒体服务器</h3>
             </div>
-            <Button size="sm" variant="secondary" disabled={testing.jellyfin} onClick={() => void runTest('jellyfin')}>
-              {testing.jellyfin ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
-              测试连接
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="ghost" disabled={detectingJf} onClick={() => void runDetectJf()}>
+                {detectingJf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                自动检测
+              </Button>
+              <Button size="sm" variant="secondary" disabled={testing.jellyfin} onClick={() => void runTest('jellyfin')}>
+                {testing.jellyfin ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                测试连接
+              </Button>
+            </div>
           </div>
+          {jfCandidates.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+              <span>发现多个 Jellyfin：</span>
+              {jfCandidates.map((c) => (
+                <button
+                  key={c.url}
+                  type="button"
+                  onClick={() => setVal('jellyfin_url', c.url)}
+                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
+                >
+                  {c.url}
+                  {c.is_builtin ? ' · 内置' : ''}
+                  {c.server_name ? ` (${c.server_name})` : ''}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="space-y-3">
             <div>
               <div className="mb-1 flex items-center justify-between">
@@ -355,10 +426,24 @@ export function SettingsSection() {
               </div>
               <Input value={form.jellyfin_url || ''} onChange={(e) => setVal('jellyfin_url', e.target.value)} placeholder="http://jellyfin:8096" />
               <p className="mt-1 text-[10px] text-slate-500">
-                Docker 内请填服务名（如 <code className="text-slate-300">http://jellyfin:8096</code>）或宿主机地址（<code className="text-slate-300">http://host.docker.internal:端口</code> / 局域网 IP），勿填 localhost。
+                Docker 内请填服务名（如 <code className="text-slate-300">http://jellyfin:8096</code>）或宿主机地址（<code className="text-slate-300">http://host.docker.internal:端口</code> / 局域网 IP），可点上方「自动检测」。
               </p>
             </div>
-            {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
+            <div>
+              {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                <span>在 Jellyfin 控制台 → 高级 → API 密钥 中点「+」新建并复制。</span>
+                <a
+                  href={jfKeyPageUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1 text-sky-400 hover:underline"
+                >
+                  打开 API 密钥页
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
@@ -401,8 +486,29 @@ export function SettingsSection() {
             </div>
             {renderSecretInput('tmdb_api_key', 'TMDB API Key（支持逗号多把轮换）', '填入 TMDB v3 API Key')}
             <div>
-              <label className="mb-1 block text-[11px] text-slate-400">TMDB 代理（可选）</label>
-              <Input value={form.tmdb_proxy || ''} onChange={(e) => setVal('tmdb_proxy', e.target.value)} placeholder="http://127.0.0.1:7890" />
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-[11px] text-slate-400">TMDB 代理（可选）</label>
+                <Button size="xs" variant="ghost" disabled={detectingProxy} onClick={() => void runDetectProxy()}>
+                  {detectingProxy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wand2 className="h-3 w-3" />}
+                  自动检测代理
+                </Button>
+              </div>
+              <Input value={form.tmdb_proxy || ''} onChange={(e) => setVal('tmdb_proxy', e.target.value)} placeholder="http://host.docker.internal:10808（自动检测 v2rayN / Clash）" />
+              {proxyCandidates.length > 1 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>发现多个代理：</span>
+                  {proxyCandidates.map((c) => (
+                    <button
+                      key={c.url}
+                      type="button"
+                      onClick={() => setVal('tmdb_proxy', c.url)}
+                      className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                    >
+                      {c.label} ({c.port})
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             {renderTestResult('tmdb')}
           </div>

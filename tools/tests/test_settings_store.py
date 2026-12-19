@@ -45,6 +45,14 @@ class _MockServiceHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"v5.0.3")
             return
+        if self.path == "/System/Info/Public":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"ServerName": "HomeNAS", "ProductName": "Jellyfin Server", "Version": "10.10.3"}).encode()
+            )
+            return
         if self.path == "/System/Info":
             auth = self.headers.get("Authorization") or ""
             if 'Token="jf-good-key"' in auth or self.headers.get("X-Emby-Token") == "jf-good-key":
@@ -282,6 +290,84 @@ class SettingsStoreTests(unittest.TestCase):
         outside = tempfile.mkdtemp(prefix="cinema_outside_")
         with self.assertRaises(PermissionError):
             ss.browse_dirs(outside, extra_roots=[root])
+
+    def test_detect_jellyfin_and_safe_host(self):
+        self.assertTrue(ss._is_safe_scan_host("192.168.1.50"))
+        self.assertTrue(ss._is_safe_scan_host("10.0.0.8"))
+        self.assertTrue(ss._is_safe_scan_host("host.docker.internal"))
+        self.assertTrue(ss._is_safe_scan_host("jellyfin"))
+        self.assertFalse(ss._is_safe_scan_host("169.254.169.254"))
+        self.assertFalse(ss._is_safe_scan_host("example.com"))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockServiceHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        old_in_docker = ss._in_docker
+        old_ports = ss._COMMON_JF_PORTS
+        ss._in_docker = lambda: False
+        ss._COMMON_JF_PORTS = (port,)
+        try:
+            res = ss.detect_jellyfin_services(hint_url=f"http://127.0.0.1:{port}", override_state_dir=self.tmp, timeout=1.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(len(res["found"]) >= 1, res)
+            self.assertEqual(res["found"][0]["url"], f"http://127.0.0.1:{port}")
+            self.assertEqual(res["found"][0]["server_name"], "HomeNAS")
+            self.assertEqual(res["found"][0]["version"], "10.10.3")
+        finally:
+            ss._in_docker = old_in_docker
+            ss._COMMON_JF_PORTS = old_ports
+            srv.shutdown()
+            srv.server_close()
+
+    def test_detect_deploy_mode(self):
+        old_in_docker = ss._in_docker
+        old_fp = ss._fingerprint_jellyfin
+        try:
+            ss._in_docker = lambda: True
+            ss._fingerprint_jellyfin = lambda url, timeout=1.0: {"url": url, "server_name": "BuiltIn", "is_builtin": True}
+            r1 = ss.detect_deploy_mode(timeout=0.5)
+            self.assertEqual(r1["mode"], "fullstack")
+            self.assertTrue(r1["has_builtin_jellyfin"])
+
+            ss._fingerprint_jellyfin = lambda url, timeout=1.0: None
+            r2 = ss.detect_deploy_mode(timeout=0.5)
+            self.assertEqual(r2["mode"], "existing")
+            self.assertFalse(r2["has_builtin_jellyfin"])
+        finally:
+            ss._in_docker = old_in_docker
+            ss._fingerprint_jellyfin = old_fp
+
+    def test_detect_local_proxies(self):
+        import socket as _sk
+
+        # 开一个临时监听端口 + 找一个未监听端口
+        listener = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        open_port = listener.getsockname()[1]
+
+        closed_sk = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+        closed_sk.bind(("127.0.0.1", 0))
+        closed_port = closed_sk.getsockname()[1]
+        closed_sk.close()
+
+        old_in_docker = ss._in_docker
+        old_ports = ss._COMMON_PROXY_PORTS
+        ss._in_docker = lambda: False
+        ss._COMMON_PROXY_PORTS = ((open_port, "MockProxy"), (closed_port, "ClosedProxy"))
+        try:
+            res = ss.detect_local_proxies(timeout=0.5)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["scanned"], 2)
+            self.assertEqual(len(res["found"]), 1)
+            self.assertEqual(res["found"][0]["port"], open_port)
+            self.assertEqual(res["found"][0]["label"], "MockProxy")
+            self.assertEqual(res["found"][0]["url"], f"http://127.0.0.1:{open_port}")
+        finally:
+            ss._in_docker = old_in_docker
+            ss._COMMON_PROXY_PORTS = old_ports
+            listener.close()
 
 
 if __name__ == "__main__":
