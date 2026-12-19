@@ -82,7 +82,7 @@ class TestJavMeta(unittest.TestCase):
             '<p><span class="header">製作商:</span> <a href="#">S1 &amp; Co</a></p>'
             '<a class="avatar-box" title="Actor &amp; 1"><span>Actor &amp; 1</span></a>'
         )
-        with mock.patch.object(jav_meta, "_http_get", return_value=fake_html):
+        with mock.patch.object(jav_meta, "_http_get_smart", return_value=fake_html):
             res = jav_meta.scrape_javbus("SSIS-001")
         self.assertEqual(res["title"], 'A & B "Test"')
         self.assertEqual(res["maker"], "S1 & Co")
@@ -97,7 +97,7 @@ class TestJavMeta(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(jav_meta, "CACHE_DIR", td):
                 jav_meta._NEG_CACHE.clear()
-                with mock.patch.object(jav_meta, "scrape_javbus", return_value=None) as sc:
+                with mock.patch.object(jav_meta, "_scrape_routed", return_value=(None, False)) as sc:
                     self.assertIsNone(jav_meta.get_meta("FAKE-999"))
                     self.assertIsNone(jav_meta.get_meta("FAKE-999"))
                     # 第二次命中负缓存，不再重复打外网

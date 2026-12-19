@@ -32,7 +32,7 @@ interface SetupWizardModalProps {
   initialData?: RuntimeSettingsResp | null
 }
 
-type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
+type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam'
 
 const STEPS = [
   { id: 0, label: '部署与安全', icon: Shield },
@@ -75,8 +75,6 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       tmdb_proxy: v.tmdb_proxy || '',
       mteam_api_key: '',
       mteam_base: v.mteam_base || 'api2.m-team.cc',
-      prowlarr_url: v.prowlarr_url || 'http://prowlarr:9696',
-      prowlarr_api_key: '',
       dl_dir: v.dl_dir || '/data/downloads',
       movie_dir: v.movie_dir || '/data/media/movies',
       tv_dir: v.tv_dir || '/data/media/tv',
@@ -100,16 +98,12 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     if (nextMode === 'fullstack') {
       setVal('qb_url', 'http://qbittorrent:8080')
       setVal('jellyfin_url', 'http://jellyfin:8096')
-      setVal('prowlarr_url', 'http://prowlarr:9696')
     } else {
       if (sources.qb_url === 'default' || form.qb_url === 'http://qbittorrent:8080') {
         setVal('qb_url', 'http://host.docker.internal:8080')
       }
       if (sources.jellyfin_url === 'default' || form.jellyfin_url === 'http://jellyfin:8096') {
         setVal('jellyfin_url', 'http://host.docker.internal:8096')
-      }
-      if (sources.prowlarr_url === 'default' || form.prowlarr_url === 'http://prowlarr:9696') {
-        setVal('prowlarr_url', '')
       }
     }
   }
@@ -289,7 +283,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                       <Badge variant={mode === 'fullstack' ? 'primary' : 'muted'}>docker-compose.yml</Badge>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                      同网段已拉起内置 qBittorrent / Jellyfin / Prowlarr，自动预填容器内网地址。
+                      同网段已拉起内置 qBittorrent / Jellyfin，自动预填容器内网地址。
                     </p>
                   </button>
 
@@ -504,7 +498,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
               {/* M-Team */}
               <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">M-Team 馒头 PT（直连 API，免 Prowlarr）</span>
+                  <span className="text-xs font-semibold text-white">M-Team 馒头 PT（直连官方 API）</span>
                   <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
                     {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
                     测试馒头
@@ -524,31 +518,6 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   />
                 </div>
                 {renderTestBadge('mteam')}
-              </div>
-
-              {/* Prowlarr */}
-              <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">Prowlarr（公开 BT 源聚合，可选）</span>
-                  <Button size="sm" variant="ghost" disabled={testing.prowlarr} onClick={() => void runTest('prowlarr')}>
-                    {testing.prowlarr ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                    测试 Prowlarr
-                  </Button>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Input
-                    value={form.prowlarr_url || ''}
-                    onChange={(e) => setVal('prowlarr_url', e.target.value)}
-                    placeholder="http://prowlarr:9696"
-                  />
-                  <Input
-                    type="password"
-                    value={form.prowlarr_api_key || ''}
-                    onChange={(e) => setVal('prowlarr_api_key', e.target.value)}
-                    placeholder={secrets.prowlarr_api_key?.is_set ? `已保存 (${secrets.prowlarr_api_key.masked})` : 'Prowlarr API Key'}
-                  />
-                </div>
-                {renderTestBadge('prowlarr')}
               </div>
             </div>
           )}

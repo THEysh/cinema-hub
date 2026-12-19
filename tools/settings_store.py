@@ -7,7 +7,7 @@
   2. 遵循「UI 保存项 > 环境变量默认值」的优先级，对老用户的 `.env` 零破坏；
   3. 对敏感凭据（密码、API Key）实行读取打码、空提交保留原值、显式 clear_secrets 才清空；
   4. 提供热重载 `apply_to_runtime()`，改完配置立刻生效，无需重启容器；
-  5. 提供一键连通性测试（qBittorrent / Jellyfin / TMDB / M-Team / Prowlarr）与
+  5. 提供一键连通性测试（qBittorrent / Jellyfin / TMDB / M-Team）与
      安全目录浏览（仅限已挂载数据根目录，防路径穿越）。
 """
 
@@ -51,8 +51,6 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("tmdb_proxy", "TMDB_PROXY", "", False, "url"),
     ("mteam_api_key", "MTEAM_API_KEY", "", True, "str"),
     ("mteam_base", "MTEAM_BASE", "api2.m-team.cc", False, "str"),
-    ("prowlarr_url", "PROWLARR_URL", "http://prowlarr:9696", False, "url"),
-    ("prowlarr_api_key", "PROWLARR_API_KEY", "", True, "str"),
     ("jav_scrape", "JAV_SCRAPE", "1", False, "str"),
     # 5. 存储目录与边下边播
     ("dl_dir", "DL_DIR", "/data/downloads", False, "path"),
@@ -114,12 +112,11 @@ def _in_docker() -> bool:
 
 def _validate_service_url(key: str, val: str) -> str:
     s = _validate_url(val, allow_empty=True)
-    if s and _in_docker() and key in ("qb_url", "jellyfin_url", "prowlarr_url", "streamer_url"):
+    if s and _in_docker() and key in ("qb_url", "jellyfin_url", "streamer_url"):
         if _is_loopback_url(s):
             svc_map = {
                 "qb_url": "http://qbittorrent:8080",
                 "jellyfin_url": "http://jellyfin:8096",
-                "prowlarr_url": "http://prowlarr:9696",
                 "streamer_url": "http://streamer:8900",
             }
             host_hint = _replace_url_host(s, "host.docker.internal")
@@ -247,7 +244,7 @@ def needs_setup(override_state_dir: Optional[str] = None) -> bool:
     vals, sources, raw = effective_values(override_state_dir)
     if raw.get("setup_completed"):
         return False
-    core_keys = ("qb_pass", "jellyfin_api_key", "tmdb_api_key", "mteam_api_key", "prowlarr_api_key")
+    core_keys = ("qb_pass", "jellyfin_api_key", "tmdb_api_key", "mteam_api_key")
     if any(bool(vals.get(k)) and sources.get(k) == "file" for k in core_keys):
         return False
     return True
@@ -396,19 +393,6 @@ def apply_to_runtime(
 
         server_mod.JELLYFIN_PUBLIC_URL = (vals["jellyfin_public_url"] or "").strip().rstrip("/")
 
-        prowlarr_changed = False
-        if vals["prowlarr_url"] and getattr(server_mod, "PROWLARR_URL", "") != vals["prowlarr_url"]:
-            prowlarr_changed = True
-            server_mod.PROWLARR_URL = vals["prowlarr_url"]
-        if getattr(server_mod, "PROWLARR_KEY", "") != vals["prowlarr_api_key"]:
-            prowlarr_changed = True
-            server_mod.PROWLARR_KEY = vals["prowlarr_api_key"]
-        if prowlarr_changed and hasattr(server_mod, "_drop_indexer_cache"):
-            try:
-                server_mod._drop_indexer_cache()
-            except Exception:  # noqa: BLE001
-                pass
-
         if vals["streamer_url"]:
             server_mod.STREAM_INTERNAL = vals["streamer_url"]
 
@@ -545,7 +529,6 @@ def _docker_fallback_candidates(target: str, orig_url: str) -> List[str]:
     svc_defaults = {
         "jellyfin": "http://jellyfin:8096",
         "qb": "http://qbittorrent:8080",
-        "prowlarr": "http://prowlarr:9696",
     }
     if target in svc_defaults:
         cands.append(svc_defaults[target])
@@ -626,28 +609,6 @@ def _probe_jellyfin(url: str, key: str, timeout: float = 8.0) -> Dict[str, Any]:
     }
 
 
-def _probe_prowlarr(url: str, key: str, timeout: float = 8.0) -> Dict[str, Any]:
-    t0 = time.time()
-    op = _http_opener()
-    req = urllib.request.Request(
-        url + "/api/v1/indexer",
-        headers={"X-Api-Key": key, "Accept": "application/json"},
-    )
-    with op.open(req, timeout=timeout) as resp:
-        arr = json.loads(resp.read().decode("utf-8", "replace"))
-    cnt = len(arr) if isinstance(arr, list) else 0
-    enabled = sum(1 for x in arr if isinstance(x, dict) and x.get("enable")) if isinstance(arr, list) else 0
-    ms = int((time.time() - t0) * 1000)
-    return {
-        "ok": True,
-        "target": "prowlarr",
-        "indexer_count": cnt,
-        "enabled_count": enabled,
-        "latency_ms": ms,
-        "message": f"Prowlarr 连接成功！已配置 {cnt} 个索引器（启用 {enabled} 个，{ms}ms）",
-    }
-
-
 def _try_docker_fallbacks(
     target: str,
     field_name: str,
@@ -698,7 +659,7 @@ def _try_docker_fallbacks(
             ),
         }
 
-    svc_hint = {"jellyfin": "http://jellyfin:8096", "qb": "http://qbittorrent:8080", "prowlarr": "http://prowlarr:9696"}.get(target, "")
+    svc_hint = {"jellyfin": "http://jellyfin:8096", "qb": "http://qbittorrent:8080"}.get(target, "")
     host_hint = _replace_url_host(orig_url, "host.docker.internal")
     return {
         "ok": False,
@@ -869,18 +830,6 @@ def test_connection(
                 "error": f"已尝试 {', '.join(tried)} 均未连通：{last_err}",
                 "latency_ms": int((time.time() - t0) * 1000),
             }
-
-        if t == "prowlarr":
-            url = _validate_url(pick("prowlarr_url"), allow_empty=False)
-            key = pick("prowlarr_api_key")
-            if not key:
-                return {"ok": False, "target": t, "error": "请先填写 Prowlarr API Key"}
-            try:
-                return _probe_prowlarr(url, key, 8.0)
-            except urllib.error.HTTPError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                return _try_docker_fallbacks("prowlarr", "prowlarr_url", url, lambda u, tm: _probe_prowlarr(u, key, tm), exc, t0)
 
         return {"ok": False, "target": t, "error": f"不支持的测试目标：{t}"}
     except ValueError as exc:

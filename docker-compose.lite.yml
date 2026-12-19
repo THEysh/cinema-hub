@@ -21,8 +21,6 @@ services:
       - QB_PASS=${QB_PASS:-}
       - JELLYFIN_URL=${JELLYFIN_URL:-http://host.docker.internal:8096}
       - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
-      - PROWLARR_URL=${PROWLARR_URL:-}
-      - PROWLARR_API_KEY=${PROWLARR_API_KEY:-}
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - MTEAM_API_KEY=${MTEAM_API_KEY:-}
       - FINDER_USER=${FINDER_USER:-}
@@ -33,7 +31,7 @@ services:
       - STREAM_VIA_FINDER=${STREAM_VIA_FINDER:-1}
       - STREAM_INTERNAL=http://streamer:8900
       - STATE_DIR=/state
-      - D1_HOST_ROOT=${D1_ROOT:-./data}
+      - D1_ROOT=${D1_ROOT:-./data}
       - TZ=${TZ:-Asia/Shanghai}
     extra_hosts:
       - "host.docker.internal:host-gateway"

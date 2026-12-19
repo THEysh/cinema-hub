@@ -11,6 +11,7 @@ import { SettingsSection } from '@/components/admin/SettingsSection'
 export function AdminPage() {
   const [tab, setTab] = useState<'disks' | 'resources' | 'brush' | 'settings'>('disks')
   const smartQ = useQuery({ queryKey: ['smart'], queryFn: api.smart, staleTime: 60_000 })
+  const verQ = useQuery({ queryKey: ['system-version'], queryFn: () => api.systemVersion(true), staleTime: 30 * 60_000 })
   const resQ = useQuery({
     queryKey: ['resources', 'issues', 'all', ''],
     queryFn: () => api.resources({ status: 'issues', limit: 1 }),
@@ -19,6 +20,7 @@ export function AdminPage() {
 
   const smartBad = (smartQ.data?.disks || []).some((d) => d.level === 'crit' || d.level === 'alert')
   const issueCnt = resQ.data?.counts?.issues || 0
+  const hasUpdate = Boolean(verQ.data?.has_update)
 
   return (
     <div className="space-y-6">
@@ -75,12 +77,13 @@ export function AdminPage() {
             type="button"
             onClick={() => setTab('settings')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'settings' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >
             <Sliders className="h-3.5 w-3.5" />
             系统设置
+            {hasUpdate && <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />}
           </button>
         </div>
       </div>

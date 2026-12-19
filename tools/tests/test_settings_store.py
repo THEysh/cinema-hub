@@ -95,11 +95,11 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(vals0["tmdb_api_key"], ss.DEFAULT_PUBLIC_TMDB_KEY)
         self.assertEqual(srcs0["tmdb_api_key"], "default")
 
-        # 若 .env 已配任意核心密钥 -> 老用户不打扰
-        os.environ["QB_PASS"] = "env-pass"
-        self.assertFalse(ss.needs_setup(self.tmp))
-        os.environ.pop("QB_PASS", None)
-        self.assertTrue(ss.needs_setup(self.tmp))
+        # 全新状态目录若 .env 已配任意核心密钥 -> 首次一次性迁移入 settings.json，老用户不打扰
+        with tempfile.TemporaryDirectory() as tmp_env:
+            os.environ["QB_PASS"] = "env-pass"
+            self.assertFalse(ss.needs_setup(tmp_env))
+            os.environ.pop("QB_PASS", None)
 
         # 跳过向导后不再弹出
         snap = ss.update_settings({"skip_setup": True}, self.tmp)
@@ -111,7 +111,7 @@ class SettingsStoreTests(unittest.TestCase):
         snap0 = ss.public_snapshot(self.tmp)
         self.assertEqual(snap0["values"]["tmdb_api_key"], "")
         self.assertTrue(snap0["secrets"]["tmdb_api_key"]["is_set"])
-        self.assertEqual(snap0["secrets"]["tmdb_api_key"]["source"], "env")
+        self.assertEqual(snap0["secrets"]["tmdb_api_key"]["source"], "file")
         self.assertNotIn("123456", snap0["secrets"]["tmdb_api_key"]["masked"])
 
         # 保存新密钥并掩码显示
@@ -245,11 +245,6 @@ class SettingsStoreTests(unittest.TestCase):
             r_jf = ss.test_connection("jellyfin", {"jellyfin_url": base, "jellyfin_api_key": "jf-good-key"}, self.tmp)
             self.assertTrue(r_jf["ok"], r_jf)
             self.assertEqual(r_jf["server_name"], "HomeNAS")
-
-            r_prw = ss.test_connection("prowlarr", {"prowlarr_url": base, "prowlarr_api_key": "prw-good-key"}, self.tmp)
-            self.assertTrue(r_prw["ok"], r_prw)
-            self.assertEqual(r_prw["indexer_count"], 2)
-            self.assertEqual(r_prw["enabled_count"], 1)
 
             # 禁止非 http/https 协议
             r_ssrf = ss.test_connection("jellyfin", {"jellyfin_url": "file:///etc/passwd", "jellyfin_api_key": "x"}, self.tmp)

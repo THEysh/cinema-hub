@@ -1323,10 +1323,57 @@ export const api = {
     complete_setup?: boolean
     skip_setup?: boolean
   }) => apiPost<RuntimeSettingsResp>('/api/settings', payload),
-  testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr', config?: Record<string, string>) =>
+  testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam', config?: Record<string, string>) =>
     apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
   browseFs: (path = '') =>
     apiFetch<FsBrowseResp>(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+  systemVersion: (check = false) =>
+    apiFetch<SystemVersionResp>(`/api/system/version${check ? '?check=1' : ''}`),
+  checkSystemUpdate: () =>
+    apiPost<SystemVersionResp>('/api/system/check-update', { force: true }),
+  triggerSystemUpdate: (version?: string) =>
+    apiPost<SystemUpdateResp>('/api/system/update', version ? { version } : {}),
+  systemUpdateStatus: () =>
+    apiFetch<{ ok: boolean; current_version: string; job: SystemUpdateJob }>('/api/system/update/status'),
+}
+
+export interface SystemUpdateJob {
+  state: 'idle' | 'pulling' | 'recreating' | 'done' | 'error' | string
+  target_version: string
+  message: string
+  error: string
+  started_at: number
+  updated_at: number
+}
+
+export interface SystemVersionResp {
+  ok: boolean
+  current_version: string
+  latest_version: string
+  latest_tag: string
+  has_update: boolean
+  release_name: string
+  release_notes: string
+  release_url: string
+  published_at: string
+  source: string
+  checked_at: number
+  repo: string
+  image_repo: string
+  can_self_update: boolean
+  update_cmd: string
+  job?: SystemUpdateJob
+  error?: string
+}
+
+export interface SystemUpdateResp {
+  ok: boolean
+  mode: 'self_update' | 'manual' | string
+  target_version?: string
+  already_running?: boolean
+  update_cmd?: string
+  job?: SystemUpdateJob
+  error?: string
 }
 
 export interface SecretFieldMeta {

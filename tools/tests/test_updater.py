@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""updater.py 版本比较、GitHub 更新检测与安全降级模式单元测试。"""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import updater
+
+
+class TestUpdater(unittest.TestCase):
+    def setUp(self):
+        self._saved_ver = os.environ.pop("APP_VERSION", None)
+        with updater._LOCK:
+            updater._CHECK_CACHE.clear()
+            updater._UPDATE_JOB.update({
+                "state": "idle",
+                "target_version": "",
+                "message": "",
+                "error": "",
+                "started_at": 0,
+                "updated_at": 0,
+            })
+
+    def tearDown(self):
+        if self._saved_ver is not None:
+            os.environ["APP_VERSION"] = self._saved_ver
+        else:
+            os.environ.pop("APP_VERSION", None)
+
+    def test_current_version_reads_version_file_and_env(self):
+        self.assertEqual(updater.current_version(), "2.2.0")
+        os.environ["APP_VERSION"] = "v2.3.1"
+        self.assertEqual(updater.current_version(), "2.3.1")
+
+    def test_semver_comparison(self):
+        self.assertTrue(updater.is_newer("2.2.1", "2.2.0"))
+        self.assertTrue(updater.is_newer("v2.3.0", "2.2.9"))
+        self.assertFalse(updater.is_newer("2.2.0", "2.2.0"))
+        self.assertFalse(updater.is_newer("2.1.4", "2.2.0"))
+        self.assertFalse(updater.is_newer("invalid", "2.2.0"))
+
+    def test_check_update_detects_newer_github_release(self):
+        fake_release = {
+            "latest_version": "2.3.0",
+            "latest_tag": "v2.3.0",
+            "release_name": "v2.3.0",
+            "release_notes": "- 新特性 A\n- 修复 B",
+            "release_url": "https://github.com/THEysh/cinema-hub/releases/tag/v2.3.0",
+            "published_at": "2026-12-20T00:00:00Z",
+            "source": "release",
+        }
+        with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
+            res = updater.check_update(force=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["current_version"], "2.2.0")
+        self.assertEqual(res["latest_version"], "2.3.0")
+        self.assertTrue(res["has_update"])
+        self.assertIn("2.3.0", res["update_cmd"])
+
+    def test_trigger_update_without_docker_sock_returns_manual_cmd(self):
+        with mock.patch.object(updater, "docker_sock_available", return_value=False):
+            res = updater.trigger_update("2.3.0")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["mode"], "manual")
+        self.assertIn("docker compose pull finder", res["update_cmd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

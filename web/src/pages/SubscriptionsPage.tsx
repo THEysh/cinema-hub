@@ -99,7 +99,7 @@ export function SubscriptionsPage() {
   })
 
   const sourceNameMap = useMemo(() => {
-    const m: Record<string, string> = { mteam: '馒头', mteam_adult: '馒头·成人', dmhy: '动漫花园' }
+    const m: Record<string, string> = { mteam: '馒头', mteam_adult: '馒头·成人' }
     for (const s of sourcesQ.data?.items || []) m[s.id] = s.name
     return m
   }, [sourcesQ.data])

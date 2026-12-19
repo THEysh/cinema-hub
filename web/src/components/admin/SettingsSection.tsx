@@ -25,8 +25,9 @@ import { DirPickerModal } from '@/components/settings/DirPickerModal'
 import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
+import { VersionUpdateCard } from '@/components/admin/VersionUpdateCard'
 
-type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'prowlarr'
+type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam'
 
 function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
   if (source === 'file') return <Badge variant="primary">UI 已保存</Badge>
@@ -217,6 +218,9 @@ export function SettingsSection() {
 
   return (
     <div className="space-y-5">
+      {/* Finder Version & Update Card */}
+      <VersionUpdateCard />
+
       {/* Top Action Banner */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#111520] p-4">
         <div>
@@ -328,7 +332,7 @@ export function SettingsSection() {
           {renderTestResult('jellyfin')}
         </section>
 
-        {/* Card 3: TMDB & M-Team & Prowlarr */}
+        {/* Card 3: TMDB & M-Team */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-4">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-sky-400" />
@@ -365,22 +369,6 @@ export function SettingsSection() {
               <Input value={form.mteam_base || ''} onChange={(e) => setVal('mteam_base', e.target.value)} placeholder="api2.m-team.cc" />
             </div>
             {renderTestResult('mteam')}
-          </div>
-
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-200">Prowlarr 公开源（可选）</span>
-              <Button size="sm" variant="ghost" disabled={testing.prowlarr} onClick={() => void runTest('prowlarr')}>
-                {testing.prowlarr ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                测试 Prowlarr
-              </Button>
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Prowlarr 地址</label>
-              <Input value={form.prowlarr_url || ''} onChange={(e) => setVal('prowlarr_url', e.target.value)} placeholder="http://prowlarr:9696" />
-            </div>
-            {renderSecretInput('prowlarr_api_key', 'Prowlarr API Key', '填入 Prowlarr API Key')}
-            {renderTestResult('prowlarr')}
           </div>
 
           <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">

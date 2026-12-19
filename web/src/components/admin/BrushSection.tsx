@@ -1124,7 +1124,7 @@ export function BrushSection() {
               配套设置（防止 docker pull 拉镜像失败）：在 Docker Desktop 配置拉镜像代理
             </div>
             <p className="text-[11px] leading-relaxed text-amber-100/80">
-              放行 <code className="text-amber-200">com.docker.backend.exe / vmmem</code> 直连后，容器默认走家宽（外网检索/字幕/FlareSolverr
+              放行 <code className="text-amber-200">com.docker.backend.exe / vmmem</code> 直连后，容器默认走家宽（外网字幕/刮削
               已通过 <code className="text-amber-200">docker-compose.proxy.yml</code> 显式走{' '}
               <code className="text-amber-200">host.docker.internal:10808</code>），拉取镜像按以下配置：
             </p>

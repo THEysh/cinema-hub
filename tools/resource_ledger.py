@@ -1373,6 +1373,30 @@ class ResourceLedger:
 
     # ---- 文件级身份追踪表 CRUD（Mode A：移动/打散自愈 + 主动删除识别） ----
 
+    @staticmethod
+    def _to_sqlite_i64(v: Any) -> int:
+        """将可能超过有符号 64 位上限的 NTFS st_ino/st_dev 无损映射为 SQLite INTEGER。"""
+        n = int(v or 0)
+        if n > 0x7FFFFFFFFFFFFFFF:
+            return (n & 0xFFFFFFFFFFFFFFFF) - 0x10000000000000000
+        if n < -0x8000000000000000:
+            return ((n & 0xFFFFFFFFFFFFFFFF) + 0x8000000000000000) % 0x10000000000000000 - 0x8000000000000000
+        return n
+
+    @staticmethod
+    def _from_sqlite_i64(v: Any) -> int:
+        """将负的 SQLite INTEGER 还原为无符号 64 位整数（非负值保持不变）。"""
+        n = int(v or 0)
+        return n + 0x10000000000000000 if n < 0 else n
+
+    @classmethod
+    def _decode_file_track(cls, row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        d["st_dev"] = cls._from_sqlite_i64(d.get("st_dev"))
+        d["st_ino"] = cls._from_sqlite_i64(d.get("st_ino"))
+        d["media_ino"] = cls._from_sqlite_i64(d.get("media_ino"))
+        return d
+
     def get_file_tracks(self, resource_id: str) -> List[Dict[str, Any]]:
         """返回某条资源下所有被追踪文件的明细（按 file_index / orig_rel 排序）。"""
         with self._lock:
@@ -1383,7 +1407,7 @@ class ResourceLedger:
                     "ORDER BY file_index ASC, orig_rel ASC",
                     (resource_id,),
                 )
-                return [dict(r) for r in cur.fetchall()]
+                return [self._decode_file_track(r) for r in cur.fetchall()]
             finally:
                 conn.close()
 
@@ -1397,7 +1421,7 @@ class ResourceLedger:
                     "SELECT * FROM resource_file_track ORDER BY resource_id, file_index ASC, orig_rel ASC"
                 )
                 for r in cur.fetchall():
-                    d = dict(r)
+                    d = self._decode_file_track(r)
                     out.setdefault(d["resource_id"], []).append(d)
                 return out
             finally:
@@ -1434,9 +1458,9 @@ class ResourceLedger:
                             int(r.get("file_index") if r.get("file_index") is not None else -1),
                             orig_rel,
                             int(r.get("size") or 0),
-                            int(r.get("st_dev") or 0),
-                            int(r.get("st_ino") or 0),
-                            int(r.get("media_ino") or 0),
+                            self._to_sqlite_i64(r.get("st_dev") or 0),
+                            self._to_sqlite_i64(r.get("st_ino") or 0),
+                            self._to_sqlite_i64(r.get("media_ino") or 0),
                             str(r.get("fast_hash") or ""),
                             normalize_path(r.get("vault_path") or ""),
                             normalize_path(r.get("media_path") or ""),

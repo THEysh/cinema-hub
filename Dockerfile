@@ -9,10 +9,17 @@ RUN npm run build
 FROM python:3.13-alpine
 WORKDIR /app
 
+ARG APP_VERSION=2.2.0
+ENV APP_VERSION=${APP_VERSION}
+
+# ffprobe/ffmpeg：用于内嵌字幕轨探测与成人 8x8 缩略图生成
+RUN apk add --no-cache ffmpeg
+
 COPY tools/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY tools/*.py tools/sw.js /app/
+COPY tools/*.py tools/sw.js tools/VERSION /app/
+COPY tools/pt_sites /app/pt_sites
 COPY tools/streamerlib /app/streamerlib
 COPY tools/static /app/static
 COPY --from=web-builder /tools/web-dist /app/web-dist

@@ -66,9 +66,15 @@ import doctor
 import jav_meta
 import mteam_login
 import organizer
-import prowlarr_guard
 import ledger_events
 import pt_stats                    # 站方统计交叉验证
+from pt_sites import (
+    EDGE_IP_HEALTH,
+    MTeamAdapter,
+    PT_REGISTRY,
+    create_tls_context as pt_create_tls_context,
+    read_http_response as pt_read_http_response,
+)
 import resource_ledger
 import resource_sync
 import resumer
@@ -78,6 +84,7 @@ import state_backup
 import storage_health
 import subscribe
 import tracker_heal
+import updater
 
 # tortitle：中文种子命名（[片名][第N集]、[国漫][片名][01-11]）解析最强。
 # 作为片名解析的第三路兜底（episode_info / parse_title 之后）。安装失败时降级，
@@ -415,14 +422,9 @@ def stream_target():
         port = 8900
     return host, port
 
-# Prowlarr 聚合搜索
-PROWLARR_URL = os.environ.get("PROWLARR_URL", "http://prowlarr:9696").rstrip("/")
-PROWLARR_KEY = os.environ.get("PROWLARR_API_KEY", "")
-
-# 源名 → 是否中文/日文源（决定标题排序优先级与语言路由）
-ZH_SOURCES = {"dmhy", "ACG.RIP", "Anibt", "Mikan", "comicat", "MioBT",
-              "Bangumi Moe", "动漫花园"}
-JA_SOURCES = {"Nyaa.si", "Nyaa"}
+# 源名 → 是否中文/日文源（供后续扩展多 PT 站时的语言路由参考）
+ZH_SOURCES = {"馒头", "馒头·成人"}
+JA_SOURCES = set()
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -1150,288 +1152,6 @@ def cat_of(cats):
     return DEFAULT_CAT
 
 
-_IDX_CACHE = {"at": 0.0, "items": [], "gen": 0}
-_IDX_LOCK = threading.Lock()
-
-
-def _drop_indexer_cache():
-    """代理守卫切换了索引器开关，缓存必须立刻作废。
-
-    不然「无代理降级」后前端还要等 5 分钟才看到少了哪些源，
-    期间用户点那些源搜索会直接拿到 HTTP 400（all indexers unavailable）。
-    """
-    with _IDX_LOCK:
-        _IDX_CACHE["gen"] = _IDX_CACHE.get("gen", 0) + 1
-        _IDX_CACHE["at"], _IDX_CACHE["items"] = 0.0, []
-
-
-def indexer_list():
-    """Prowlarr 里启用中的索引器 [{id, name}]，缓存 5 分钟。
-
-    逐源并行搜索需要每个源的 id，所以这里缓存的比名字更多。
-    """
-    now = time.time()
-    if _IDX_CACHE["items"] and now - _IDX_CACHE["at"] < 300:
-        return _IDX_CACHE["items"]
-    if not PROWLARR_KEY:
-        return []
-    with _IDX_LOCK:
-        gen = _IDX_CACHE.get("gen", 0)
-    try:
-        raw = fetch(f"{PROWLARR_URL}/api/v1/indexer", timeout=15, retries=1,
-                    extra_headers={"X-Api-Key": PROWLARR_KEY})
-        data = json.loads(raw.decode("utf-8", "ignore"))
-        items = [{"id": i["id"], "name": i["name"]} for i in data
-                 if isinstance(i, dict) and i.get("enable") and i.get("name")]
-        items.sort(key=lambda x: x["name"].lower())
-        with _IDX_LOCK:
-            # ★ 取号→请求→写回，中间有 15 秒窗口。若这期间守卫判定「代理挂了」
-            #   并清过缓存，我们手里这份是**失效前**的旧名单，写回去会让前端
-            #   继续显示已经不可用的源（点下去直接 HTTP 400）。代际不同就丢弃。
-            if _IDX_CACHE.get("gen", 0) == gen:
-                _IDX_CACHE["at"], _IDX_CACHE["items"] = now, items
-            return items
-    except Exception:  # noqa: BLE001
-        with _IDX_LOCK:
-            return _IDX_CACHE["items"]
-
-
-def prowlarr_sources():
-    """Prowlarr 里当前启用的索引器名单。
-
-    前端「全部源」下拉需要如实展示「连了哪些源」，而不是「这次恰好有命中的源」——
-    某次查询里某个站 0 条命中很正常，但源本身是通着的，不该从列表里消失。
-    """
-    return [i["name"] for i in indexer_list()]
-
-
-def _rows_from(data):
-    """把 Prowlarr 返回的 JSON 数组转成 finder 统一结构。
-
-    ★ 2026-11-20（第十九轮）：这里原来直接 `for r in data or []` + `r.get(...)`，
-      于是 Prowlarr 回一段**错误对象**（`{}`）、一段版本字符串、或者某条 title
-      不是字符串时，全都 AttributeError/TypeError 直穿 `/api/search` ——
-      用户看到的是「搜不到」，实际是解析崩了。现在只认「列表 of 字典」。
-    """
-    if isinstance(data, dict):            # 少数版本把结果包一层
-        data = data.get("results") or []
-    if not isinstance(data, list):
-        return []
-    out = []
-    for r in data:
-        if not isinstance(r, dict):
-            continue
-        title = r.get("title")
-        title = title.strip() if isinstance(title, str) else ""
-        if not title:
-            continue
-        src = r.get("indexer") or "Prowlarr"
-        # 磁力：guid 里是标准 magnet，magnetUrl 是 Prowlarr 内部下载地址（含 apikey），
-        # 优先用 infoHash 自造磁力（可注入公共 tracker），否则退回 guid。
-        ih = r.get("infoHash")
-        ih = ih.strip() if isinstance(ih, str) else ""
-        guid = r.get("guid")
-        guid = guid.strip() if isinstance(guid, str) else ""
-        if ih:
-            url_mag = magnet_of(ih, title)
-        elif guid.startswith("magnet:"):
-            url_mag = guid
-        else:
-            url_mag = ""
-        cats = r.get("categories")
-        cats = [c for c in cats if isinstance(c, dict)] if isinstance(cats, list) else []
-        cat_key, cat_label = cat_of(cats)
-        cat_name = ""
-        for c in cats:
-            if c.get("name"):
-                cat_name = c["name"]
-                break
-        kind = ("anime" if "Anime" in cat_name
-                else "movie" if cat_key == "movies"
-                else "tv" if cat_key == "tv"
-                else "other")
-        # group = 分类筛选用的大类，直接取 cat_key（cat_key 已是 5 大类之一：
-        # movies/tv/music/books/other，动漫在 SUB_NAMES 里已归 tv）。
-        # 不能从 kind 推——kind 把 books/music 都漏成了 other，会导致图书/音乐
-        # 在筛选器里错归「其他」大类。与 kind 分离：kind 继续驱动剧集归组判断。
-        group = cat_key
-        # cat_path = 落点叶子分类（方案 A）。
-        # Prowlarr 只给粗分类（TV/Anime 分不出国漫 vs 日番），统一归该 kind 的
-        # 「未分类」叶子；下载后识别出内容再归到 tv/国漫 等精确目录。
-        if group == "adult":
-            _al = organizer.classify_adult_leaf(title, cat_label)
-            cat_path = f"adult/{_al}" if _al else "adult"
-        else:
-            cat_path = organizer.leaf_of(group, None)
-        # 集数信息：给前端做「按剧归组 + 分集表」，认不出就留空、照常可下
-        ep = episode_info(title)
-        sub = sub_info(title)
-        # 提取 Prowlarr 自带的 imdbId / tmdbId（如 YTS 等站每条都带精确 ID），
-        # 供发现页 tmdb_id 精确搜片剔除无关电影（如搜「复仇者联盟5」被 YTS 退化成搜「5」返回 Toy Story 5）
-        raw_imdb = r.get("imdbId")
-        imdb_str = ""
-        if isinstance(raw_imdb, int) and raw_imdb > 0:
-            imdb_str = f"tt{raw_imdb:07d}"
-        elif isinstance(raw_imdb, str) and raw_imdb.strip():
-            m_im = re.search(r"(tt\d{6,9})", raw_imdb, re.I)
-            if m_im:
-                imdb_str = m_im.group(1).lower()
-            elif raw_imdb.strip().isdigit() and int(raw_imdb.strip()) > 0:
-                imdb_str = f"tt{int(raw_imdb.strip()):07d}"
-        raw_tmdb = r.get("tmdbId")
-        tmdb_str = str(raw_tmdb).strip() if isinstance(raw_tmdb, (int, str)) and str(raw_tmdb).strip().isdigit() and int(str(raw_tmdb).strip()) > 0 else ""
-        out.append({
-            "source": src,
-            "kind": kind,
-            "group": group,
-            "category": cat_label,
-            "cat_path": cat_path,
-            "cat_name": cat_name or "",
-            "cat_key": cat_key,
-            "title": title,
-            "imdb": imdb_str,
-            "tmdb_id": tmdb_str,
-            "size": human_size(r.get("size") or 0),
-            "size_bytes": int(r.get("size") or 0),
-            "seeders": int(r.get("seeders") or 0),
-            "leechers": int(r.get("leechers") or 0),
-            "url": url_mag,
-            "page": r.get("infoUrl") or "",
-            "uploader": "",
-            "info_hash": ih,
-            "show": ep["show"],
-            "season": ep["season"],
-            "ep_start": ep["ep_start"],
-            "ep_end": ep["ep_end"],
-            "is_pack": ep["is_pack"],
-            "sub_zh": sub["zh"],       # chs / cht / both / 空
-            "sub_label": sub["label"],  # 简中 / 繁中 / 简繁 / 简中内嵌 …
-            "sub_hard": sub["hard"],    # 内嵌硬字幕
-        })
-    return out
-
-
-def _prowlarr_search(q, limit=100, indexer_ids=None, timeout=30, retries=1):
-    """查询 Prowlarr，返回 finder 统一结构的结果列表。
-
-    不做任何源级过滤：所有索引器都查，与查询无关的条目交给上游的匹配度排序沉底。
-    indexer_ids 给定时只问指定的索引器（逐源并行用）；逐源查询必须把重试压低，
-    否则一个挂掉的站会占住 3 个超时周期。
-
-    ★ 超时/重试的口径是按「25 个索引器全开」实测定的，不要随意放大：
-      单次全量聚合实测 12s，`search_all` 三路并发会到 16~21s（Prowlarr 内部
-      要同时应付三倍请求）。所以 timeout=30 留了余量；
-      而 retries 必须是 1（= 只试一次）：Prowlarr 内部对每个站已经有自己的
-      Polly 重试，外层再重试就是纯浪费 —— 以前 timeout=40/retries=2，
-      走代理的慢站一卡就是 40s，再重试一遍最坏 80 秒，用户看到的是「搜索卡死」。
-    """
-    url = (f"{PROWLARR_URL}/api/v1/search?query={urllib.parse.quote(q)}"
-           f"&type=search&limit={limit}")
-    if indexer_ids:
-        url += "&indexerIds=" + ",".join(str(i) for i in indexer_ids)
-    raw = fetch(url, timeout=timeout, retries=retries,
-                extra_headers={"X-Api-Key": PROWLARR_KEY})
-    data = json.loads(raw.decode("utf-8", "ignore"))
-    if not isinstance(data, list):
-        return []
-    return _rows_from(data)
-
-
-# ---------------------------------------------------------------- 源：动漫花园（兜底）
-def search_dmhy(q):
-    url = ("https://share.dmhy.org/topics/rss/rss.xml?keyword="
-           + urllib.parse.quote(q))
-    # ★ retries 必须是 1：fetch 默认重试 3 次，timeout=25 × 3 + 退避 ≈ 76 秒，
-    #   而这条路是在 search_stream 末尾**同步**调的（前面所有源的结果已经推给前端了），
-    #   所以 dmhy 一被墙，前端就要干等一分多钟才收到 done，一直显示「搜索中」。
-    root = ET.fromstring(fetch(url, timeout=SRC_TIMEOUT, retries=1))
-    out = []
-    for item in root.iter("item"):
-        title = (item.findtext("title") or "").strip()
-        enc = item.find("enclosure")
-        link = enc.get("url") if enc is not None else ""
-        if not title or not link:
-            continue
-        cat_el = item.find("category")
-        sub = sub_info(title)
-        # dmhy 的 <category> 是站内原始分类（国漫/日番/動畫/劇集…），全属「剧集」大类
-        # （落库都进 media/tv）。kind 统一成 tv。
-        cat_raw = (cat_el.text or "").strip() if cat_el is not None else ""
-        # cat_path = 映射到叶子分类：国漫→tv/国漫、日番→tv/日番 精确对上；
-        # 動畫/劇集等没有对应叶子的，回退「未分类」。
-        cat_path = organizer.leaf_of("tv", cat_raw)
-        out.append({
-            "source": "动漫花园",
-            "kind": "tv",
-            "group": "tv",
-            "category": cat_raw or "动漫",
-            "cat_path": cat_path,
-            "cat_key": "tv",
-            "title": title,
-            "size": "-",
-            "size_bytes": 0,
-            "seeders": 0,
-            "leechers": 0,
-            "url": link.replace("&amp;", "&"),
-            "page": (item.findtext("guid") or "").strip(),
-            "uploader": "",
-            "info_hash": "",
-            "sub_zh": sub["zh"],
-            "sub_label": sub["label"],
-            "sub_hard": sub["hard"],
-        })
-    return out
-
-
-# dmhy 日剧 / 特摄 定向分类入口（中文字幕真人剧的主要来源）
-DMHY_DRAMA_CATS = {
-    "日剧": "6",
-    "特摄": "12",
-}
-
-
-def search_dmhy_drama(cat_id):
-    """拉取 dmhy 指定分类（日剧/特摄）的最新资源，无需关键词。
-
-    ★ retries=1：fetch 默认重试 3 次，25 秒 × 3 + 退避 ≈ 76 秒才失败（实测
-      64 秒才回 500），前端只能看到一个「一直在转」的日剧页。
-    """
-    url = f"https://share.dmhy.org/topics/rss/sort_id/{cat_id}/rss.xml"
-    root = ET.fromstring(fetch(url, timeout=12, retries=1))
-    out = []
-    for item in root.iter("item"):
-        title = (item.findtext("title") or "").strip()
-        enc = item.find("enclosure")
-        link = enc.get("url") if enc is not None else ""
-        if not title or not link:
-            continue
-        sub = sub_info(title)
-        cat_raw = "日剧" if cat_id == "6" else "特摄"
-        # 日剧/特摄也是真人剧，tv 叶子里没有这两个名字，回退「未分类」。
-        cat_path = organizer.leaf_of("tv", cat_raw)
-        out.append({
-            "source": "动漫花园",
-            "kind": "tv",
-            "group": "tv",
-            "category": cat_raw,
-            "cat_path": cat_path,
-            "cat_key": "tv",
-            "title": title,
-            "size": "-",
-            "size_bytes": 0,
-            "seeders": 0,
-            "leechers": 0,
-            "url": link.replace("&amp;", "&"),
-            "page": (item.findtext("guid") or "").strip(),
-            "uploader": "",
-            "info_hash": "",
-            "sub_zh": sub["zh"],
-            "sub_label": sub["label"],
-            "sub_hard": sub["hard"],
-        })
-    return out
-
-
 # ---------------------------------------------------------------- 源：馒头（M-Team，官方 API）
 # 私有站，Prowlarr 里那 24 个全是公开站（加馒头要账号，加不进去），所以这里
 # 单独直连它的官方 API。API 只认一把「存取令牌」（站内 控制面板 → 实验室 →
@@ -1847,7 +1567,12 @@ def _mteam_connect(ip, host, ctx, per):
 
 
 def _mteam_exchange(tls, host, path, body, headers, ip=""):
-    """在已握手的连接上发一次 POST 并读完响应（Connection: close）。"""
+    """在已握手的连接上发一次 POST 并读完响应（Connection: close）。
+
+    使用 pt_sites.http_client.read_http_response：
+      - 按 Content-Length / chunked 结束块提前收尾，不等对端 close_notify；
+      - 若触发 OpenSSL 3.x SSLEOFError 但响应体已收齐，经 _parse_http 严格校验通过后直接成功返回。
+    """
     head = [f"POST {path} HTTP/1.1", f"Host: {host}",
             f"Content-Length: {len(body)}", "Connection: close",
             "Accept-Encoding: identity"]
@@ -1859,17 +1584,13 @@ def _mteam_exchange(tls, host, path, body, headers, ip=""):
     t0 = time.time()
     try:
         tls.sendall(("\r\n".join(head) + "\r\n\r\n").encode() + body)
-        buf = b""
-        while True:
-            chunk = tls.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
+        buf = pt_read_http_response(tls)
+        out = _parse_http(buf, ip)
     except Exception:
         _mt_note(path, (time.time() - t0) * 1000, False)
         raise
     _mt_note(path, (time.time() - t0) * 1000, True)
-    return _parse_http(buf, ip)
+    return out
 
 
 def _close_quietly(sock):
@@ -1900,8 +1621,8 @@ def _mteam_post_one(host, path, body, headers, budget_left):
       这是 2026-11-10 那轮「馒头限流」的主因 —— 之前 4 个 IP 各发一份 POST，
       一次逻辑调用在站方那边算 4 次。
     """
-    ips = _mteam_resolve(host)
-    ctx = ssl.create_default_context()
+    ips = EDGE_IP_HEALTH.sort_ips(host, _mteam_resolve(host))
+    ctx = pt_create_tls_context()
     per = min(9.0, max(5.0, budget_left / 2))     # 每个 IP 的 TCP 握手窗口
     deadline = time.time() + max(10.0, budget_left)
     pool = ThreadPoolExecutor(max_workers=len(ips), thread_name_prefix="mteam")
@@ -1923,13 +1644,17 @@ def _mteam_post_one(host, path, body, headers, budget_left):
                     try:
                         conns.append((ip, f.result()))
                     except Exception as exc:  # noqa: BLE001 单个 IP 失败不影响其他
+                        EDGE_IP_HEALTH.mark_bad(host, ip)
                         last = exc
             if not conns:
                 break
             ip, tls = conns.pop(0)
             try:
-                return _mteam_exchange(tls, host, path, body, headers, ip)
+                res = _mteam_exchange(tls, host, path, body, headers, ip)
+                EDGE_IP_HEALTH.mark_good(host, ip)
+                return res
             except Exception as exc:  # noqa: BLE001 响应被掐断：换下一条连接重发一次
+                EDGE_IP_HEALTH.mark_bad(host, ip)
                 last = exc
             finally:
                 _close_quietly(tls)
@@ -2054,14 +1779,7 @@ def _mteam_get_ip(ip, host, path, ctx, per, abort=None):
                 f"User-Agent: {UA}", "Accept: */*",
                 "Accept-Encoding: identity", "Connection: close"]
         tls.sendall(("\r\n".join(head) + "\r\n\r\n").encode())
-        buf = b""
-        while True:
-            chunk = tls.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-            if len(buf) > 64 * 1024 * 1024:   # 单个 .torrent 不可能这么大，防异常响应
-                raise RuntimeError(f"响应过大（{ip}）")
+        buf = pt_read_http_response(tls, max_bytes=64 * 1024 * 1024)
     finally:
         try:
             tls.close()
@@ -2089,8 +1807,8 @@ def _mteam_get(url, per=8.0):
                 ips.append(i[4][0])
     except OSError:
         ips = []
-    ips = ips or [host]
-    ctx = ssl.create_default_context()
+    ips = EDGE_IP_HEALTH.sort_ips(host, ips or [host])
+    ctx = pt_create_tls_context()
     pool = ThreadPoolExecutor(max_workers=len(ips), thread_name_prefix="mtget")
     # ★ f.cancel() 在这里是空操作：max_workers == len(ips)，提交即启动，
     #   只能取消「还没开始」的 future。于是「已经有赢家了」之后，其余 IP 仍会
@@ -2833,7 +2551,7 @@ def mteam_latest_search(mode="normal", page=1, size=100):
         "mode": "adult" if adult else "normal",
         "sortField": "CREATED_DATE", "sortDirection": "DESC",
     }
-    data = _mteam_call("/api/torrent/search", payload, timeout=20, tries=1, budget=30)
+    data = _mteam_call("/api/torrent/search", payload, timeout=20, tries=2, budget=40)
     rows = (data or {}).get("data") or []
     if not isinstance(rows, list):
         return []
@@ -2906,17 +2624,34 @@ def mteam_latest_search(mode="normal", page=1, size=100):
 
 
 def _sub_search_source(src_id, query, imdb=None):
-    """订阅单源搜索适配：馒头（支持 IMDb 直搜）/ 馒头成人 / dmhy / Prowlarr 指定索引器。"""
+    """订阅单源搜索适配：通过 PT_REGISTRY 动态路由到对应 PT 站点适配器（内置馒头 / 馒头·成人）。"""
     sid = str(src_id or "").strip()
-    if sid == "mteam":
-        return search_mteam(query, MTEAM_PAGE_SIZE, mode="normal", imdb=imdb)
-    if sid == "mteam_adult":
-        return search_mteam(query, MTEAM_PAGE_SIZE, mode="adult", imdb=imdb)
-    if sid == "dmhy":
-        return search_dmhy(query)
-    if PROWLARR_KEY and sid.isdigit():
-        return _prowlarr_search(query, limit=100, indexer_ids=[sid], timeout=25, retries=1)
-    return []
+    if not sid:
+        return []
+    hit = PT_REGISTRY.resolve_source(sid)
+    if hit is None:
+        return []
+    adapter, entry = hit
+    if not adapter.is_enabled():
+        return []
+    return adapter.search(
+        query,
+        source_id=entry.id,
+        imdb_id=str(imdb or ""),
+        mode="adult" if entry.adult else "normal",
+        page_size=MTEAM_PAGE_SIZE,
+    )
+
+
+# 注册内置 M-Team（馒头）PT 站点适配器（后续新增其他 PT 站直接在此或插件加载点注册）
+PT_REGISTRY.register(
+    MTeamAdapter(
+        is_enabled_fn=lambda: bool(MTEAM_API_KEY),
+        search_fn=lambda q, mode="normal", imdb="", page_size=MTEAM_PAGE_SIZE: search_mteam(
+            q, page_size, mode=mode, imdb=imdb
+        ),
+    )
+)
 
 
 _SUB_QB_CACHE = {"ts": 0.0, "torrents": None, "inflight": False}
@@ -4821,7 +4556,7 @@ def warm_top_meta(rows):
     用户点开详情卡时直接命中缓存，免去现场等 TMDB 的延迟。纯尽力而为，
     失败/超时都不影响主流程；同一片名多次搜索也只算一次（命中缓存即跳过）。
     """
-    if not _WARM_ON or not PROWLARR_KEY:
+    if not _WARM_ON:
         return
     strong = sorted(rows, key=lambda x: -x.get("score", 0))[:6]
     for i, r in enumerate(strong):
@@ -7615,74 +7350,43 @@ def _match_queries(raw):
 
 
 def search_all(q):
-    """三路并发检索：中文 / 日文 / 英文，合并按 infoHash 去重，按匹配度排序。
-
-    优先走 Prowlarr 聚合；Prowlarr 失败则回落直连 dmhy 单源。
-    """
+    """并发检索所有已启用的 PT 站点（默认非成人源），合并去重并按匹配度排序。"""
     resolved = None
-    queries = {"zh": q}
     if has_cjk(q):
         try:
             resolved = tmdb_lookup(q)
         except Exception:
             resolved = None
-        if resolved:
-            en = (resolved.get("en") or "").strip()
-            ja = (resolved.get("ja") or "").strip()
-            # 扩展词要有足够区分度：像「空枪」在 TMDB 里英文名只有一个 "V"，
-            # 拿它去搜等于搜字母 V，会捞回一堆无关资源，不如不查这一路。
-            if en and not has_cjk(en) and len(re.sub(r"[^0-9A-Za-z]", "", en)) >= 3:
-                queries["en"] = en
-            if ja and ja != en and ja != q and len(ja) >= 2:
-                queries["ja"] = ja
 
     results, errors = [], []
-    prowlarr_ok = bool(PROWLARR_KEY)
+    lanes = _search_lanes(None)
+    if not lanes:
+        errors.append("未配置可用 PT 站点，请先在「管理中心 → 系统设置」配置 M-Team API Key")
 
-    def run_once(lang, term):
-        """对某一路查询执行 Prowlarr，返回结果列表。"""
-        if not prowlarr_ok:
+    def run_lane(lane):
+        hit = PT_REGISTRY.resolve_source(lane["id"])
+        if hit is None:
             return []
-        try:
-            rows = _prowlarr_search(term)
-            for r in rows:
-                r["_lane"] = lang        # 这条结果是用哪一路的词搜到的
-                r["_term"] = term
-            return rows
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"Prowlarr[{lang}]: {type(exc).__name__}")
-            return []
+        adapter, entry = hit
+        rows = adapter.search(
+            q,
+            source_id=entry.id,
+            mode="adult" if entry.adult else "normal",
+            page_size=MTEAM_PAGE_SIZE,
+        )
+        for r in rows:
+            r["_lane"], r["_term"] = "zh", q
+        return rows
 
-    # 三路并发
-    if prowlarr_ok:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = {pool.submit(run_once, lang, term): lang
-                       for lang, term in queries.items()}
+    if lanes:
+        with ThreadPoolExecutor(max_workers=max(2, len(lanes))) as pool:
+            futures = {pool.submit(run_lane, lane): lane for lane in lanes}
             for fut in as_completed(futures):
+                lane = futures[fut]
                 try:
                     results.extend(fut.result())
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{futures[fut]}: {type(exc).__name__}")
-
-    # 馒头不在 Prowlarr 里，单独补一路（拿不到 infoHash，靠 key=mt:<id> 去重）
-    if MTEAM_API_KEY:
-        try:
-            # 普通搜索也吃满 200：请求数不变、耗时只多 0.14s，覆盖从 ~4 集变 ~9 集。
-            mrows = search_mteam(q, MTEAM_PAGE_SIZE)
-            for r in mrows:
-                r["_lane"], r["_term"] = "zh", q
-            results.extend(mrows)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"馒头: {exc}")
-
-    # Prowlarr 完全失败或未配置 → 回落 dmhy 单源
-    if not results:
-        try:
-            results = search_dmhy(q)
-            if results:
-                errors.append("Prowlarr 不可用，已回落动漫花园")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"dmhy fallback: {type(exc).__name__}")
+                    errors.append(f"{lane['name']}: {exc}")
 
     # 打分：用该结果所在那一路的查询词算匹配度。
     # 英文/日文路是 TMDB 翻译出来的扩展名，命中时略降权，保证原词直接命中的排前面。
@@ -7753,25 +7457,12 @@ def _resolve_for_stream(q):
 
 
 def _search_lanes(only=None):
-    """本次搜索要跑的源：Prowlarr 里启用中的索引器 + 馒头（配了密钥才有）。
+    """本次搜索要跑的源：由 PT_REGISTRY 动态提供（内置馒头综合/成人，支持扩展更多 PT 站）。
 
-    馒头不在 Prowlarr 里（私有站），但它在结构上就是一个「源」，所以并进同一个
-    列表，逐源推进、逐源报状态，前端不需要为它单开一块 UI。
-    **综合区和成人区算两个源**（`mteam` / `mteam_adult`）：两区是独立分区、独立
-    分类号，混成一个源就没法只搜综合，也会把成人条目混进日常搜片。
-
-    `only` 是用户勾选的源 id 集合（Prowlarr 索引器是自己的数字 id，馒头是
-    `"mteam"` / `"mteam_adult"`）。
-
-    **不传 `only` = 默认源集 = 除成人分区外的全部源**（新增的公开站/综合源自动
-    纳入，成人不会）。想搜成人必须把 `mteam_adult` 显式列进 `src` —— 这样「不传
-    参数」和「用户主动选择」才是一回事，默认搜索永远不会混进成人结果。
+    **不传 `only` = 默认源集 = 除成人分区外的全部已启用 PT 源**。
+    想搜成人必须把 `mteam_adult` 等显式列进 `src`。
     """
-    lanes = [{"id": i["id"], "name": i["name"], "private": False} for i in indexer_list()]
-    if MTEAM_API_KEY:
-        lanes.append({"id": "mteam", "name": "馒头", "private": True})
-        lanes.append({"id": "mteam_adult", "name": "馒头·成人",
-                      "private": True, "adult": True})
+    lanes = PT_REGISTRY.list_sources()
     if only:
         want = {str(x).strip() for x in only if str(x).strip()}
         lanes = [l for l in lanes if str(l["id"]) in want]
@@ -7878,16 +7569,10 @@ def search_stream(q, only=None, cancel=None, tmdb_id=None, kind=None):
     q_title, want_rng = split_ep_query(q_nospec)
     q_search = q_title if want_rng else q_nospec
     idxs = _search_lanes(only)
-    # Prowlarr 是否可用，单独记一份：馒头能连通不代表公开站能连通，
-    # 公开站全挂时仍然要跑 dmhy 直连兜底。
-    has_prowlarr = any(not i.get("private") for i in idxs)
-    # 用户显式只勾了私有站时不要偷偷补一个 dmhy —— 那是「我要查的源」之外的站。
-    # 勾里还有公开站时兜底照旧（它是 Prowlarr 全挂时最后一路）。
-    allow_dmhy = (not only) or has_prowlarr
-    if only and not idxs:
-        # 勾的源全都不存在了（站点被删 / 改名）→ 别静默返回空
-        yield {"type": "error",
-               "message": "所选源已不存在，请重新选择搜索源"}
+    if not idxs:
+        msg = ("所选源已不存在，请重新选择搜索源" if only
+               else "未配置可用 PT 站点，请先在「管理中心 → 系统设置」填入 M-Team API Key")
+        yield {"type": "error", "message": msg}
         yield {"type": "done", "count": 0, "strong": 0, "elapsed": 0}
         return
 
@@ -8032,8 +7717,18 @@ def search_stream(q, only=None, cancel=None, tmdb_id=None, kind=None):
                 return search_mteam(mt_term, per, mode="adult",
                                     pages=1,
                                     want_rng=want_rng if deep else None), None
-            return _prowlarr_search(term, 100, [idx["id"]],
-                                    timeout=SRC_TIMEOUT, retries=1), None
+            # 其他已注册的 PT 站点适配器统一经由 PT_REGISTRY 调度
+            hit = PT_REGISTRY.resolve_source(str(idx.get("id") or ""))
+            if hit is not None:
+                adapter, entry = hit
+                return adapter.search(
+                    term,
+                    source_id=entry.id,
+                    imdb_id=exact_imdb if adapter.supports_imdb_search else "",
+                    mode="adult" if entry.adult else "normal",
+                    page_size=per,
+                ), None
+            return [], "error"
         except urllib.error.HTTPError as exc:
             body = ""
             try:
@@ -8148,18 +7843,6 @@ def search_stream(q, only=None, cancel=None, tmdb_id=None, kind=None):
             yield {"type": "extend",
                    "lanes": [{"lane": l, "term": t} for l, t in extra["lanes"]]}
             yield from phase(extra["lanes"])
-
-    if alive() and not has_prowlarr and allow_dmhy:
-        # Prowlarr 不可用 → 回落直连 dmhy（馒头开着也照跑，两者互不影响）
-        try:
-            rows = search_dmhy(q_search)
-            fresh = harvest(rows, "zh", q_search)
-            yield {"type": "src", "source": "dmhy（直连）", "lane": "zh",
-                   "status": "ok" if fresh else "empty",
-                   "elapsed": int((time.time() - t0) * 1000),
-                   "count": len(fresh), "rows": fresh}
-        except Exception as exc:  # noqa: BLE001
-            yield {"type": "error", "message": f"dmhy 直连失败：{type(exc).__name__}"}
 
     # 收尾：TMDB 万一比源还慢（实测解析要 3 秒上下，跨境），再给它 2 秒把译名等到
     # —— 只有拿到译名才能给「先到的馒头结果」补算分数，done 之后流就关了。
@@ -11443,6 +11126,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": f"读取 qB 配置失败：{type(exc).__name__}: {exc}"}, 502)
             return
 
+        if path == "/api/system/version":
+            try:
+                chk = (qs.get("check") or [""])[0].strip() in ("1", "true", "yes")
+                self._json(updater.version_info(check_if_stale=chk))
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if path == "/api/system/update/status":
+            try:
+                self._json({"ok": True, "current_version": updater.current_version(), "job": updater.get_update_status()})
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/settings":
             try:
                 snap = settings_store.public_snapshot(STATE_DIR)
@@ -11469,27 +11167,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sources":
-            items = [{"id": str(i["id"]), "name": i["name"], "private": False}
-                     for i in indexer_list()]
-            if MTEAM_API_KEY:
-                items.append({"id": "mteam", "name": "馒头", "private": True})
-                # 成人分区单独一项：前端默认**不勾**它（见 index.html pickedIds），
-                # 想搜时在「源」面板里手动打开。
-                items.append({"id": "mteam_adult", "name": "馒头·成人",
-                              "private": True, "adult": True})
-            # 代理守卫的状态：无代理时它会停掉直连不通的站，这些站**不在 items 里**，
-            # 所以要把名字单独带给前端，否则用户只会看到「源凭空少了十几个」。
-            g = prowlarr_guard.status()
+            items = PT_REGISTRY.list_sources()
             self._json({"sources": [i["name"] for i in items], "items": items,
                         "mteam": bool(MTEAM_API_KEY),
-                        "guard": {"proxy_ok": g.get("proxy_ok"),
-                                  "detail": g.get("detail") or "",
-                                  "paused": [p.get("name") for p in
-                                             (g.get("paused") or []) if p.get("name")]}})
-            return
-
-        if path == "/api/prowlarr_status":
-            self._json(prowlarr_guard.status())
+                        "guard": {"proxy_ok": None, "detail": "", "paused": []}})
             return
 
         if path == "/api/subs":
@@ -12368,14 +12049,15 @@ class Handler(BaseHTTPRequestHandler):
                                     "errors": ["检索超过 %d 秒仍未返回，"
                                                "请改用流式接口 /api/search/stream"
                                                % SEARCH_DEADLINE],
-                                    "resolved": None, "sources": prowlarr_sources()}, 504)
+                                    "resolved": None,
+                                    "sources": [s["name"] for s in PT_REGISTRY.list_sources()]}, 504)
                         return
                 finally:
                     pool.shutdown(wait=False)
                 self._json({"query": q, "count": len(results),
                             "results": results, "errors": errors,
                             "resolved": resolved,
-                            "sources": prowlarr_sources()})
+                            "sources": [s["name"] for s in PT_REGISTRY.list_sources()]})
             except Exception as exc:
                 self._json({"error": f"检索失败：{type(exc).__name__}"}, 502)
             return
@@ -12412,23 +12094,6 @@ class Handler(BaseHTTPRequestHandler):
                             "organizer": organizer.loop_health()})
             except Exception as exc:
                 self._json({"jobs": [], "error": f"{type(exc).__name__}: {exc}"})
-            return
-
-        if path == "/api/drama":
-            # dmhy 日剧/特摄定向入口
-            cat = (qs.get("cat") or ["6"])[0]
-            if cat not in DMHY_DRAMA_CATS.values():
-                self._json({"error": "无效分类"}, 400)
-                return
-            try:
-                results = search_dmhy_drama(cat)
-                self._json({"count": len(results), "results": results})
-            except Exception as exc:        # noqa: BLE001
-                # 不要把 repr(exc) 原样丢给前端：那里面是 urllib 的完整错误串
-                # （`<urlopen error [Errno 101] Network unreachable>`），
-                # 对用户没用，对外暴露网络拓扑。
-                self._json({"error": "动漫花园暂时连不上（%s），稍后再试"
-                                    % type(exc).__name__}, 502)
             return
 
         if path == "/api/organized":
@@ -13490,6 +13155,22 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json; charset=utf-8", cache="no-store", extra=extra)
             except ValueError as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/system/check-update":
+            try:
+                force = bool(payload.get("force", True))
+                self._json(updater.check_update(force=force))
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/system/update":
+            try:
+                ver = str(payload.get("version") or "").strip() or None
+                self._json(updater.trigger_update(target_version=ver))
             except Exception as exc:  # noqa: BLE001
                 self._err(exc)
             return
@@ -16464,8 +16145,9 @@ def _config_selfcheck():
     print(f"[find-helper] 监听 0.0.0.0:{PORT}")
     print(f"[find-helper]   qB        {QB_URL}  账号={QB_USER} "
           f"密码={'已配' if QB_PASS else '❌ 空（下载会全部失败）'}")
-    print(f"[find-helper]   Prowlarr  {PROWLARR_URL} "
-          f"key={'已配' if PROWLARR_KEY else '❌ 空（公开源搜索会全空）'}")
+    _pt_names = [a.display_name for a in PT_REGISTRY.enabled_adapters()]
+    print(f"[find-helper]   PT 站点   "
+          f"{'、'.join(_pt_names) if _pt_names else '未配置（请在系统设置填入 M-Team API Key）'}")
     print(f"[find-helper]   Jellyfin  {organizer.JF_URL} "
           f"key={'已配' if organizer.JF_KEY else '❌ 空（不刷库、不补字幕）'}")
     _tk = organizer.tmdb_key_status()
@@ -16630,13 +16312,6 @@ def main():
     print(f"[find-helper] Mode A 文件身份追踪与做种锚点已启用（每 "
           f"{max(60, int(os.environ.get('VAULT_RECONCILE_SEC') or '120'))} 秒轻量巡检，"
           f"移动/改名/打散不断种，新完成种子自动入锚点，主动删除交运维页补/忽略）")
-    # Prowlarr 代理守卫：代理不在时自动切直连 + 停掉直连不通的站。
-    # 不做这件事的后果是「一次搜索 23 个站全失败」，几小时后整批索引器
-    # 被 Prowlarr 推进 DisabledTill（最长 22 小时）。
-    prowlarr_guard.set_change_hook(_drop_indexer_cache)
-    if prowlarr_guard.start():
-        print(f"[find-helper] Prowlarr 代理守卫已启用（每 "
-              f"{prowlarr_guard.PROBE_SEC} 秒探测一次，探针 {prowlarr_guard.PROBE_URL}）")
     # tracker 会话自愈：qB 重启后旧 peer_id 的会话还挂在 tracker 上，馒头（NexusPHP）
     # 会回「You already are downloading the same torrent」并**拒绝下发 peer**，
     # 种子的速度就恒为 0、进度再也不动 —— 用户看到的是「下载中途停止」。

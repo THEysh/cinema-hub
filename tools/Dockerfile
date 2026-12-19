@@ -4,6 +4,9 @@ FROM python:3.13-alpine
 
 WORKDIR /app
 
+ARG APP_VERSION=2.2.0
+ENV APP_VERSION=${APP_VERSION}
+
 # ffprobe：用于本地探测视频内嵌字幕轨（语言 + 标题），不再依赖 Jellyfin 索引延迟。
 # 只装 ffmpeg 包（含 ffprobe），不装 ffmpeg-dev（编解码库）——alpine 包约 +90 MB。
 RUN apk add --no-cache ffmpeg
