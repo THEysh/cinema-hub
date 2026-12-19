@@ -1,0 +1,16 @@
+# 可选叠加层：本地开发热挂载模式（改 tools/ 代码后重启容器即可生效，无需推镜像）
+#
+# 用法（.env）：
+#   COMPOSE_FILE=docker-compose.yml;compose/docker-compose.dev.yml
+services:
+  finder:
+    build: ./tools
+    volumes:
+      - ./tools:/app:ro
+
+  streamer:
+    build:
+      context: ./tools
+      dockerfile: Dockerfile.streamer
+    volumes:
+      - ./tools:/app:ro

@@ -51,6 +51,8 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<Record<string, boolean>>({})
   const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
+  const [detectingQb, setDetectingQb] = useState(false)
+  const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
 
   useEffect(() => {
@@ -62,7 +64,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     setForm({
       finder_user: v.finder_user || '',
       finder_pass: '',
-      qb_url: v.qb_url || 'http://qbittorrent:8080',
+      qb_url: v.qb_url || 'http://host.docker.internal:8080',
       qb_user: v.qb_user || 'admin',
       qb_pass: '',
       qb_public_url: v.qb_public_url || '',
@@ -96,7 +98,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
     const isFresh = Boolean(initialData?.needs_setup)
     if (!isFresh) return
     if (nextMode === 'fullstack') {
-      setVal('qb_url', 'http://qbittorrent:8080')
+      setVal('qb_url', 'http://host.docker.internal:8080')
       setVal('jellyfin_url', 'http://jellyfin:8096')
     } else {
       if (sources.qb_url === 'default' || form.qb_url === 'http://qbittorrent:8080') {
@@ -105,6 +107,25 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       if (sources.jellyfin_url === 'default' || form.jellyfin_url === 'http://jellyfin:8096') {
         setVal('jellyfin_url', 'http://host.docker.internal:8096')
       }
+    }
+  }
+
+  const runDetectQb = async () => {
+    setDetectingQb(true)
+    setQbCandidates([])
+    try {
+      const r = await api.detectQb(form.qb_url)
+      if (r.found && r.found.length > 0) {
+        setQbCandidates(r.found)
+        setVal('qb_url', r.found[0].url)
+        toast.success(`已自动检测到 qBittorrent：${r.found[0].url}`)
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见端口（${r.elapsed_ms}ms），未发现 qBittorrent，请确认 qB WebUI 已启用`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '自动检测失败')
+    } finally {
+      setDetectingQb(false)
     }
   }
 
@@ -348,16 +369,43 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   <h3 className="text-sm font-semibold text-white">2. 连接 qBittorrent 下载器</h3>
                   <p className="mt-0.5 text-xs text-slate-400">用于一键推种、管理进度、自动整理与 PT 刷流。</p>
                 </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={testing.qb}
-                  onClick={() => void runTest('qb')}
-                >
-                  {testing.qb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
-                  测试连接
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={detectingQb}
+                    onClick={() => void runDetectQb()}
+                  >
+                    {detectingQb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    自动检测端口
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={testing.qb}
+                    onClick={() => void runTest('qb')}
+                  >
+                    {testing.qb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                    测试连接
+                  </Button>
+                </div>
               </div>
+
+              {qbCandidates.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>检测到多个 qB：</span>
+                  {qbCandidates.map((c) => (
+                    <button
+                      key={c.url}
+                      type="button"
+                      onClick={() => setVal('qb_url', c.url)}
+                      className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                    >
+                      {c.url}{c.version ? ` (${c.version})` : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">

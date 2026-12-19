@@ -16,16 +16,6 @@
 #   2. Windows 防火墙放行 WSL 网卡访问宿主机 10808 端口
 #   3. Docker Desktop → Settings → Resources → Proxies 填 http://127.0.0.1:10808
 services:
-  # 显式清空代理环境变量，防止 Docker Desktop 全局代理设置自动注入到 qB 里
-  qbittorrent:
-    environment:
-      - HTTP_PROXY=
-      - HTTPS_PROXY=
-      - ALL_PROXY=
-      - http_proxy=
-      - https_proxy=
-      - all_proxy=
-
   # 外网字幕源（OpenSubtitles / Stremio）显式走宿主机代理；内网 Jellyfin 始终直连
   # TMDB 默认用 tmdb_net.py 直连 CloudFront IP 池，如直连不稳可在 .env 填 TMDB_PROXY 切换代理
   finder:

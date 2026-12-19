@@ -47,6 +47,8 @@ export function SettingsSection() {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<Record<string, boolean>>({})
   const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
+  const [detectingQb, setDetectingQb] = useState(false)
+  const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
   const [wizardOpen, setWizardOpen] = useState(false)
 
@@ -96,6 +98,25 @@ export function SettingsSection() {
     setTouched((prev) => ({ ...prev, [field]: true }))
     setDirty(true)
     void runTest(target, nextForm)
+  }
+
+  const runDetectQb = async () => {
+    setDetectingQb(true)
+    setQbCandidates([])
+    try {
+      const r = await api.detectQb(form.qb_url)
+      if (r.found && r.found.length > 0) {
+        setQbCandidates(r.found)
+        setVal('qb_url', r.found[0].url)
+        toast.success(`已检测到 ${r.found.length} 个 qBittorrent 服务，已自动填入 ${r.found[0].url}`)
+      } else {
+        toast.info(`已扫描 ${r.scanned} 个常见地址/端口（${r.elapsed_ms}ms），未发现 qBittorrent，请确认 qB WebUI 已开启`)
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '自动检测失败')
+    } finally {
+      setDetectingQb(false)
+    }
   }
 
   const saveAll = async () => {
@@ -252,11 +273,32 @@ export function SettingsSection() {
               <Download className="h-4 w-4 text-emerald-400" />
               <h3 className="text-sm font-semibold text-white">qBittorrent 下载器</h3>
             </div>
-            <Button size="sm" variant="secondary" disabled={testing.qb} onClick={() => void runTest('qb')}>
-              {testing.qb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
-              测试连接
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="ghost" disabled={detectingQb} onClick={() => void runDetectQb()}>
+                {detectingQb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                自动检测
+              </Button>
+              <Button size="sm" variant="secondary" disabled={testing.qb} onClick={() => void runTest('qb')}>
+                {testing.qb ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                测试连接
+              </Button>
+            </div>
           </div>
+          {qbCandidates.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+              <span>发现多个 qB：</span>
+              {qbCandidates.map((c) => (
+                <button
+                  key={c.url}
+                  type="button"
+                  onClick={() => setVal('qb_url', c.url)}
+                  className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                >
+                  {c.url}{c.version ? ` (${c.version})` : ''}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="space-y-3">
             <div>
               <div className="mb-1 flex items-center justify-between">

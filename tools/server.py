@@ -158,69 +158,16 @@ def to_host_path(container_path):
         return os.path.join(HOST_DATA_DIR, rel).replace("/", "\\")
     return p
 
-# 索引器分类 → 落盘目录。这是入库的唯一依据：不去猜文件名，
-# 直接用 Prowlarr 索引器给出的分类，下载时就分好目录。
-# key 必须与入库器 organizer.BUILTIN_CATS 保持一致（finder 自己下载用的粗分类）。
-# 19 个细分分类不在这里：那些由 organizer.sync_categories() 注册。
-CAT_NAMES = {
-    1000: ("other", "主机游戏"),
-    2000: ("movies", "电影"),
-    3000: ("music", "音乐"),
-    4000: ("other", "软件"),
-    5000: ("tv", "剧集"),
-    # 6000 是 Prowlarr/Newznab 的 XXX 分类。以前落 other（Jellyfin 看不见），
-    # 现在归 adult —— 与馒头成人分区的落点一致，公开成人站下的片子也进同一个库，
-    # 不会一半在 other、一半在 adult。
-    6000: ("adult", "成人"),
-    7000: ("other", "其他"),
-    8000: ("books", "图书"),
-}
 DEFAULT_CAT = ("other", "其他")
+_BUILTIN_CAT_KEYS = {"movies", "tv", "books", "music", "adult", "other"}
 
-# 细分分类：只影响「显示成什么」，落盘目录仍由上面的顶层映射决定。
-# 5070 = TV/Anime，动漫单独显示成一类，但文件还是进 downloads/tv → media/tv，
-# 这样 Jellyfin 的剧集库能正常刮削，不需要额外建库。
-SUB_NAMES = {
-    2050: ("movies", "电影"),
-    2020: ("movies", "电影"),
-    2030: ("movies", "电影"),
-    2040: ("movies", "电影"),
-    2045: ("movies", "电影"),
-    2060: ("movies", "电影"),
-    5040: ("tv", "剧集"),
-    5045: ("tv", "剧集"),
-    5070: ("tv", "动漫"),
-    5080: ("tv", "动漫"),
-}
-# 合法落点分类：5 个内置粗类 + 19 个细分分类（tv/日番、movies/华语电影、
-# music/Album/Compilation …）。必须**动态**读 organizer.cats()：
-# 写死成 CAT_NAMES 的 5 个粗类时，前端一旦传细分分类就会被静默降级成 other，
-# 资源落到 downloads/other → media/other，Jellyfin 直接看不见（等于白下）。
-# 分类同步是异步的（启动时 + 每 10 分钟），所以每次调用都现取，不缓存。
+
 def cat_keys():
     try:
         keys = set(organizer.cats())
     except Exception:  # noqa: BLE001  分类表不可用时退回内置粗类，不阻断下载
-        keys = {v[0] for v in CAT_NAMES.values()}
+        keys = set(_BUILTIN_CAT_KEYS)
     return keys | {"other"}
-
-
-def _env_int(name, default):
-    """环境变量取整数，非法值退回默认。
-
-    ★ 用在**服务启动路径**上：以前这里是裸 int()，把 JF_SYNC_INTERVAL 写成
-      "2m" 之类，ValueError 会在 serve_forever() 之前抛出去，整个 finder
-      起不来（而且报错只是一行 traceback，看不出是哪个变量）。
-      端口这种「配错了本来也用不了」的项反而要大声报错，所以 PORT 单独处理。
-    """
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        return int(str(raw).strip())
-    except (TypeError, ValueError):
-        print(f"[find-helper] 环境变量 {name}={raw!r} 不是整数，按 {default} 处理")
-        return default
 
 
 try:
@@ -428,14 +375,6 @@ JA_SOURCES = set()
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-
-TRACKERS = [
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-]
 
 # ---------------------------------------------------------------- 网络（纯直连）
 # 境外媒体站的连通性交给宿主机 v2rayN 系统代理在 Windows 层兜底，容器内一律
@@ -1118,40 +1057,6 @@ def human_size(num):
     return "-"
 
 
-def magnet_of(info_hash, name):
-    tr = "".join("&tr=" + urllib.parse.quote(t, safe="") for t in TRACKERS)
-    return (f"magnet:?xt=urn:btih:{info_hash}&dn="
-            f"{urllib.parse.quote(name)}{tr}")
-
-
-# ---------------------------------------------------------------- 源：Prowlarr 聚合
-# Prowlarr 统一管理几十个公开索引器，这里只做一次聚合搜索调用，
-# 不再逐站点维护抓取函数。返回字段统一成 finder 前端所需的结构。
-
-def cat_of(cats):
-    """从 Prowlarr 的 categories 里取分类。返回 (落盘 key, 显示名)。
-
-    Prowlarr 返回形如 [{"id":5070,"name":"TV/Anime"}]（多个时按数组顺序），
-    先匹配细分 id（动漫 vs 剧集），再退回顶层千位。
-    """
-    ids = []
-    for c in cats or []:
-        try:
-            cid = int(c.get("id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if cid > 0:
-            ids.append(cid)
-    for cid in ids:
-        if cid in SUB_NAMES:
-            return SUB_NAMES[cid]
-    for cid in ids:
-        top = (cid // 1000) * 1000
-        if top in CAT_NAMES:
-            return CAT_NAMES[top]
-    return DEFAULT_CAT
-
-
 # ---------------------------------------------------------------- 源：馒头（M-Team，官方 API）
 # 私有站，Prowlarr 里那 24 个全是公开站（加馒头要账号，加不进去），所以这里
 # 单独直连它的官方 API。API 只认一把「存取令牌」（站内 控制面板 → 实验室 →
@@ -1667,15 +1572,6 @@ def _mteam_post_one(host, path, body, headers, budget_left):
         if pending:                # 还在握手中的：完成后由回收线程关掉
             threading.Thread(target=_reap_late, args=(list(pending),),
                              name="mteam-reap", daemon=True).start()
-
-
-def _mteam_post_ip(ip, host, path, body, headers, ctx, per):
-    """单 IP 直连（connect + exchange）。保留给需要绕过并发层的场景/测试。"""
-    tls = _mteam_connect(ip, host, ctx, per)
-    try:
-        return _mteam_exchange(tls, host, path, body, headers, ip)
-    finally:
-        _close_quietly(tls)
 
 
 def _http_parts(buf, ip):
@@ -3291,19 +3187,6 @@ def _torrent_map_record(key, info_hash):
             pass
 
 
-def resolve_dl(url):
-    """把结果行里的 url 换成真能下到 .torrent 的地址。
-
-    目前只有馒头需要这层翻译：`mteam:<id>` → 带签名的 dlv2 地址。
-    注意入队路径**不走**这个函数——那条路是自己取种后把字节上传给 qB
-    （见 QB.add_file，qB 自己抓 dlv2 会偶发断连且不重试）。这里留着是给
-    外部脚本/调试用的：想手工验证某个馒头种子能不能下，一句就够。
-    """
-    if isinstance(url, str) and url.startswith("mteam:"):
-        return mteam_dl_url(url[len("mteam:"):])
-    return url
-
-
 # ---------------------------------------------------------------- TMDB 片名解析
 # 中文片名在 TPB 上搜不到，先用 TMDB 把中文名解析成英文原名/原始名。
 # ★ 不再给硬编码默认值：那把 Key 随代码进过 git 历史，且轮换后默认值会让
@@ -4022,15 +3905,6 @@ def parse_title(raw):
 #   episode_info —— 中文剧集最强（[片名][第125-126集]、[国漫][片名][01-11]）
 #   parse_title  —— 英文最强（Inception 2010、Episode 183、S01E02）
 #   tortitle     —— 兜底第三路（「第二季」这类前两路都解不出的中文命名）
-def _title_quality(t):
-    """片名可用度：非空且有效字符数 ≥2。中文按字算，英文按词算。"""
-    t = (t or "").strip()
-    if not t:
-        return 0
-    n = re.sub(r"[^0-9a-zA-Z\u3400-\u9fff\uf900-\ufaff]", "", t)
-    return len(n)
-
-
 def parse_release(raw):
     """把一条种子名解析成 {title, year, season, episode, group, params}。
 
@@ -13185,6 +13059,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if parsed.path == "/api/settings/detect-qb":
+            try:
+                hint_url = str(payload.get("hint_url") or "").strip()
+                extra_ports = payload.get("ports") if isinstance(payload.get("ports"), list) else None
+                res = settings_store.detect_qb_services(
+                    hint_url=hint_url,
+                    extra_ports=extra_ports,
+                    override_state_dir=STATE_DIR,
+                )
+                self._json(res)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if parsed.path == "/api/adult/hls":
             try:
                 rel = str(payload.get("rel") or "").strip()
@@ -15087,64 +14975,6 @@ def _sync_skip(msg):
     if now - _sync_skip_log["ts"] >= 60:
         _sync_skip_log["ts"] = now
         print(msg)
-
-
-_qb_moved_log = {"ts": 0.0}
-
-
-def _skip_qb_moved(items, index):
-    """orphan 复核：下载源不见了，但 qB 里这颗种子还在、而且它现在的
-    ``content_path`` 也还在 → 是 **qB 自己把文件挪了地方**，不是用户删的。
-
-    真实事故（2026-11-01 02:20）：qB 因容器重建而重启，把一个「曾经 100%、
-    后来又被勾选补集导致进度回退到 62%」的种子，按 ``TempPath`` 规则从
-    ``/data/downloads/tv/日番`` 整体移回 ``/data/temp_dl``。organizer 只看
-    ``downloads`` 这一侧，2 秒后就判 orphan（「用户删了下载目录」），
-    ``sync_deletions`` 随即 ``delete_hashes(delete_files=True)`` ——
-    qB 删的是 **content_path 当前指向的新位置**，于是刚移过去的 61GiB
-    和库里的 48 个硬链接一起被清掉。种子重下 68 集要几十小时。
-
-    ★ 所以 orphan 一律不能「只凭 downloads 目录不存在」就下结论：
-    必须回 qB 问一句「这颗种子现在的文件在哪、还在不在」。在就别动。
-    """
-    keep = []
-    skipped = 0
-    for src, kind in items:
-        if kind != "orphan":
-            keep.append((src, kind))
-            continue
-        rec = organizer.get_entry(src) or {}
-        h = str(rec.get("hash")
-                or index.get(os.path.basename(src)) or index.get(src) or "").lower()
-        if not h:
-            keep.append((src, kind))
-            continue
-        try:
-            rows = json.loads(
-                QB_CLIENT.call(f"/api/v2/torrents/info?hashes={h}") or "[]")
-        except Exception:  # noqa: BLE001
-            keep.append((src, kind))     # qB 本轮刚确认可达，查失败只是偶发
-            continue
-        # ★ 「查不到」不等于「已删」：反代回空体、hash 过期但种子还在、查询参数
-        #   拼错，都会让这里拿到 []。而本轮的 torrent_index() 刚成功，快照里
-        #   就有全部现存 hash —— 快照里有、按 hash 却查不到 = 查询本身有问题，
-        #   必须按「不确定」处理，不能放行删除（放行就会重演 2026-11-01）。
-        if not rows and h in {str(v).lower() for v in index.values()}:
-            keep.append((src, kind))
-            continue
-        alive = any(isinstance(t, dict) and t.get("content_path")
-                    and os.path.exists(t["content_path"]) for t in rows)
-        if alive:
-            skipped += 1
-            continue
-        keep.append((src, kind))
-    if skipped:
-        now = time.time()
-        if now - _qb_moved_log["ts"] >= 300:      # 下载中每 2 秒一轮，别刷屏
-            _qb_moved_log["ts"] = now
-            print(f"[find-helper] 外部删除同步：{skipped} 项是 qB 在挪位置"
-                  f"（TempPath），不是用户删除，已跳过，不删种子也不删文件")
-    return keep
 
 
 def _split_purge_hashes(hashes, srcs):

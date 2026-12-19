@@ -58,7 +58,7 @@ flowchart LR
 
 ### 模式 A：新手全家桶（从 0 一键拉起全套服务）
 
-适合刚准备搭建家庭影院、还没有安装 qBittorrent 和 Jellyfin 的用户。包含：`Cinema Hub (finder) + Streamer + qBittorrent + Jellyfin`（4 容器，轻量化无 Prowlarr / FlareSolverr 负担）。
+适合刚准备搭建家庭影院的用户。默认仅包含 3 个核心容器：`Cinema Hub (finder) + Jellyfin + Streamer`（开箱即用，首次打开网页向导支持自动检测宿主机/NAS 的 qBittorrent 端口；如需在 Docker 中运行 qB，可叠加 `compose/docker-compose.qb.yml`）。
 
 #### 第 1 步：拉起容器
 

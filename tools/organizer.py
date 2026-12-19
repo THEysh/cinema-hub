@@ -188,15 +188,6 @@ def disk_by_id(disk_id):
     return None
 
 
-def disk_of_root(root):
-    """按容器内根路径取盘信息（精确匹配），找不到返回 None。"""
-    r = (root or "").rstrip("/")
-    for d in DISKS:
-        if d["root"].rstrip("/") == r:
-            return d
-    return None
-
-
 def path_disk_strict(path):
     """容器内绝对路径 → 它属于哪块盘；**不属于任何配置盘根时返回 None**。
 
@@ -1043,12 +1034,6 @@ def _cjk_en_split(s):
     return (head_clean if len(head_clean) >= 2 else head), tail
 
 
-def _cjk_head(s):
-    """兼容旧调用：从「中文标题 + 英文全名」里截出中文部分。"""
-    head, _tail = _cjk_en_split(s)
-    return head
-
-
 def _show_name(title, span):
     if not span:
         return ""
@@ -1848,10 +1833,6 @@ def state_unsafe():
     return bool(_STATE_UNSAFE.get("unsafe"))
 
 
-def clear_state_unsafe():
-    """人工确认盘已修好后调用（只清标志，不动数据）。"""
-    _STATE_UNSAFE.update({"unsafe": False, "error": "", "at": 0.0})
-    return True
 SAVE_FAIL_WINDOW = 120.0     # 多久之内算「现在还在出问题」
 
 
@@ -2387,10 +2368,6 @@ def _load_user_cats():
               flush=True)
 
 
-def user_cats_unsafe():
-    return bool(_USER_CATS_UNSAFE.get("unsafe"))
-
-
 def _save_user_cats():
     if _USER_CATS_UNSAFE.get("unsafe"):
         # 空表落盘 = 把用户建的分类全删掉，且它们在磁盘上明明还躺着。
@@ -2409,11 +2386,6 @@ def is_user_cat(cat):
         return False
     t = _zs_clean(c)
     return any(_zs_clean(k) == t for k in _USER_CATS)
-
-
-def is_qb_cat(cat):
-    """这条分类是不是从 qB 分类表自动并进来的（不是用户在 finder 里手建的）。"""
-    return ((_USER_CATS.get((cat or "").strip("/")) or {}).get("from") == "qb")
 
 
 # ---------------------------------------------------------------- qB 分类表
@@ -2528,11 +2500,6 @@ def _exists_soft(path):
         return bool(os.path.exists(path))
     except OSError:
         return None
-
-
-def _lib_blind():
-    """媒体库现在是不是「读不全」（最近 3 分钟内有目录读不动）。"""
-    return bool(_LIB_BAD_ONCE[1] and time.time() - _LIB_BAD_ONCE[1] < 180)
 
 
 def _exists_safe(path, paths=None):
@@ -6142,25 +6109,6 @@ def _store_entry(key, rec, base_ts=None):
         return rec
 
 
-def ingest_now(path, cat, infer_kind=False):
-    """立即入库**并落台账**，返回记录（失败 None）。
-
-    ★ `organize_entry()` 只负责算（硬链接 + 拼记录），**不写 `_state`** ——
-      主循环里是 `scan_once()` 负责落盘。任何人手工调它（「重试入库」
-      「移入下载区」这类按钮）都必须自己 `_state["organized"][path] = rec`，
-      否则界面上回「入库成功」、台账里没有这条，下一轮扫描又当成新的重来。
-      以前这两个按钮就漏了这一步，统一走这里。
-    """
-    # 位置传参（不传关键字）：测试里替换 `organize_entry` 的替身多半写成
-    # `def fake(path, cat)`，关键字参数会让它们直接 TypeError。
-    base = _state["organized"].get(path)
-    base_ts = base.get("ts") if isinstance(base, dict) else None
-    rec = organize_entry(path, cat, True) if infer_kind else organize_entry(path, cat)
-    if isinstance(rec, dict) and rec.get("ok"):
-        _store_entry(path, rec, base_ts)
-    return rec
-
-
 def _organize_entry_impl(path, cat, infer_kind=False):
     """把一个下载条目搬进 media/<cat>/。
 
@@ -8206,19 +8154,6 @@ def snapshot(limit=500, slim=True):
             "shown": len(recent), "records": len(rows), "limit": limit}
 
 
-def organized_names():
-    """返回已入库条目的 src 名集合，供 jobs 接口判断下载任务是否已入库。"""
-    return {r.get("src") for r in _org_recs()}
-
-
-def organized_hashes():
-    """已入库条目的种子 hash 集合，/api/jobs 按 hash 过滤用。
-
-    比名字比对可靠：种子在 qB 里被改名/移动后，名字对不上但 hash 永远对得上。
-    """
-    return {r.get("hash") for r in _org_recs() if r.get("hash")}
-
-
 # ------------------------------------------------------ 对账「就这样」忽略名单
 # 用户在「三边对账」里对一个种子点过「就这样」之后，就不该每天再拿它来烦人。
 # 只按**种子 hash** 记。条目带一个到期时间 `until`（0 = 永久）：
@@ -8274,33 +8209,7 @@ def _ign_live(v, now=None):
     return until <= 0 or until > (now if now is not None else time.time())
 
 
-def recon_ignored():
-    """{hash: {ts, name, until}} —— 用户点过「就这样」且还没到期的种子。"""
-    now = time.time()
-    return {k: v for k, v in _recon_ign_load().items() if _ign_live(v, now)}
-
-
 IGNORE_DEFAULT_DAYS = 30
-
-
-def recon_ignore_add(hash_, name="", days=IGNORE_DEFAULT_DAYS):
-    """记一条忽略。days=0 表示永久，其余按天算到期时间。"""
-    h = (hash_ or "").strip().lower()
-    if len(h) != 40:
-        return False
-    try:
-        d = float(days or 0)
-    except (TypeError, ValueError):
-        d = IGNORE_DEFAULT_DAYS
-    now = time.time()
-    until = now + d * 86400.0 if d > 0 else 0.0
-    with _IGN_LOCK:
-        _recon_ign_load()[h] = {"ts": now, "name": str(name or ""),
-                                "until": until}
-        if _recon_ign_save():
-            return True
-        _recon_ign_load().pop(h, None)   # 写不进去就把内存也退回去，别两边不一致
-        return False
 
 
 def recon_ignore_drop(hash_):
@@ -8313,15 +8222,6 @@ def recon_ignore_drop(hash_):
             return True
         _recon_ign_load()[h] = old
         return False
-
-
-def organized_count():
-    """记录总条数（不含「有没有种子 hash」这个条件）。
-
-    汇总条要给用户看「记录 N 条」，那是入库台账的总数；`organized_hash_map()`
-    只数「带种子的记录」，用它会把 56 条显示成 15 条。
-    """
-    return len(_org_items())
 
 
 def organized_hash_map():
@@ -8590,23 +8490,6 @@ def _media_targets(rec):
     return t
 
 
-def _src_alive(path):
-    """下载源是否还在（目录里至少要有一个真实文件，空目录也算没了）。"""
-    if not path:
-        return False
-    try:
-        if os.path.isfile(path):
-            return not _is_junk(path)
-        if os.path.isdir(path):
-            for e in os.scandir(path):
-                if not _is_junk(e.name):
-                    return True
-            return False
-    except OSError:
-        return True         # 读不了就当还在，宁可不动手
-    return False
-
-
 # ---------------------------------------------------------------- 外部删除同步
 # 用户可能在三个地方删东西，三处状态必须一致：
 #   ① 找片助手「入库记录」    → /api/delete 主动删（一次清三处，立即生效）
@@ -8761,21 +8644,6 @@ def bye_find(name="", hash_="", path=""):
     return hit
 
 
-def bye_targets():
-    """账本里出现过的库内路径：(文件路径集合, 所在目录集合)。给「找漏」标「可接回」。"""
-    files, dirs = set(), set()
-    for row in bye_rows():
-        for f in ((row.get("rec") or {}).get("files") or []):
-            to = str(f.get("to") or "")
-            if not to:
-                continue
-            files.add(os.path.normpath(to))
-            d = os.path.dirname(os.path.normpath(to))
-            if d:
-                dirs.add(d)
-    return files, dirs
-
-
 def adopt_record(path):
     """把「盘上有、台账里没有」的文件/目录，按已删记录账本接回台账。
 
@@ -8881,20 +8749,6 @@ def _guard_warn(msg):
         return
     _purge_guard_log["at"] = now
     print(f"[organizer] {msg}")
-
-
-def purge_entries(srcs):
-    """把已消失条目的记录从 organized 里移除（文件已不在，只清理状态）。"""
-    removed = []
-    with _lock:
-        for path, rec in list(_state["organized"].items()):
-            if isinstance(rec, dict) and rec.get("src") in srcs:
-                bye_save(rec, key=path, reason="purge")
-                _state["organized"].pop(path, None)
-                removed.append(rec.get("src"))
-    if removed:
-        _save_state()
-    return removed
 
 
 # 媒体库 inode 索引（B40）：把「哪些库内路径是同一份数据（硬链接兄弟）」查一次缓存起来。
@@ -9446,39 +9300,6 @@ def _rec_prefix(files):
         return ""
 
 
-def _lib_prefix(files, disk_rels):
-    """推断「库里这一包的根」，返回 (prefix, ratio)。
-
-    做法：拿下载区的**相对路径**去对每个库文件的结尾。
-      · 成人合集包（库里照抄下载区结构）：`.../Pack/甲/a.mp4` 的结尾 `甲/a.mp4`
-        正好是磁盘相对路径 → prefix = `.../Pack`；
-      · 剧集（入库时改过名）：`某剧 S01E01.mkv` 对不上 `ShowPack.S01E01.mkv`
-        → 一个都对不上，ratio≈0；
-      · 电影：`.../疯狂动物城2 (2025)/Samples/Sample1.mkv` → prefix 是片名目录。
-    ratio 是「能对上的库文件占比」，只有接近 1 才说明整包镜像、可以按相对路径
-    推断库里应该在哪 —— 否则一律不推断（改名入库的剧集就是这么被挡掉的）。
-    """
-    tos = [str(f.get("to") or "") for f in files if f.get("to")]
-    if not tos or not disk_rels:
-        return "", 0.0
-    counts = {}
-    for to in tos:
-        p = _norm_sep(to)
-        lead = "/" if p.startswith("/") else ""
-        seg = [x for x in p.split("/") if x]
-        pref = None
-        for i in range(len(seg)):       # i 越小 = 匹配的后缀越长
-            if "/".join(seg[i:]) in disk_rels:
-                pref = lead + "/".join(seg[:i])     # ★ 别丢掉开头的 "/"
-                break
-        if pref is not None:
-            counts[pref] = counts.get(pref, 0) + 1
-    if not counts:
-        return "", 0.0
-    best, n = max(counts.items(), key=lambda kv: kv[1])
-    return best, n / len(tos)
-
-
 # ---- 回收站：手选清理的正确默认是「先移走、过几天再真删」 --------------------
 # 为什么不是直接删：勾选界面解决的是「勾错」，解决不了「勾对了却后悔」。
 # 同卷 rename 是秒级的、不额外占空间，代价只是空间晚几天释放。
@@ -9604,21 +9425,6 @@ def _trash_manifest_read(batch_dir):
     return out
 
 
-def _trash_manifest_write(root, batch, rows):
-    """（保留但不再被回收链路调用）一次性写 `manifest.json`，只用于手工修复老批次。"""
-    if not rows:
-        return ""
-    p = os.path.join(root, batch, "manifest.json")
-    try:
-        with open(p, "w", encoding="utf-8") as fh:
-            json.dump({"batch": batch, "at": time.time(),
-                       "items": rows}, fh, ensure_ascii=False, indent=1,
-                      default=str)
-        return p
-    except OSError:
-        return ""
-
-
 def _trash_prune_restored(batch_dir, restored):
     """把「已经还原成功」的行从批次清单里摘掉；一条不剩就整批删掉。
 
@@ -9694,35 +9500,6 @@ def _gap_ign_save():
         return True
     except OSError as exc:
         print(f"[organizer] 找漏忽略名单写不进去（{exc}）")
-        return False
-
-
-def gap_ignored():
-    """「找漏」里点过「忽略」的路径 → {路径: {ts, why}}。"""
-    return dict(_gap_ign_load())
-
-
-def gap_ignore_add(path, why=""):
-    p = os.path.normpath(str(path or ""))
-    if not p:
-        return False
-    with _IGN_LOCK:
-        _gap_ign_load()[p] = {"ts": time.time(), "why": str(why or "")[:200]}
-        if _gap_ign_save():
-            return True
-        _gap_ign_load().pop(p, None)
-        return False
-
-
-def gap_ignore_drop(path):
-    p = os.path.normpath(str(path or ""))
-    with _IGN_LOCK:
-        old = _gap_ign_load().pop(p, None)
-        if old is None:
-            return False
-        if _gap_ign_save():
-            return True
-        _gap_ign_load()[p] = old
         return False
 
 
@@ -10133,25 +9910,6 @@ _DEL_LOCK = threading.Lock()
 
 def _del_key(path):
     return os.path.normcase(os.path.normpath(str(path or "")))
-
-
-def _claim_del(path):
-    k = _del_key(path)
-    if not k:
-        return False
-    with _DEL_LOCK:
-        if k in _DEL_INFLIGHT:
-            return False
-        _DEL_INFLIGHT.add(k)
-        return True
-
-
-def _release_del(path):
-    k = _del_key(path)
-    if not k:
-        return
-    with _DEL_LOCK:
-        _DEL_INFLIGHT.discard(k)
 
 
 # ---------------------------------------------------------------- 单集摘除

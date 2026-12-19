@@ -1325,6 +1325,8 @@ export const api = {
   }) => apiPost<RuntimeSettingsResp>('/api/settings', payload),
   testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam', config?: Record<string, string>) =>
     apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
+  detectQb: (hint_url?: string) =>
+    apiPost<DetectQbResp>('/api/settings/detect-qb', hint_url ? { hint_url } : {}),
   browseFs: (path = '') =>
     apiFetch<FsBrowseResp>(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   systemVersion: (check = false) =>
@@ -1373,6 +1375,19 @@ export interface SystemUpdateResp {
   already_running?: boolean
   update_cmd?: string
   job?: SystemUpdateJob
+  error?: string
+}
+
+export interface DetectQbResp {
+  ok: boolean
+  found: Array<{
+    url: string
+    version?: string
+    needs_auth?: boolean
+    latency_ms?: number
+  }>
+  scanned: number
+  elapsed_ms: number
   error?: string
 }
 

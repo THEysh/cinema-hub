@@ -36,7 +36,7 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("finder_user", "FINDER_USER", "", False, "str"),
     ("finder_pass", "FINDER_PASS", "", True, "str"),
     # 2. qBittorrent
-    ("qb_url", "QB_URL", "http://qbittorrent:8080", False, "url"),
+    ("qb_url", "QB_URL", "http://host.docker.internal:8080", False, "url"),
     ("qb_user", "QB_USER", "admin", False, "str"),
     ("qb_pass", "QB_PASS", "", True, "str"),
     ("qb_public_url", "QB_PUBLIC_URL", "", False, "url"),
@@ -836,6 +836,122 @@ def test_connection(
         return {"ok": False, "target": t, "error": str(exc), "latency_ms": int((time.time() - t0) * 1000)}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "target": t, "error": _friendly_net_err(exc), "latency_ms": int((time.time() - t0) * 1000)}
+
+
+# ---------------------------------------------------------------- qBittorrent 自动检测
+_COMMON_QB_PORTS: Tuple[int, ...] = (8080, 8081, 8085, 8090, 8999, 6363, 9090, 9091, 39990, 8888, 18080)
+
+
+def _fingerprint_qb(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+    """探测单个 URL 是否为 qBittorrent WebUI（严格指纹校验，避免误认其他 Web 服务）。"""
+    t0 = time.time()
+    op = _http_opener()
+    ver_url = url.rstrip("/") + "/api/v2/app/version"
+    try:
+        req = urllib.request.Request(ver_url, headers={"User-Agent": "CinemaHub/2.2"})
+        with op.open(req, timeout=timeout) as resp:
+            body = resp.read(128).decode("utf-8", "replace").strip()
+            if resp.status == 200 and re.match(r"^v?\d+\.\d+", body):
+                return {
+                    "url": url.rstrip("/"),
+                    "version": body,
+                    "needs_auth": False,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                }
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            # qBittorrent WebUI 未登录访问 /api/v2/app/version 固定回 403 Forbidden；
+            # 再拉首页确认包含 qBittorrent 指纹，杜绝把其他 403 服务误判成 qB。
+            try:
+                req_root = urllib.request.Request(url.rstrip("/") + "/", headers={"User-Agent": "CinemaHub/2.2"})
+                with op.open(req_root, timeout=timeout) as r2:
+                    html = r2.read(8192).decode("utf-8", "replace").lower()
+                    if "qbittorrent" in html:
+                        return {
+                            "url": url.rstrip("/"),
+                            "version": "",
+                            "needs_auth": True,
+                            "latency_ms": int((time.time() - t0) * 1000),
+                        }
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def detect_qb_services(
+    hint_url: str = "",
+    extra_ports: Optional[List[int]] = None,
+    override_state_dir: Optional[str] = None,
+    timeout: float = 1.5,
+) -> Dict[str, Any]:
+    """并发扫描常见宿主机/容器地址与端口，自动发现正在运行的 qBittorrent WebUI。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    t0 = time.time()
+    hosts: List[str] = []
+    ports: List[int] = []
+
+    def add_host(h: str) -> None:
+        hh = (h or "").strip()
+        if hh and hh not in hosts:
+            hosts.append(hh)
+
+    def add_port(p: Any) -> None:
+        try:
+            pi = int(p)
+        except (TypeError, ValueError):
+            return
+        if 1 <= pi <= 65535 and pi not in ports:
+            ports.append(pi)
+
+    # 1. 优先加入当前已填 / 已保存 URL 中的主机与端口
+    for raw_u in (hint_url, effective_values(override_state_dir)[0].get("qb_url", "")):
+        if raw_u:
+            try:
+                pu = urllib.parse.urlparse(raw_u)
+                if pu.hostname and not (_in_docker() and _is_loopback_url(raw_u)):
+                    add_host(pu.hostname)
+                if pu.port:
+                    add_port(pu.port)
+            except ValueError:
+                pass
+
+    # 2. 按运行环境补充候选主机
+    if _in_docker():
+        add_host("host.docker.internal")
+        add_host("qbittorrent")
+    else:
+        add_host("127.0.0.1")
+
+    # 3. 环境变量端口 + 用户额外端口 + 常见端口
+    for env_k in ("QB_WEBUI_PORT", "HOST_PORT_QB"):
+        add_port(os.environ.get(env_k))
+    for ep in (extra_ports or []):
+        add_port(ep)
+    for cp in _COMMON_QB_PORTS:
+        add_port(cp)
+
+    candidates = [f"http://{h}:{p}" for h in hosts for p in ports]
+    found: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(16, max(4, len(candidates)))) as pool:
+        futs = {pool.submit(_fingerprint_qb, u, timeout): u for u in candidates}
+        for fut in as_completed(futs):
+            try:
+                hit = fut.result()
+                if hit:
+                    found.append(hit)
+            except Exception:  # noqa: BLE001
+                pass
+
+    found.sort(key=lambda x: (x.get("latency_ms", 9999), x.get("url", "")))
+    return {
+        "ok": True,
+        "found": found,
+        "scanned": len(candidates),
+        "elapsed_ms": int((time.time() - t0) * 1000),
+    }
 
 
 # ---------------------------------------------------------------- 安全目录浏览

@@ -1,16 +1,18 @@
-# 找片助手 + qBittorrent + Jellyfin + streamer（4 容器）
+# 找片助手（finder）+ Jellyfin + 边下边播（streamer）（3 容器，开箱即用）
 #
-# 链路：找片助手搜索（PT 站点直连，内置 M-Team） → 推送到 qBittorrent → 下载完成 → 找片助手内置入库器
-#       识别重命名 + 硬链接进媒体库 → 通知 Jellyfin 刷新 → 播放
+# 链路：找片助手搜索（PT 站点直连，内置 M-Team） → 推送到 qBittorrent（宿主机/NAS 自建或叠加 compose/docker-compose.qb.yml）
+#       → 下载完成 → 找片助手内置入库器识别重命名 + 硬链接进媒体库 → 通知 Jellyfin 刷新 → 播放
 #
 # ★★ 本文件不含任何「机器相关」的字面量（路径 / 端口 / 凭据 / 服务地址全部来自
-#     项目根目录的 .env）。换一台机器 = 只改 .env，本文件一个字都不用动。
+#     项目根目录的 .env 或 Web 首次开机向导）。换一台机器 = 只改 .env 或网页向导。
 #
 # 可选叠加层（位于 compose/ 目录）：用 .env 的 COMPOSE_FILE 叠加，不需要就不写。
-#   基础（本文件）                      4 容器，单块数据盘，纯 CPU 软转
+#   基础（本文件）                      3 容器（finder + jellyfin + streamer），直接使用 GitHub 预构建镜像
+#   compose/docker-compose.qb.yml      在 Docker 中运行内置 qBittorrent（未在宿主机安装 qB 时启用）
 #   compose/docker-compose.gpu.yml     Jellyfin 走 NVIDIA NVENC 硬转（没 N 卡千万别开）
-#   compose/docker-compose.proxy.yml   qB 直连 + 外网字幕/刮削按需走宿主机代理
+#   compose/docker-compose.proxy.yml   外网字幕/刮削按需走宿主机代理
 #   compose/docker-compose.updater.yml 挂载 docker.sock 开启 finder 容器 Web 一键更新
+#   compose/docker-compose.dev.yml     本地开发热挂载模式（./tools:/app:ro + 本地 build）
 #   例：COMPOSE_FILE=docker-compose.yml;compose/docker-compose.gpu.yml;compose/docker-compose.proxy.yml
 #       （Windows 用分号 ; 分隔，Linux/macOS 主机用冒号 :）
 #
@@ -102,72 +104,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  qbittorrent:
-    image: ghcr.io/linuxserver/qbittorrent:latest
-    container_name: qbittorrent
-    ports:
-      # ★ 显式绑 0.0.0.0（只 IPv4）：qB 现在挂了 IPv6 网络，Docker 默认会把
-      #   所有发布端口**同时绑到 [::]**。WebUI 是弱密码（adminadmin），一旦光猫
-      #   IPv6 入站被放行，就会整个暴露到公网。BT 端口要 IPv6，WebUI 不要。
-      - "${BIND_LAN:-0.0.0.0}:${QB_WEBUI_PORT:-8080}:8080"  # WebUI（仅内网 IPv4；宿主机端口随机）
-      # ★ BT 监听端口**不随机**（QB_TORRENT_PORT，默认 45678）：必须与 qB 设置
-      #   里的监听端口、Windows 防火墙规则（mpj-qb-peer-45678）一致，且 tracker
-      #   侧已记录该端口，随机化 = 对外不可达 + 掉速。
-      - "${BIND_BT:-0.0.0.0}:${QB_TORRENT_PORT:-45678}:45678"      # BT TCP（避开 ISP 对 6881-6889 的
-                            # QoS 限速；必须与 qBittorrent 设置里的监听端口一致）
-                            # ★ 不写前缀 = 双栈发布，IPv4 与 IPv6 peer 都能连进来
-      - "${BIND_BT:-0.0.0.0}:${QB_TORRENT_PORT:-45678}:45678/udp"  # BT UDP（DHT / uTP 必需，缺了会导致
-                            # 起步发现 peer 极慢。注意 55606 的 UDP 落在 Windows
-                            # 保留段 55593-55692，无法绑定，故改用 45678）
-    volumes:
-      - ./qbittorrent/config:/config
-      # 整盘根挂成 /data（长语法，宿主侧来自 .env）。硬链接要求 downloads 与
-      # media 同卷，所以挂整块盘的根，不是只挂 downloads。
-      - type: bind
-        source: ${D1_ROOT:-./data}
-        target: /data
-    environment:
-      - PUID=${PUID:-0}
-      - PGID=${PGID:-0}
-      - UMASK=${UMASK:-000}
-      - TZ=${TZ:-Asia/Shanghai}
-      - WEBUI_PORT=8080
-    # ★ 馒头 tracker 的边缘 IP 钉 hosts 已经挪到可选层 docker-compose.mteam.yml。
-    #   原因：那 3 个 Cloudflare IP 在**本线路**被墙（TCP 443 全超时，私有种子没
-    #   DHT，announce 失败 = 恒 0 速），但换个网络/机房就未必被墙，钉死反而会让
-    #   新机器莫名其妙「馒头 0 速」。所以默认不钉，需要时在 .env 里把
-    #   docker-compose.mteam.yml 加进 COMPOSE_FILE 即可（IP 也在 .env 里改）。
-    restart: unless-stopped
-    # ★ 单个容器必须有上限：.wslconfig 的 10GB 只管 WSL 整体，
-    #   容器内存泄漏照样能把 vmmem 顶到上限、整机卡死（2026-11-06 事故）。
-    mem_limit: 2g
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    # ★ IPv6 双栈：部分宽带 IPv4 处于双层 CGNAT，端口映射不可用，但 IPv6
-    #   通常为公网直通。
-    #   接入下面这个带 IPv6 的附加网络后，libtorrent 会同时在 [::]:45678 监听，
-    #   能主动连 IPv6 peer —— m-team 大量用户是 IPv6，等于把 peer 池扩大一倍。
-    #   ⚠️ 只解决「我们连出去」；「别人连进来」仍受光猫 IPv6 防火墙限制
-    #      （未放行时入站不通，做种分享率仍受限，但下载与主动上传都正常）。
-    #   ⚠️ 容器内拿到的是 ULA 私网地址（fd00:1:2::x），出站由 Docker NAT66 转成
-    #      公网 IPv6，tracker announce 时看到的就是公网地址（已实测验证）。
-    networks:
-      - default
-      - qb-v6
-    # ★ 治本项：默认 docker stop 只等 10 秒就 SIGKILL。qB 重启时要给每个种发
-    #   announce event=stopped，几十个种根本发不完就被杀掉 → tracker 侧残留旧
-    #   peer_id 会话。馒头（NexusPHP）随后会对新会话回「You already are
-    #   downloading the same torrent」并拒绝下发 peer，种子速度恒 0、进度卡死
-    #   （用户看到的就是「下载中途停止」）。给足时间让它优雅退出。
-    #   finder 里还有 tracker_heal 兜底（见 tools/tracker_heal.py）。
-    stop_grace_period: 60s
-
   # 找片助手：PT 站点直连搜索（内置 M-Team，可扩展其他 PT 站）+ 一键下载 + 自动整理入库
   finder:
-    build: ./tools         # 自带 tortitle + ffmpeg 依赖（见 tools/Dockerfile）
     image: ${FINDER_IMAGE:-ghcr.io/theysh/cinema-hub}:${FINDER_VERSION:-latest}
     container_name: finder
     ports:
@@ -176,7 +114,6 @@ services:
       #   监听端口，于是容器里监听 44881、外面映射 8899，页面直接打不开。
       - "${BIND_PUBLIC:-0.0.0.0}:${FINDER_PORT:-8899}:8899"  # http://localhost:<FINDER_PORT>
     volumes:
-      - ./tools:/app:ro
       # 状态目录（SQLite / organized.json / seedbank / SMART 巡检）放在宿主机内置 NVMe（./state），
       # 彻底脱离 USB 外接盘 9P 挂载，大幅提速并杜绝 USB 掉盘导致状态库损坏。
       - ./state:/state
@@ -211,9 +148,9 @@ services:
       # ★ 容器之间一律走「服务名 + 容器内端口」，永不使用宿主机端口。
       #   想接**外部**服务（比如 qB 装在 NAS、Jellyfin 装在另一台机器）就改
       #   .env 的 QB_URL / JELLYFIN_URL，本文件不用动。
-      - QB_URL=${QB_URL:-http://qbittorrent:8080}
-      - QB_USER=${QB_USER}
-      - QB_PASS=${QB_PASS}
+      - QB_URL=${QB_URL:-http://host.docker.internal:8080}
+      - QB_USER=${QB_USER:-admin}
+      - QB_PASS=${QB_PASS:-}
       - QB_PATH_MAP=${QB_PATH_MAP:-}
       # 页面上「Jellyfin / qBittorrent / 边下边播」三个外链按钮的**宿主机**端口。
       # ★ 只影响浏览器跳转（由 /api/portal 下发给前端），与容器间调用无关 ——
@@ -421,8 +358,6 @@ services:
       # .env 里设 TMDB_PROXY=http://host.docker.internal:10808，两者互斥（代理优先）。
       - "TMDB_PROXY=${TMDB_PROXY:-}"
       - TZ=${TZ:-Asia/Shanghai}
-    depends_on:
-      - qbittorrent
     restart: unless-stopped
     # ★ 单个容器必须有上限：.wslconfig 的 10GB 只管 WSL 整体，
     #   容器内存泄漏照样能把 vmmem 顶到上限、整机卡死（2026-11-06 事故）。
@@ -450,18 +385,12 @@ services:
   # 只读挂载，只读不写：坏了最多播不了，不会影响下载 / 做种 / 入库。
   # 路径必须与 qB 逐字节一致（/data、/data/d2），否则 qB 报的 save_path 对不上。
   streamer:
-    # ffmpeg 固化进镜像（tools/Dockerfile.streamer）。别再手动 apk add：
-    # 那是容器可写层，`docker compose up -d` 重建就丢，症状是页面能开、一播 500。
-    build:
-      context: ./tools
-      dockerfile: Dockerfile.streamer
-    image: moviepilot-streamer:latest
+    image: ${STREAMER_IMAGE:-ghcr.io/theysh/cinema-hub-streamer}:${FINDER_VERSION:-latest}
     container_name: streamer
     ports:
       # 容器内 PORT=8900 不变（脚本自访问兜底用）；宿主侧默认只听回环
       - "${BIND_STREAM:-127.0.0.1}:${STREAMER_PORT:-8900}:8900"
     volumes:
-      - ./tools:/app:ro
       # 宿主侧来自 .env；只读挂载，写不进去（坏了最多播不了，不影响下载/入库）
       - type: bind
         source: ${D1_ROOT:-./data}
@@ -478,9 +407,9 @@ services:
     command: ["python3", "-u", "streamer.py"]
     environment:
       - STATE_DIR=/state
-      - QB_URL=${QB_URL:-http://qbittorrent:8080}
-      - QB_USER=${QB_USER}
-      - QB_PASS=${QB_PASS}
+      - QB_URL=${QB_URL:-http://host.docker.internal:8080}
+      - QB_USER=${QB_USER:-admin}
+      - QB_PASS=${QB_PASS:-}
       - QB_PATH_MAP=${QB_PATH_MAP:-}
       - PORT=8900
       # 等一个还没下载的分片最多等多久（秒）。超时就断开，播放器会自己重试。
@@ -519,8 +448,6 @@ services:
       # 排查「播放器到底在请求哪一段」时置 1，会把每个 Range 请求打进日志。平时保持 0。
       - RANGE_LOG=${RANGE_LOG:-0}
       - TZ=${TZ:-Asia/Shanghai}
-    depends_on:
-      - qbittorrent
     restart: unless-stopped
     # ★ 单个容器必须有上限：.wslconfig 的 10GB 只管 WSL 整体，
     #   容器内存泄漏照样能把 vmmem 顶到上限、整机卡死（2026-11-06 事故）。
@@ -534,17 +461,3 @@ services:
 volumes:
   # 字幕抽取结果（WebVTT），跨容器重建保留
   streamer-subs:
-
-networks:
-  # qB 专用的 IPv6 附加网络（2026-11-07）。
-  #   为什么用 ULA（fd00::/8）而不是公网段：容器拿不到你的公网 IPv6 前缀
-  #   （Windows 10 的 WSL2 只有 NAT 模式，非 Win11 的镜像网络），所以只能给
-  #   私网 v6 段，由 Docker 的 ip6tables 做 NAT66 转成宿主公网地址出站。
-  #   192.168 对应 fd00 —— 这是 IPv6 的标准私网段，不与任何公网地址冲突。
-  #   ★ 子网避开 WSL2 自带的 fdc4:f303:9324::/64，否则路由冲突。
-  #   只挂给 qbittorrent，不影响其他容器（默认网络仍是纯 IPv4）。
-  qb-v6:
-    enable_ipv6: true
-    ipam:
-      config:
-        - subnet: fd00:1:2::/64
