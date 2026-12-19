@@ -216,14 +216,28 @@ export function DisksSection() {
             <ShieldAlert className="h-4 w-4" />
             宿主机硬盘健康告警（巡检时间 {smartQ.data?.iso || '—'}）
           </div>
-          <ul className="mt-2 space-y-1">
+          <ul className="mt-2 space-y-1.5">
             {smartAlerts.map((a) => (
-              <li key={a.device_id}>
-                <b>{a.drive || a.name}</b>：
-                {a.temp != null ? ` 温度 ${a.temp}℃` : ''}
-                {a.read_err_unc > 0 ? ` · 不可纠正读错 ${a.read_err_unc}${a.err_delta > 0 ? `（新增 ${a.err_delta}）` : ''}` : ''}
-                {a.health !== 'Healthy' ? ` · 状态 ${a.health}` : ''}
-                {a.level === 'alert' ? ` · 处理：停 Docker 和 qB → chkdsk ${a.drive} /r /x（全盘扫+标坏簇+修文件系统结构，4 小时以上）→ 完成后点「标记已处理」` : ''}
+              <li key={a.device_id} className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <b>{a.drive || a.name}</b>：
+                  {a.temp != null ? ` 温度 ${a.temp}℃` : ''}
+                  {a.read_err_unc > 0 ? ` · 不可纠正读错 ${a.read_err_unc}${a.err_delta > 0 ? `（新增 ${a.err_delta}）` : ''}` : ''}
+                  {a.health !== 'Healthy' ? ` · 状态 ${a.health}` : ''}
+                  {a.level === 'alert' ? ` · 处理：停 Docker 和 qB → chkdsk ${a.drive} /r /x（全盘扫+标坏簇+修文件系统结构，4 小时以上）→ 完成后点右侧「标记已处理」` : ''}
+                </span>
+                {a.level === 'alert' && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={ackMut.isPending}
+                    className="shrink-0 border border-red-400/50 bg-red-500/25 text-red-50 hover:bg-red-500/40"
+                    onClick={() => ackMut.mutate(a.device_id)}
+                  >
+                    <Check className="h-3 w-3" />
+                    标记已处理
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -387,7 +401,14 @@ export function DisksSection() {
                     </Badge>
                   )}
                   {sm && sm.level === 'alert' && (
-                    <Button size="xs" variant="ghost" className="text-red-300" onClick={() => ackMut.mutate(sm.device_id)}>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={ackMut.isPending}
+                      className="border border-red-400/50 bg-red-500/20 text-red-100 hover:bg-red-500/35"
+                      onClick={() => ackMut.mutate(sm.device_id)}
+                    >
+                      <Check className="h-3 w-3" />
                       标记已处理
                     </Button>
                   )}

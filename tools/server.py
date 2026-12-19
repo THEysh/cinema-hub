@@ -16058,6 +16058,11 @@ def _state_backup_loop():
 
 def main():
     install_signal_handlers()
+    # 先加载 Web UI 持久化的运行时配置（优先级高于 .env 默认值），再做自检与启动各后台线程
+    try:
+        settings_store.apply_to_runtime(sys.modules[__name__], organizer, STATE_DIR)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[find-helper] 加载 settings.json 异常（已回落环境变量）：{exc}", flush=True)
     _config_selfcheck()
     # 把 qB 索引注入入库器：入库时才能把种子 hash 记进记录，删除时按 hash 精确删
     organizer.set_torrent_index_provider(QB_CLIENT.torrent_index)
@@ -16119,11 +16124,6 @@ def main():
             time.sleep(interval)
 
     threading.Thread(target=_vault_reconcile_loop, name="vault-reconcile", daemon=True).start()
-    # 先加载 Web UI 持久化的运行时配置（优先级高于 .env 默认值），再启动各后台线程
-    try:
-        settings_store.apply_to_runtime(sys.modules[__name__], organizer, STATE_DIR)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[find-helper] 加载 settings.json 异常（已回落环境变量）：{exc}", flush=True)
 
     # 盘上路径索引：一次 walk 换掉几千次 stat（9p 挂载上一次 3ms，见 disk_paths）
     organizer.set_disk_walker(disk_paths)
