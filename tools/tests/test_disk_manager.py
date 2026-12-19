@@ -108,10 +108,12 @@ class TestDiskManager(unittest.TestCase):
                                      host_roots=self.hosts, state_dir=self.sd)
 
         # Live online disk path change is blocked by default to protect seeding & library
-        with self.assertRaises(ValueError):
-            disk_manager.update_disk(
-                "d1", host_path="M:/lib", running_disks=self.running,
-                host_roots=self.hosts, state_dir=self.sd)
+        from unittest import mock as _mock
+        with _mock.patch.object(disk_manager.os.path, "isdir", return_value=True):
+            with self.assertRaises(ValueError):
+                disk_manager.update_disk(
+                    "d1", host_path="M:/lib", running_disks=self.running,
+                    host_roots=self.hosts, state_dir=self.sd)
 
         # Explicit allow_live_rebind=True allows controlled migration and sets restart flag
         entry2, restart2 = disk_manager.update_disk(
