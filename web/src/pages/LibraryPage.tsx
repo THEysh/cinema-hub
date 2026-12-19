@@ -181,22 +181,59 @@ export function LibraryPage() {
   }, [selectedGroups])
 
   const runBatchAction = async (action: 'delete' | 'reidentify') => {
-    if (batchSummary.srcs.length === 0) {
+    const srcs = [...batchSummary.srcs]
+    if (srcs.length === 0) {
       toast.error('所选条目均为直读盘/手动条目，没有可操作的入库源记录')
       setBatchConfirm(null)
       return
     }
+    // 批量删除改为立即关闭确认框并在后台异步执行，绝不阻塞页面操作
+    if (action === 'delete') {
+      setBatchConfirm(null)
+      setSelectedKeys(new Set())
+      setBatchMode(false)
+      const tid = toast.loading(`正在后台删除 ${srcs.length} 条入库记录…`, {
+        description: '您可以继续浏览，完成后会在右下角卡片提醒',
+      })
+      void (async () => {
+        try {
+          const res = await api.deleteLibraryEntries(srcs)
+          let finalMsg = res.msg
+          let ok = Boolean(res.ok)
+          if (res.async && res.job) {
+            const done = await waitAsyncJob(res.job, (progressText) => {
+              if (progressText) toast.loading(progressText, { id: tid })
+            })
+            ok = done.ok
+            finalMsg = done.msg || done.error
+          }
+          if (ok) {
+            toast.success('后台批量删除完成', {
+              id: tid,
+              description: finalMsg || `已删除 ${srcs.length} 条入库记录`,
+            })
+            qc.invalidateQueries({ queryKey: ['library'] })
+            qc.invalidateQueries({ queryKey: ['subs'] })
+          } else {
+            toast.error('后台批量删除失败', {
+              id: tid,
+              description: finalMsg || '请稍后重试',
+            })
+          }
+        } catch (err) {
+          toast.error('后台批量删除失败', {
+            id: tid,
+            description: err instanceof Error ? err.message : '网络异常',
+          })
+        }
+      })()
+      return
+    }
+
     setBatchBusy(true)
-    const tid = toast.loading(
-      action === 'delete'
-        ? `正在批量删除 ${batchSummary.srcs.length} 条入库记录…`
-        : `正在批量重新识别 ${batchSummary.srcs.length} 条入库记录…`,
-    )
+    const tid = toast.loading(`正在批量重新识别 ${srcs.length} 条入库记录…`)
     try {
-      const res =
-        action === 'delete'
-          ? await api.deleteLibraryEntries(batchSummary.srcs)
-          : await api.reidentifyBatch(batchSummary.srcs)
+      const res = await api.reidentifyBatch(srcs)
       let finalMsg = res.msg
       let ok = Boolean(res.ok)
       if (res.async && res.job) {
@@ -207,10 +244,9 @@ export function LibraryPage() {
         finalMsg = done.msg || done.error
       }
       if (ok) {
-        toast.success(finalMsg || (action === 'delete' ? '批量删除完成' : '批量重新识别完成'), { id: tid })
+        toast.success(finalMsg || '批量重新识别完成', { id: tid })
         setSelectedKeys(new Set())
         setBatchConfirm(null)
-        if (action === 'delete') setBatchMode(false)
         qc.invalidateQueries({ queryKey: ['library'] })
       } else {
         toast.error(finalMsg || '批量操作失败', { id: tid })

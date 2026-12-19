@@ -55,6 +55,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const [syncingQbPath, setSyncingQbPath] = useState(false)
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
+  const [showMteamGuide, setShowMteamGuide] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -78,6 +79,9 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       tmdb_proxy: v.tmdb_proxy || '',
       mteam_api_key: '',
       mteam_base: v.mteam_base || 'api2.m-team.cc',
+      mteam_user: v.mteam_user || '',
+      mteam_pass: '',
+      mteam_totp: '',
       dl_dir: v.dl_dir || '/data/downloads',
       movie_dir: v.movie_dir || '/data/media/movies',
       tv_dir: v.tv_dir || '/data/media/tv',
@@ -608,6 +612,66 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   />
                 </div>
                 {renderTestBadge('mteam')}
+
+                {/* 账号防删号保活（密码 + 动态验证码二级验证 2FA/TOTP） */}
+                <div className="mt-2 rounded-lg border border-white/[0.06] bg-black/20 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] font-medium text-slate-200">账号防删号保活（可选，每日 03:00 自动真登录）</span>
+                      <p className="text-[10px] text-slate-500">
+                        馒头 40 天不登录网页会删号，仅刷 API 不算活跃。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowMteamGuide((v) => !v)}
+                      className="text-[11px] text-sky-400 hover:underline cursor-pointer"
+                    >
+                      {showMteamGuide ? '收起获取教程' : '如何获取 API 密钥与二级验证密钥？'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <Input
+                      value={form.mteam_user || ''}
+                      onChange={(e) => setVal('mteam_user', e.target.value)}
+                      placeholder="馒头登录用户名（非昵称）"
+                    />
+                    <Input
+                      type="password"
+                      value={form.mteam_pass || ''}
+                      onChange={(e) => setVal('mteam_pass', e.target.value)}
+                      placeholder={secrets.mteam_pass?.is_set ? `已保存 (${secrets.mteam_pass.masked})` : '馒头登录密码'}
+                    />
+                  </div>
+                  <Input
+                    type="password"
+                    value={form.mteam_totp || ''}
+                    onChange={(e) => setVal('mteam_totp', e.target.value)}
+                    placeholder={
+                      secrets.mteam_totp?.is_set
+                        ? `二级验证密钥已保存 (${secrets.mteam_totp.masked})，留空不变`
+                        : '动态验证码二级验证密钥（2FA Base32 密钥，非 6 位临时数字）'
+                    }
+                  />
+                  {showMteamGuide && (
+                    <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-2.5 text-[11px] leading-relaxed text-slate-300 space-y-2">
+                      <div>
+                        <div className="font-semibold text-sky-300">一、获取 M-Team API 令牌（x-api-key）</div>
+                        <ol className="mt-0.5 list-decimal pl-4 space-y-0.5 text-slate-300/90">
+                          <li>登录 M-Team 网页 → 右上角头像进入 <strong className="text-white">控制台</strong>；</li>
+                          <li>左侧菜单进入 <strong className="text-white">實驗室（实验室）→ 存取令牌</strong>，生成并复制密钥填入上方。</li>
+                        </ol>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-sky-300">二、开启「密碼 + 動態驗證碼二級驗證」并获取 TOTP 密钥</div>
+                        <ol className="mt-0.5 list-decimal pl-4 space-y-0.5 text-slate-300/90">
+                          <li>进入 <strong className="text-white">控制台 → 安全設定</strong>，开启 <strong className="text-white">「啟用密碼+動態驗證碼二級驗證」</strong>；</li>
+                          <li>先用手机验证器扫码并输入 6 位码完成启用，同时把页面显示的 <strong className="text-white">Base32 字母数字密钥</strong>（不是 6 位临时数字）粘贴到上方即可。</li>
+                        </ol>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

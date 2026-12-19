@@ -72,21 +72,53 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
     staleTime: 300_000,
   })
 
-  const delMut = useMutation({
-    mutationFn: (src: string) => api.deleteLibraryEntry(src),
-    onSuccess: (res) => {
-      if (res.ok === false) return toast.error(res.error || '删除失败')
-      toast.success(res.msg || '已删除入库项')
-      qc.invalidateQueries({ queryKey: ['library'] })
-      qc.invalidateQueries({ queryKey: ['subs'] })
-      qc.invalidateQueries({ queryKey: ['sub-status'] })
-      qc.invalidateQueries({ queryKey: ['sub-local'] })
-      if ((group?.items?.length || 0) <= 1) {
-        onClose()
-      }
-    },
-    onError: (err: Error) => toast.error(err.message || '删除失败'),
-  })
+  const [deletingSrcs, setDeletingSrcs] = useState<Record<string, boolean>>({})
+
+  const startBackgroundDelete = (src: string) => {
+    const label = group?.title || src
+    const isLast = (group?.items?.length || 0) <= 1
+    setDeletingSrcs((prev) => ({ ...prev, [src]: true }))
+    // 立即关闭确认框（若只剩一条入库项，同时关闭详情弹窗），绝不阻塞用户继续浏览
+    setDelSrcTarget(null)
+    if (isLast) {
+      onClose()
+    }
+    const tid = toast.loading(`正在后台删除「${label}」…`, {
+      description: '您可以继续浏览片库，完成后会在右下角提醒',
+    })
+    void api
+      .deleteLibraryEntry(src)
+      .then((res) => {
+        if (res.ok === false) {
+          toast.error(`删除「${label}」失败`, {
+            id: tid,
+            description: res.error || '服务端返回失败，请稍后重试',
+          })
+          return
+        }
+        toast.success(`已删除「${label}」`, {
+          id: tid,
+          description: res.msg || '媒体库与关联下载源已清理',
+        })
+        qc.invalidateQueries({ queryKey: ['library'] })
+        qc.invalidateQueries({ queryKey: ['subs'] })
+        qc.invalidateQueries({ queryKey: ['sub-status'] })
+        qc.invalidateQueries({ queryKey: ['sub-local'] })
+      })
+      .catch((err: Error) => {
+        toast.error(`删除「${label}」失败`, {
+          id: tid,
+          description: err.message || '网络异常，请稍后重试',
+        })
+      })
+      .finally(() => {
+        setDeletingSrcs((prev) => {
+          const next = { ...prev }
+          delete next[src]
+          return next
+        })
+      })
+  }
 
   const subStatusQ = useQuery({
     queryKey: ['lib-sub', group?.key],
@@ -676,7 +708,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
               <div className="space-y-2">
                 {items.map((it, idx) => {
                   const isThisRefresh = refreshMut.isPending && refreshMut.variables === it.src
-                  const isThisDel = delMut.isPending && delMut.variables === it.src
+                  const isThisDel = Boolean(deletingSrcs[it.src])
                   return (
                   <div
                     key={`${it.src}-${idx}`}
@@ -801,13 +833,11 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       }
       tone="danger"
       icon={<Trash2 className="h-5 w-5 text-red-400" />}
-      confirmLabel="确认删除"
-      pending={delMut.isPending}
+      confirmLabel="后台删除"
+      pending={false}
       onConfirm={() => {
         if (!delSrcTarget) return
-        const s = delSrcTarget
-        setDelSrcTarget(null)
-        delMut.mutate(s)
+        startBackgroundDelete(delSrcTarget)
       }}
     />
     <ManualMatchModal

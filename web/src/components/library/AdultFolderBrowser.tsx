@@ -606,17 +606,53 @@ export function AdultFolderBrowser({
       setBatchConfirm(null)
       return
     }
+    // 删除改为立即关闭确认框并在后台异步执行，进度与结果在右下角卡片提示
+    if (action === 'delete') {
+      setBatchConfirm(null)
+      setSelectedRels(new Set())
+      setBatchMode(false)
+      const tid = toast.loading(`正在后台删除 ${targetRels.length} 项…`, {
+        description: '您可以继续浏览，完成后会在右下角卡片提醒',
+      })
+      void (async () => {
+        try {
+          const res = await api.adultDelete(targetRels)
+          let ok = Boolean(res.ok)
+          let finalMsg = res.msg || res.error
+          if (res.async && res.job) {
+            const done = await waitAsyncJob(res.job, (progressText) => {
+              if (progressText) toast.loading(progressText, { id: tid })
+            })
+            ok = done.ok
+            finalMsg = done.msg || done.error
+          }
+          if (ok) {
+            toast.success('后台批量删除完成', {
+              id: tid,
+              description: finalMsg || `已删除 ${targetRels.length} 项`,
+            })
+            qc.invalidateQueries({ queryKey: ['adult-fs'] })
+            qc.invalidateQueries({ queryKey: ['adult-movies'] })
+          } else {
+            toast.error('后台批量删除失败', {
+              id: tid,
+              description: finalMsg || '请稍后重试',
+            })
+          }
+        } catch (err) {
+          toast.error('后台批量删除失败', {
+            id: tid,
+            description: err instanceof Error ? err.message : '网络异常',
+          })
+        }
+      })()
+      return
+    }
+
     setBatchBusy(true)
-    const tid = toast.loading(
-      action === 'delete'
-        ? `正在删除 ${targetRels.length} 项…`
-        : `正在批量识别 ${targetRels.length} 个目录…`,
-    )
+    const tid = toast.loading(`正在批量识别 ${targetRels.length} 个目录…`)
     try {
-      const res =
-        action === 'delete'
-          ? await api.adultDelete(targetRels)
-          : await api.adultJavScrapeBatch(targetRels)
+      const res = await api.adultJavScrapeBatch(targetRels)
       let ok = Boolean(res.ok)
       let finalMsg = res.msg || res.error
       if (res.async && res.job) {
@@ -627,10 +663,9 @@ export function AdultFolderBrowser({
         finalMsg = done.msg || done.error
       }
       if (ok) {
-        toast.success(finalMsg || (action === 'delete' ? '批量删除完成' : '批量识别完成'), { id: tid })
+        toast.success(finalMsg || '批量识别完成', { id: tid })
         setSelectedRels(new Set())
         setBatchConfirm(null)
-        if (action === 'delete') setBatchMode(false)
         qc.invalidateQueries({ queryKey: ['adult-fs'] })
         qc.invalidateQueries({ queryKey: ['adult-movies'] })
       } else {
