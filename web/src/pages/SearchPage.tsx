@@ -1386,7 +1386,7 @@ export function SearchPage() {
       {!activeQ ? (
         <div className="rounded-3xl border border-dashed border-white/[0.09] bg-[#111520]/40 px-6 py-16 text-center">
           <Search className="mx-auto h-9 w-9 text-slate-600" />
-          <h2 className="mt-3 text-base font-medium text-slate-200">聚合搜索全站电影、剧集与番剧</h2>
+          <h2 className="mt-3 text-base font-medium text-slate-200">精准搜索 PT 电影、剧集与番剧</h2>
           <p className="mt-1.5 text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
             自动识别 TMDB 海报与评分；同剧同季自动归组选集；点击「解析文件」可只勾选需要的集数下载，点击「下载」弹出位置选择器。
           </p>

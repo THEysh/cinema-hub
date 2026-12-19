@@ -300,11 +300,11 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                     )}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold text-white">新手全家桶模式</span>
+                      <span className="text-sm font-semibold text-white">基础 + Jellyfin（3 容器）</span>
                       <Badge variant={mode === 'fullstack' ? 'primary' : 'muted'}>docker-compose.yml</Badge>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                      同网段已拉起内置 qBittorrent / Jellyfin，自动预填容器内网地址。
+                      内置 finder + streamer + Jellyfin，自动预填 Jellyfin 容器地址；宿主机 qBittorrent 可在下一步自动检测端口。
                     </p>
                   </button>
 
@@ -319,11 +319,11 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                     )}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold text-white">老鸟 NAS 接入模式</span>
-                      <Badge variant={mode === 'existing' ? 'primary' : 'muted'}>lite 镜像</Badge>
+                      <span className="text-sm font-semibold text-white">基础轻量接入（2 容器）</span>
+                      <Badge variant={mode === 'existing' ? 'primary' : 'muted'}>docker-compose.lite.yml</Badge>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                      已有现成的 qBittorrent 与 Jellyfin，只需填写局域网 IP 与端口即可接管。
+                      仅运行 finder + streamer，适合已有现成 Jellyfin 与 qBittorrent 的设备，填写局域网地址或自动检测即可接管。
                     </p>
                   </button>
                 </div>
@@ -413,8 +413,20 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   <Input
                     value={form.qb_url || ''}
                     onChange={(e) => setVal('qb_url', e.target.value)}
-                    placeholder="http://qbittorrent:8080 或 http://192.168.1.10:8080"
+                    placeholder="http://host.docker.internal:8080 或 http://192.168.1.10:8080"
                   />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    尚未安装 qBittorrent？前往{' '}
+                    <a
+                      href="https://github.com/qbittorrent/qBittorrent/releases"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-sky-400 hover:underline"
+                    >
+                      GitHub Releases 下载
+                    </a>
+                    ，在选项中开启 Web UI 后点击上方「自动检测端口」。
+                  </p>
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] text-slate-400">WebUI 用户名</label>

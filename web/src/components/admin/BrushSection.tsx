@@ -851,7 +851,7 @@ export function BrushSection() {
   //   qB 开启强制加密（encryption = 1）时，protocol: bittorrent 无法嗅探加密握手，
   //   仅靠协议规则会导致全部 peer 流量泄漏到机场并触发 PT 双出口风控。
   //   现在把 Docker 网络后端（com.docker.backend.exe）与 WSL（vmmem/vmmemWSL）放行直连，
-  //   确保 qB 100% 家宽直连（0 机场流量）；需要外网的模块（Prowlarr / FlareSolverr / 字幕 / JAV /
+  //   确保 qB 100% 家宽直连（0 机场流量）；需要外网的模块（字幕 / JAV /
   //   可选 TMDB）由 docker-compose.proxy.yml 显式走 host.docker.internal:10808，docker pull 走 Docker Desktop 代理。
   const v2rayProcessList = [
     'com.docker.backend.exe',

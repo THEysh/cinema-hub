@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
-  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -361,7 +360,6 @@ export function SubFormDrawer({
 
   const disks = disksQ.data?.disks || []
   const sourceItems = sourcesQ.data?.items || []
-  const pausedSources = sourcesQ.data?.guard?.paused || []
   const localInfo = localQ.data
 
   const optionalSummary = [
@@ -666,22 +664,7 @@ export function SubFormDrawer({
                             </button>
                           )
                         })}
-                        {pausedSources.map((name) => (
-                          <span
-                            key={`paused-${name}`}
-                            title="代理守卫已暂停该源"
-                            className="rounded-lg border border-white/[0.05] bg-white/[0.01] px-2.5 py-1 text-xs text-slate-600 line-through cursor-not-allowed"
-                          >
-                            {name}（已暂停）
-                          </span>
-                        ))}
                       </div>
-                      {pausedSources.length > 0 && (
-                        <p className="text-[11px] text-amber-300/80 flex items-center gap-1">
-                          <AlertTriangle className="h-3 w-3 shrink-0" />
-                          {pausedSources.length} 个源被代理守卫暂停，已置灰
-                        </p>
-                      )}
                     </div>
 
                     {/* Filters & Policy */}

@@ -26,7 +26,7 @@ import { Badge } from '@/components/ui/badge'
 
 const NAV_ITEMS = [
   { to: '/discover', label: '发现', icon: Compass, desc: '影院热榜与探索' },
-  { to: '/search', label: '搜片', icon: Search, desc: '全站资源聚合' },
+  { to: '/search', label: '搜片', icon: Search, desc: 'PT 站精准搜片' },
   { to: '/subscriptions', label: '订阅', icon: BellRing, desc: '自动追更与新片追踪' },
   { to: '/library', label: '片库', icon: Film, desc: '已入库媒体墙' },
   { to: '/admin', label: '管理', icon: HardDrive, desc: '磁盘 · 运维 · 刷流' },

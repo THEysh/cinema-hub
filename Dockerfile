@@ -1,5 +1,5 @@
 # Multi-stage production image for Cinema Hub (finder + React frontend)
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci

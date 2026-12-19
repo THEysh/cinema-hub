@@ -246,7 +246,7 @@ export function SettingsSection() {
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#111520] p-4">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-white">服务端运行时配置（去 .env 化）</h2>
+            <h2 className="text-sm font-semibold text-white">服务端运行时配置</h2>
             {dirty && <Badge variant="warn">有未保存更改</Badge>}
           </div>
           <p className="mt-1 text-xs text-slate-400">
@@ -305,9 +305,18 @@ export function SettingsSection() {
                 <label className="text-[11px] text-slate-400">服务地址 (QB_URL)</label>
                 <SourceTag source={sources.qb_url} />
               </div>
-              <Input value={form.qb_url || ''} onChange={(e) => setVal('qb_url', e.target.value)} placeholder="http://qbittorrent:8080" />
+              <Input value={form.qb_url || ''} onChange={(e) => setVal('qb_url', e.target.value)} placeholder="http://host.docker.internal:8080" />
               <p className="mt-1 text-[10px] text-slate-500">
-                Docker 内请填 <code className="text-slate-300">http://qbittorrent:8080</code> 或宿主机 <code className="text-slate-300">http://host.docker.internal:端口</code>，勿填 localhost。
+                宿主机请填 <code className="text-slate-300">http://host.docker.internal:端口</code> 或局域网 IP（可点上方「自动检测」），勿填 localhost；未安装可从{' '}
+                <a
+                  href="https://github.com/qbittorrent/qBittorrent/releases"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sky-400 hover:underline"
+                >
+                  GitHub Releases
+                </a>{' '}
+                下载。
               </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
