@@ -1341,7 +1341,14 @@ export const api = {
 
 export interface SystemUpdateJob {
   state: 'idle' | 'pulling' | 'recreating' | 'done' | 'error' | string
+  stage?: string
   target_version: string
+  progress?: number
+  downloaded_bytes?: number
+  total_bytes?: number
+  layers_done?: number
+  layers_total?: number
+  elapsed_sec?: number
   message: string
   error: string
   started_at: number

@@ -36,9 +36,13 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.2.2")
+        self.assertEqual(updater.current_version(), "2.2.3")
         os.environ["APP_VERSION"] = "v2.3.1"
-        self.assertEqual(updater.current_version(), "2.3.1")
+        os.environ["APP_VERSION_OVERRIDE"] = "1"
+        try:
+            self.assertEqual(updater.current_version(), "2.3.1")
+        finally:
+            os.environ.pop("APP_VERSION_OVERRIDE", None)
 
     def test_semver_comparison(self):
         self.assertTrue(updater.is_newer("2.2.1", "2.2.0"))
@@ -60,7 +64,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.2.2")
+        self.assertEqual(res["current_version"], "2.2.3")
         self.assertEqual(res["latest_version"], "2.3.0")
         self.assertTrue(res["has_update"])
         self.assertIn("2.3.0", res["update_cmd"])

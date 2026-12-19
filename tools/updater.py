@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-DEFAULT_VERSION = "2.2.2"
+DEFAULT_VERSION = "2.2.3"
 GITHUB_REPO = (os.environ.get("FINDER_GITHUB_REPO") or "THEysh/cinema-hub").strip()
 IMAGE_REPO = (os.environ.get("FINDER_IMAGE") or f"ghcr.io/{GITHUB_REPO.lower()}").strip()
 DOCKER_SOCK = (os.environ.get("DOCKER_SOCK") or "/var/run/docker.sock").strip()
@@ -35,7 +35,13 @@ _LOCK = threading.RLock()
 _CHECK_CACHE: Dict[str, Any] = {}
 _UPDATE_JOB: Dict[str, Any] = {
     "state": "idle",       # idle | pulling | recreating | done | error
+    "stage": "",           # 拉取镜像 | 解压镜像 | 重建容器 | 等待重启
     "target_version": "",
+    "progress": 0,         # 0 ~ 100
+    "downloaded_bytes": 0,
+    "total_bytes": 0,
+    "layers_done": 0,
+    "layers_total": 0,
     "message": "",
     "error": "",
     "started_at": 0,
@@ -46,18 +52,19 @@ _SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
 def current_version() -> str:
-    """获取当前运行版本号：APP_VERSION 环境变量 > tools/VERSION 文件 > DEFAULT_VERSION。"""
+    """获取当前运行版本号：优先读代码包内置 tools/VERSION（防止重建容器继承旧 ENV），其次 APP_VERSION。"""
     env_v = (os.environ.get("APP_VERSION") or "").strip().lstrip("vV")
-    if env_v:
-        return env_v
     vf = Path(__file__).resolve().parent / "VERSION"
+    file_v = ""
     try:
-        txt = vf.read_text(encoding="utf-8").strip().lstrip("vV")
-        if txt:
-            return txt
+        file_v = vf.read_text(encoding="utf-8").strip().lstrip("vV")
     except OSError:
         pass
-    return DEFAULT_VERSION
+    if env_v and (not file_v or os.environ.get("APP_VERSION_OVERRIDE") == "1"):
+        return env_v
+    if file_v:
+        return file_v
+    return env_v or DEFAULT_VERSION
 
 
 def parse_semver(ver: str) -> Optional[Tuple[int, int, int]]:
@@ -217,10 +224,27 @@ def check_update(force: bool = True, repo: Optional[str] = None) -> Dict[str, An
 
 def get_update_status() -> Dict[str, Any]:
     with _LOCK:
-        return dict(_UPDATE_JOB)
+        d = dict(_UPDATE_JOB)
+    if d.get("started_at") and d.get("state") in ("pulling", "recreating"):
+        d["elapsed_sec"] = max(0, int(time.time()) - int(d["started_at"]))
+    else:
+        d["elapsed_sec"] = 0
+    return d
 
 
-def _set_job(state: str, message: str = "", error: str = "", target_version: Optional[str] = None) -> None:
+def _set_job(
+    state: str,
+    message: str = "",
+    error: str = "",
+    target_version: Optional[str] = None,
+    *,
+    stage: Optional[str] = None,
+    progress: Optional[int] = None,
+    downloaded_bytes: Optional[int] = None,
+    total_bytes: Optional[int] = None,
+    layers_done: Optional[int] = None,
+    layers_total: Optional[int] = None,
+) -> None:
     now = int(time.time())
     with _LOCK:
         _UPDATE_JOB["state"] = state
@@ -228,8 +252,22 @@ def _set_job(state: str, message: str = "", error: str = "", target_version: Opt
         _UPDATE_JOB["error"] = error
         if target_version is not None:
             _UPDATE_JOB["target_version"] = target_version
-        if state == "pulling":
+        if stage is not None:
+            _UPDATE_JOB["stage"] = stage
+        if progress is not None:
+            _UPDATE_JOB["progress"] = max(0, min(100, int(progress)))
+        if downloaded_bytes is not None:
+            _UPDATE_JOB["downloaded_bytes"] = int(downloaded_bytes)
+        if total_bytes is not None:
+            _UPDATE_JOB["total_bytes"] = int(total_bytes)
+        if layers_done is not None:
+            _UPDATE_JOB["layers_done"] = int(layers_done)
+        if layers_total is not None:
+            _UPDATE_JOB["layers_total"] = int(layers_total)
+        if state == "pulling" and not _UPDATE_JOB.get("started_at"):
             _UPDATE_JOB["started_at"] = now
+        if state in ("idle", "done", "error"):
+            _UPDATE_JOB["started_at"] = _UPDATE_JOB.get("started_at") or now
         _UPDATE_JOB["updated_at"] = now
 
 
@@ -315,6 +353,9 @@ rollback_name = f"{name}-rollback-{int(time.time())}"
 cfg = dict(info.get("Config") or {})
 cfg["Image"] = new_image
 cfg.pop("Hostname", None)
+# 移除旧镜像的 APP_VERSION 环境变量，确保新容器生效新镜像自带的版本号
+if isinstance(cfg.get("Env"), list):
+    cfg["Env"] = [e for e in cfg["Env"] if not str(e).startswith("APP_VERSION=")]
 host_cfg = dict(info.get("HostConfig") or {})
 nets = ((info.get("NetworkSettings") or {}).get("Networks") or {})
 net_cfg = {"EndpointsConfig": {}}
@@ -351,18 +392,122 @@ api("DELETE", f"/containers/{urllib.parse.quote(rollback_name)}?force=1")
 """.strip()
 
 
+def _fmt_mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _docker_pull_with_progress(image_repo: str, tag: str, timeout: float = 600.0) -> None:
+    """流式调用 Docker Engine POST /images/create 并实时更新 _UPDATE_JOB 进度条。"""
+    q_from = urllib.parse.quote(image_repo, safe="")
+    q_tag = urllib.parse.quote(tag, safe="")
+    conn = _UnixHTTPConnection(DOCKER_SOCK, timeout=timeout)
+    layers: Dict[str, Dict[str, Any]] = {}
+    last_emit = 0.0
+    try:
+        conn.request("POST", f"/images/create?fromImage={q_from}&tag={q_tag}", headers={"Host": "docker"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raw = resp.read(512).decode("utf-8", "replace")
+            raise RuntimeError(f"拉取镜像失败（HTTP {resp.status}）：{raw[:200]}")
+
+        while True:
+            line = resp.readline()
+            if not line:
+                break
+            try:
+                ev = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("error"):
+                raise RuntimeError(str(ev["error"]))
+
+            lid = str(ev.get("id") or "").strip()
+            status = str(ev.get("status") or "").strip()
+            pd = ev.get("progressDetail") if isinstance(ev.get("progressDetail"), dict) else {}
+            if lid and status not in ("", "Pulling from " + image_repo):
+                info = layers.setdefault(lid, {"done": False, "dl_cur": 0, "dl_tot": 0, "status": status})
+                info["status"] = status
+                sl = status.lower()
+                if sl in ("pull complete", "already exists"):
+                    info["done"] = True
+                    if info["dl_tot"] > 0:
+                        info["dl_cur"] = info["dl_tot"]
+                elif sl == "downloading":
+                    cur = int(pd.get("current") or 0)
+                    tot = int(pd.get("total") or 0)
+                    if tot > 0:
+                        info["dl_tot"] = max(info["dl_tot"], tot)
+                    if cur > 0:
+                        info["dl_cur"] = max(info["dl_cur"], cur)
+                elif sl == "download complete":
+                    if info["dl_tot"] > 0:
+                        info["dl_cur"] = info["dl_tot"]
+
+            now = time.time()
+            if now - last_emit >= 0.35:
+                last_emit = now
+                total_layers = len(layers)
+                done_layers = sum(1 for x in layers.values() if x["done"])
+                dl_cur = sum(int(x["dl_cur"]) for x in layers.values())
+                dl_tot = sum(int(x["dl_tot"]) for x in layers.values())
+                extracting = any("extract" in str(x["status"]).lower() for x in layers.values() if not x["done"])
+                stage = "解压镜像" if extracting else "拉取镜像"
+                if dl_tot > 0:
+                    ratio = min(1.0, dl_cur / dl_tot)
+                    pct = 5 + int(ratio * 70) + (int((done_layers / max(1, total_layers)) * 10))
+                elif total_layers > 0:
+                    pct = 10 + int((done_layers / total_layers) * 75)
+                else:
+                    pct = 8
+                msg = (
+                    f"{stage} {_fmt_mb(dl_cur)} / {_fmt_mb(dl_tot)}（{done_layers}/{total_layers} 层）"
+                    if dl_tot > 0
+                    else f"{stage}（{done_layers}/{total_layers} 层）"
+                )
+                _set_job(
+                    "pulling",
+                    msg,
+                    "",
+                    stage=stage,
+                    progress=min(85, pct),
+                    downloaded_bytes=dl_cur,
+                    total_bytes=dl_tot,
+                    layers_done=done_layers,
+                    layers_total=total_layers,
+                )
+    finally:
+        conn.close()
+
+
 def _run_self_update_worker(target_version: str) -> None:
     tag = (target_version or "latest").strip().lstrip("vV") or "latest"
     image_ref = f"{IMAGE_REPO}:{tag}"
     try:
-        _set_job("pulling", f"正在拉取镜像 {image_ref} ...", "", target_version=tag)
-        q_from = urllib.parse.quote(IMAGE_REPO, safe="")
-        q_tag = urllib.parse.quote(tag, safe="")
-        st, raw = _docker_api("POST", f"/images/create?fromImage={q_from}&tag={q_tag}", timeout=600.0)
-        if st != 200:
-            raise RuntimeError(f"拉取镜像失败（HTTP {st}）：{raw.decode('utf-8', 'replace')[:200]}")
+        with _LOCK:
+            _UPDATE_JOB["started_at"] = int(time.time())
+        _set_job(
+            "pulling",
+            f"正在连接镜像源拉取 {image_ref} ...",
+            "",
+            target_version=tag,
+            stage="拉取镜像",
+            progress=5,
+            downloaded_bytes=0,
+            total_bytes=0,
+            layers_done=0,
+            layers_total=0,
+        )
+        _docker_pull_with_progress(IMAGE_REPO, tag, timeout=600.0)
 
-        _set_job("recreating", "镜像拉取完成，正在安全重建 finder 容器（页面将在数秒后自动重连）...", "")
+        _set_job(
+            "recreating",
+            "镜像拉取完成，正在安全重建 finder 容器...",
+            "",
+            stage="重建容器",
+            progress=90,
+        )
         self_id = _detect_self_container_id()
 
         helper_name = f"cinema-hub-updater-{int(time.time())}"
@@ -381,9 +526,15 @@ def _run_self_update_worker(target_version: str) -> None:
         st_s, raw_s = _docker_api("POST", f"/containers/{urllib.parse.quote(hid)}/start", timeout=30.0)
         if st_s not in (200, 204):
             raise RuntimeError(f"启动更新辅助容器失败（HTTP {st_s}）：{raw_s.decode('utf-8', 'replace')[:200]}")
-        _set_job("done", f"已触发切换至 {image_ref}，正在重启容器...", "")
+        _set_job(
+            "done",
+            f"已触发切换至 v{tag}，等待新容器上线...",
+            "",
+            stage="等待重启",
+            progress=95,
+        )
     except Exception as exc:  # noqa: BLE001
-        _set_job("error", "更新失败", str(exc))
+        _set_job("error", "更新失败", str(exc), stage="更新失败")
 
 
 def trigger_update(target_version: Optional[str] = None) -> Dict[str, Any]:

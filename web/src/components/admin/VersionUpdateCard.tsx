@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpCircle,
@@ -10,7 +10,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
+import { api, type SystemUpdateJob } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 
@@ -24,44 +24,70 @@ export function VersionUpdateCard() {
 
   const [checking, setChecking] = useState(false)
   const [updating, setUpdating] = useState(false)
-  const [jobMsg, setJobMsg] = useState('')
+  const [liveJob, setLiveJob] = useState<Partial<SystemUpdateJob> | null>(null)
   const [showNotes, setShowNotes] = useState(false)
   const [manualCmd, setManualCmd] = useState('')
+  const sawDisconnectRef = useRef(false)
+  const prevVerRef = useRef('')
 
   const data = verQ.data
   const jobState = data?.job?.state || 'idle'
 
   useEffect(() => {
     if (!updating && jobState !== 'pulling' && jobState !== 'recreating') return
+    if (data?.current_version && !prevVerRef.current) {
+      prevVerRef.current = data.current_version
+    }
     let stopped = false
     const poll = async () => {
       try {
         const st = await api.systemUpdateStatus()
         if (stopped) return
-        setJobMsg(st.job?.message || '正在更新容器...')
-        if (st.job?.state === 'error') {
-          setUpdating(false)
-          toast.error(st.job.error || '更新失败')
-          return
-        }
-        if (st.job?.state === 'done' || st.job?.state === 'recreating') {
-          setJobMsg('新容器正在启动，等待服务恢复后将自动刷新...')
-        }
-        if (data?.current_version && st.current_version && st.current_version !== data.current_version) {
+        const job = st.job
+        const prev = prevVerRef.current || data?.current_version || ''
+
+        // 检测到版本号已变化，或者重启断连后新容器已恢复到 idle 状态 -> 升级完成！
+        if ((prev && st.current_version && st.current_version !== prev) || (sawDisconnectRef.current && job?.state === 'idle')) {
+          setLiveJob({
+            state: 'done',
+            stage: '更新完成',
+            progress: 100,
+            message: `已成功升级到 v${st.current_version}，正在刷新页面...`,
+          })
           toast.success(`已成功升级到 v${st.current_version}，即将刷新页面`)
-          window.setTimeout(() => window.location.reload(), 1000)
+          stopped = true
+          window.setTimeout(() => window.location.reload(), 900)
           return
+        }
+
+        if (job?.state === 'error') {
+          setUpdating(false)
+          setLiveJob(job)
+          toast.error(job.error || '更新失败')
+          return
+        }
+
+        if (job && job.state !== 'idle') {
+          setLiveJob(job)
         }
       } catch {
         // 容器重启期间连接短暂断开属于正常现象
+        sawDisconnectRef.current = true
         if (!stopped) {
-          setJobMsg('finder 容器正在重启，等待重新上线...')
+          setLiveJob((prev) => ({
+            ...prev,
+            state: 'recreating',
+            stage: '等待重启',
+            progress: Math.max(95, prev?.progress || 95),
+            message: 'finder 容器正在重启，等待新版本上线...',
+          }))
         }
       }
     }
+    void poll()
     const iv = window.setInterval(() => {
       void poll()
-    }, 2500)
+    }, 1000)
     return () => {
       stopped = true
       window.clearInterval(iv)
@@ -90,22 +116,29 @@ export function VersionUpdateCard() {
 
   const onUpdate = async () => {
     const target = data?.latest_version || 'latest'
+    sawDisconnectRef.current = false
+    prevVerRef.current = data?.current_version || ''
     setUpdating(true)
-    setJobMsg(`正在触发更新至 v${target}...`)
+    setLiveJob({
+      state: 'pulling',
+      stage: '准备中',
+      progress: 3,
+      message: `正在连接镜像源准备拉取 v${target}...`,
+    })
     try {
       const r = await api.triggerSystemUpdate(target)
       if (r.ok) {
         toast.success(`已开始拉取并更新 finder 至 v${target}`)
-        setJobMsg(r.job?.message || '正在拉取新镜像...')
+        if (r.job) setLiveJob(r.job)
       } else {
         setUpdating(false)
-        setJobMsg('')
+        setLiveJob(null)
         if (r.update_cmd) setManualCmd(r.update_cmd)
         toast.info(r.error || '请使用宿主机命令手动更新')
       }
     } catch (e) {
       setUpdating(false)
-      setJobMsg('')
+      setLiveJob(null)
       toast.error((e as Error).message || '触发更新失败')
     }
   }
@@ -119,10 +152,12 @@ export function VersionUpdateCard() {
     }
   }
 
-  const curVer = data?.current_version || '2.2.2'
+  const curVer = data?.current_version || '2.2.3'
   const latestVer = data?.latest_version || ''
   const hasUpdate = Boolean(data?.has_update)
   const displayCmd = manualCmd || data?.update_cmd || ''
+  const pct = Math.max(0, Math.min(100, Number(liveJob?.progress ?? 0)))
+  const showProgress = Boolean(liveJob && (updating || liveJob.state === 'pulling' || liveJob.state === 'recreating' || liveJob.state === 'done'))
 
   return (
     <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 space-y-3">
@@ -183,10 +218,39 @@ export function VersionUpdateCard() {
         </div>
       </div>
 
-      {jobMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
-          <span>{jobMsg}</span>
+      {showProgress && (
+        <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 space-y-2 text-xs text-sky-100">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {pct >= 100 ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+              )}
+              <span className="font-medium text-white">
+                {liveJob?.stage || '正在更新'}
+              </span>
+              <span className="text-sky-200/90">{liveJob?.message || '处理中...'}</span>
+            </div>
+            <div className="tnum flex items-center gap-2 text-[11px] text-sky-200/80">
+              {Boolean(liveJob?.elapsed_sec && liveJob.elapsed_sec > 0) && (
+                <span>已用 {liveJob?.elapsed_sec}s</span>
+              )}
+              <span className="font-semibold text-white">{pct}%</span>
+            </div>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-black/40">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-blue-500 to-sky-400 transition-all duration-300"
+              style={{ width: `${Math.max(3, pct)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {liveJob?.state === 'error' && liveJob.error && (
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          更新失败：{liveJob.error}
         </div>
       )}
 
