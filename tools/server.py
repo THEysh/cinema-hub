@@ -7866,12 +7866,31 @@ _QB_IN_PATH_ENDPOINTS = (
 )
 
 
+def _auto_qb_path_pairs():
+    """未手写 QB_PATH_MAP 时，针对宿主机原生 qB（host.docker.internal 或 Windows 盘符）自动推导 /data=<D1_ROOT>。"""
+    if (os.environ.get("QB_PATH_MAP_AUTO") or "1").strip() == "0":
+        return []
+    d1 = (os.environ.get("D1_ROOT") or "").strip().replace("\\", "/").rstrip("/")
+    if not d1 or d1 in (".", "./data", "data", "/data"):
+        return []
+    qb_host = (urllib.parse.urlparse(QB_URL or "").hostname or "").lower()
+    is_win_drive = bool(re.match(r"^[A-Za-z]:/", d1))
+    if qb_host != "host.docker.internal" and not is_win_drive:
+        return []
+    pairs = [("/data", d1)]
+    d2 = (os.environ.get("D2_ROOT") or "").strip().replace("\\", "/").rstrip("/")
+    if d2 and d2 not in (".", "./data", "data", "/data", "/data/d2"):
+        pairs.append(("/data/d2", d2))
+    pairs.sort(key=lambda x: len(x[0]), reverse=True)
+    return pairs
+
+
 def _qb_path_pairs():
-    """解析 QB_PATH_MAP（如 '/data=I:/lib,/data2=H:/lib'），支持 Docker finder 对接 Windows 宿主机原生 qB。
-    未配置时返回空列表（零开销，完全保持原样）。"""
+    """解析 QB_PATH_MAP（如 '/data=I:/lib,/data2=H:/lib'），支持 Docker finder 对接宿主机原生 qB。
+    未手写时若检测到宿主机原生 qB（host.docker.internal 或 Windows 盘符 D1_ROOT），自动推导映射。"""
     raw = (os.environ.get("QB_PATH_MAP") or "").strip()
     if not raw:
-        return []
+        return _auto_qb_path_pairs()
     pairs = []
     for seg in re.split(r"[;,\n]+", raw):
         seg = seg.strip()
@@ -11019,6 +11038,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 snap = settings_store.public_snapshot(STATE_DIR)
                 snap["auth_mode"] = _auth_mode()
+                snap["d1_root"] = (os.environ.get("D1_ROOT") or "").strip()
                 snap["disks"] = [
                     {"id": d.get("id"), "label": d.get("label"), "root": d.get("root")}
                     for d in (organizer.DISKS or [])
@@ -13068,6 +13088,15 @@ class Handler(BaseHTTPRequestHandler):
                     extra_ports=extra_ports,
                     override_state_dir=STATE_DIR,
                 )
+                self._json(res)
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/settings/sync-qb-path":
+            try:
+                draft = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+                res = settings_store.sync_qb_save_path(draft=draft, override_state_dir=STATE_DIR)
                 self._json(res)
             except Exception as exc:  # noqa: BLE001
                 self._err(exc)

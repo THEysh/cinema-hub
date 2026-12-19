@@ -52,6 +52,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const [testing, setTesting] = useState<Record<string, boolean>>({})
   const [testRes, setTestRes] = useState<Record<string, SettingsTestResp | undefined>>({})
   const [detectingQb, setDetectingQb] = useState(false)
+  const [syncingQbPath, setSyncingQbPath] = useState(false)
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
 
@@ -126,6 +127,23 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
       toast.error((e as Error).message || '自动检测失败')
     } finally {
       setDetectingQb(false)
+    }
+  }
+
+  const runSyncQbPath = async () => {
+    setSyncingQbPath(true)
+    try {
+      const r = await api.syncQbPath(form)
+      if (r.ok) {
+        toast.success(r.message || '已对齐 qB 默认保存路径')
+        await runTest('qb')
+      } else {
+        toast.error(r.error || '对齐失败')
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '对齐请求失败')
+    } finally {
+      setSyncingQbPath(false)
     }
   }
 
@@ -455,6 +473,18 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                 </div>
               </div>
               {renderTestBadge('qb')}
+              {testRes.qb?.ok && testRes.qb.save_path_match === false && testRes.qb.expected_save_path && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+                  <span>
+                    qB 默认保存路径（<code className="text-amber-200">{testRes.qb.qb_save_path}</code>）与数据盘下载目录（
+                    <code className="text-white">{testRes.qb.expected_save_path}</code>）不一致，可能影响硬链入库。
+                  </span>
+                  <Button size="xs" variant="secondary" disabled={syncingQbPath} onClick={() => void runSyncQbPath()}>
+                    {syncingQbPath ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                    一键对齐保存路径
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -590,6 +620,14 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   指定 1 块或多块存放影片的硬盘根目录，下载区与电影/剧集库默认自动建在盘根下（同盘 0 空间硬链接入库）。
                 </p>
               </div>
+
+              {(!initialData?.d1_root || initialData.d1_root === './data' || initialData.d1_root === 'data') && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100">
+                  当前挂载的是项目默认目录 <code className="rounded bg-black/30 px-1 py-0.5 text-white">./data</code>（通常位于系统盘）。建议在宿主机运行{' '}
+                  <code className="rounded bg-black/30 px-1 py-0.5 text-white">setup.bat</code> / <code className="rounded bg-black/30 px-1 py-0.5 text-white">setup.sh</code>{' '}
+                  或修改 <code className="rounded bg-black/30 px-1 py-0.5 text-white">.env</code> 中的 <code className="text-amber-200">D1_ROOT</code> 指向大容量数据盘，避免下载撑爆系统盘。
+                </div>
+              )}
 
               <DiskRootsPanel
                 compact

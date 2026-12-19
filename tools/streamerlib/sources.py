@@ -114,8 +114,8 @@ class QB:
     def japi(self, path, data=None):
         obj = json.loads(self.api(path, data).decode("utf-8", "replace") or "null")
         raw_map = (os.environ.get("QB_PATH_MAP") or "").strip()
-        if raw_map and isinstance(obj, (list, dict)):
-            pairs = []
+        pairs = []
+        if raw_map:
             for seg in re.split(r"[;,\n]+", raw_map):
                 if "=" in seg:
                     c_r, h_r = seg.split("=", 1)
@@ -123,6 +123,17 @@ class QB:
                     h_r = h_r.strip().replace("\\", "/").rstrip("/")
                     if c_r and h_r:
                         pairs.append((c_r, h_r))
+        elif (os.environ.get("QB_PATH_MAP_AUTO") or "1").strip() != "0":
+            d1 = (os.environ.get("D1_ROOT") or "").strip().replace("\\", "/").rstrip("/")
+            qb_host = (urllib.parse.urlparse(self.base or "").hostname or "").lower()
+            if d1 and d1 not in (".", "./data", "data", "/data") and (
+                qb_host == "host.docker.internal" or re.match(r"^[A-Za-z]:/", d1)
+            ):
+                pairs.append(("/data", d1))
+                d2 = (os.environ.get("D2_ROOT") or "").strip().replace("\\", "/").rstrip("/")
+                if d2 and d2 not in (".", "./data", "data", "/data", "/data/d2"):
+                    pairs.append(("/data/d2", d2))
+        if pairs and isinstance(obj, (list, dict)):
             pairs.sort(key=lambda x: len(x[1]), reverse=True)
             if pairs:
                 def _xlate(p):

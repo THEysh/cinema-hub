@@ -1327,6 +1327,8 @@ export const api = {
     apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
   detectQb: (hint_url?: string) =>
     apiPost<DetectQbResp>('/api/settings/detect-qb', hint_url ? { hint_url } : {}),
+  syncQbPath: (config?: Record<string, string>) =>
+    apiPost<{ ok: boolean; save_path?: string; message?: string; error?: string }>('/api/settings/sync-qb-path', { config: config || {} }),
   browseFs: (path = '') =>
     apiFetch<FsBrowseResp>(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   systemVersion: (check = false) =>
@@ -1411,6 +1413,7 @@ export interface RuntimeSettingsResp {
   updated_at: number
   auth_mode?: '' | 'account' | 'broken' | string
   auth_changed?: boolean
+  d1_root?: string
   values: Record<string, string>
   sources: Record<string, 'file' | 'env' | 'default' | 'unset' | string>
   secrets: Record<string, SecretFieldMeta>
@@ -1425,6 +1428,9 @@ export interface SettingsTestResp {
   error?: string
   latency_ms?: number
   version?: string
+  qb_save_path?: string
+  expected_save_path?: string
+  save_path_match?: boolean
   server_name?: string
   username?: string
   indexer_count?: number

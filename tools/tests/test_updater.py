@@ -36,11 +36,11 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.2.3")
-        os.environ["APP_VERSION"] = "v2.3.1"
+        self.assertEqual(updater.current_version(), "2.3.0")
+        os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
-            self.assertEqual(updater.current_version(), "2.3.1")
+            self.assertEqual(updater.current_version(), "2.4.1")
         finally:
             os.environ.pop("APP_VERSION_OVERRIDE", None)
 
@@ -53,21 +53,21 @@ class TestUpdater(unittest.TestCase):
 
     def test_check_update_detects_newer_github_release(self):
         fake_release = {
-            "latest_version": "2.3.0",
-            "latest_tag": "v2.3.0",
-            "release_name": "v2.3.0",
+            "latest_version": "2.4.0",
+            "latest_tag": "v2.4.0",
+            "release_name": "v2.4.0",
             "release_notes": "- 新特性 A\n- 修复 B",
-            "release_url": "https://github.com/THEysh/cinema-hub/releases/tag/v2.3.0",
+            "release_url": "https://github.com/THEysh/cinema-hub/releases/tag/v2.4.0",
             "published_at": "2026-12-20T00:00:00Z",
             "source": "release",
         }
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.2.3")
-        self.assertEqual(res["latest_version"], "2.3.0")
+        self.assertEqual(res["current_version"], "2.3.0")
+        self.assertEqual(res["latest_version"], "2.4.0")
         self.assertTrue(res["has_update"])
-        self.assertIn("2.3.0", res["update_cmd"])
+        self.assertIn("2.4.0", res["update_cmd"])
 
     def test_trigger_update_without_docker_sock_returns_manual_cmd(self):
         with mock.patch.object(updater, "docker_sock_available", return_value=False):

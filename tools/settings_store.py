@@ -542,6 +542,20 @@ def _docker_fallback_candidates(target: str, orig_url: str) -> List[str]:
     return out
 
 
+def _expected_qb_save_path(qb_url: str) -> str:
+    """根据运行环境与 D1_ROOT 计算 qB 应使用的下载目录（供向导一致性校验与一键对齐）。"""
+    d1 = (os.environ.get("D1_ROOT") or "").strip().replace("\\", "/").rstrip("/")
+    qb_host = (urllib.parse.urlparse(qb_url or "").hostname or "").lower()
+    is_win_drive = bool(re.match(r"^[A-Za-z]:/", d1))
+    if d1 and d1 not in (".", "./data", "data", "/data") and (qb_host == "host.docker.internal" or is_win_drive):
+        return f"{d1}/downloads"
+    return "/data/downloads"
+
+
+def _norm_cmp_path(p: str) -> str:
+    return (p or "").strip().replace("\\", "/").rstrip("/").lower()
+
+
 def _probe_qb(url: str, user: str, pwd: str, timeout: float = 8.0) -> Dict[str, Any]:
     t0 = time.time()
     op = _http_opener()
@@ -564,6 +578,7 @@ def _probe_qb(url: str, user: str, pwd: str, timeout: float = 8.0) -> Dict[str, 
         }
     cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
     ver = ""
+    qb_save_path = ""
     try:
         vreq = urllib.request.Request(
             url + "/api/v2/app/version",
@@ -573,13 +588,77 @@ def _probe_qb(url: str, user: str, pwd: str, timeout: float = 8.0) -> Dict[str, 
             ver = vresp.read().decode("utf-8", "replace").strip()
     except Exception:  # noqa: BLE001
         pass
+    try:
+        preq = urllib.request.Request(
+            url + "/api/v2/app/preferences",
+            headers={"Referer": url, "Cookie": cookie_hdr},
+        )
+        with op.open(preq, timeout=min(6.0, timeout)) as presp:
+            prefs = json.loads(presp.read().decode("utf-8", "replace") or "{}")
+            if isinstance(prefs, dict):
+                qb_save_path = str(prefs.get("save_path") or "").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    expected_sp = _expected_qb_save_path(url)
+    sp_match = True
+    if qb_save_path:
+        sp_match = _norm_cmp_path(qb_save_path) == _norm_cmp_path(expected_sp)
     ms = int((time.time() - t0) * 1000)
     return {
         "ok": True,
         "target": "qb",
         "version": ver,
+        "qb_save_path": qb_save_path,
+        "expected_save_path": expected_sp,
+        "save_path_match": sp_match,
         "latency_ms": ms,
         "message": f"连接成功！qBittorrent {ver or 'WebUI'}（{ms}ms）",
+    }
+
+
+def sync_qb_save_path(
+    draft: Optional[Dict[str, Any]] = None,
+    override_state_dir: Optional[str] = None,
+    timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """一键将 qBittorrent 的默认保存路径对齐到当前数据盘的 downloads 目录。"""
+    vals, _s, _r = effective_values(override_state_dir)
+    d = draft if isinstance(draft, dict) else {}
+
+    def pick(k: str) -> str:
+        if k in d and str(d[k] or "").strip():
+            return str(d[k]).strip()
+        return vals.get(k, "")
+
+    url = _validate_url(pick("qb_url"), allow_empty=False)
+    user = pick("qb_user") or "admin"
+    pwd = pick("qb_pass")
+    target_path = str(d.get("save_path") or "").strip() or _expected_qb_save_path(url)
+    op = _http_opener()
+    body = urllib.parse.urlencode({"username": user, "password": pwd}).encode("utf-8")
+    req = urllib.request.Request(
+        url + "/api/v2/auth/login",
+        data=body,
+        headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with op.open(req, timeout=timeout) as resp:
+        txt = resp.read().decode("utf-8", "replace").strip()
+        cookies = resp.headers.get_all("Set-Cookie") or []
+    if txt.lower() != "ok." and not cookies:
+        return {"ok": False, "error": "qBittorrent 登录失败，请先确认账号密码正确"}
+    cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
+    set_body = urllib.parse.urlencode({"json": json.dumps({"save_path": target_path})}).encode("utf-8")
+    sreq = urllib.request.Request(
+        url + "/api/v2/app/setPreferences",
+        data=set_body,
+        headers={"Referer": url, "Origin": url, "Cookie": cookie_hdr, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with op.open(sreq, timeout=timeout) as sresp:
+        sresp.read()
+    return {
+        "ok": True,
+        "save_path": target_path,
+        "message": f"已将 qB 默认保存路径对齐为 {target_path}",
     }
 
 

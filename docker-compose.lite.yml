@@ -64,6 +64,7 @@ services:
       - QB_URL=${QB_URL:-http://host.docker.internal:8080}
       - QB_USER=${QB_USER:-admin}
       - QB_PASS=${QB_PASS:-}
+      - D1_ROOT=${D1_ROOT:-./data}
       - PORT=8900
       - SUBDIR=/subs
       - STREAM_HLS_MAX=${STREAM_HLS_MAX:-8}

@@ -55,7 +55,21 @@ flowchart LR
 
 ## 快速部署（两种接入模式，免 `.env` 开箱即用）
 
-Cinema Hub 直接使用 GitHub Container Registry 预构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`，群晖 / 飞牛 / Unraid / 威联通 / Linux / Windows 均可），请根据你是否已有 Jellyfin 选择下面 **2 种接入模式**：
+Cinema Hub 直接使用 GitHub Container Registry 预构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`，群晖 / 飞牛 / Unraid / 威联通 / Linux / Windows 均可）。
+
+### 推荐：一键初始化脚本（新用户 1 分钟完成）
+只需回答 **1 个问题**（你的大容量数据盘路径，如 `D:/media` 或 `/mnt/disk1/media`），自动建好 `downloads/`、`media/` 目录、写入 `.env` 并启动容器，彻底避免下进系统盘：
+
+```bash
+git clone https://github.com/THEysh/cinema-hub.git
+cd cinema-hub
+
+# Windows：直接双击 setup.bat（或在终端运行 .\setup.bat）
+# Linux / macOS / NAS：
+bash setup.sh
+```
+
+也可以按下面 **2 种接入模式** 手动启动：
 
 ### 模式一：基础（`finder` + `streamer`）+ `jellyfin`（3 容器完整部署）
 
@@ -96,6 +110,16 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 
 - 启动后打开 Cinema Hub：`http://<主机IP>:44881` 完成首次开机配置向导，填入你现有 Jellyfin 与 qBittorrent 的地址即可接管。
 
+### 数据持久化与 `.seed_vault` 说明（不会丢数据）
+所有媒体文件、做种锚点与系统状态**均持久化在宿主机硬盘上，不在容器可写层内**，删除或升级容器不会丢失任何数据：
+
+| 数据目录 | 容器内路径 | 宿主机默认落点 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `downloads/`、`media/`、**`.seed_vault/`** | `/data` | `${D1_ROOT}`（建议指向大容量数据盘） | 同盘硬链接 0 空间入库；`.seed_vault` 用于改名/移动不掉种 |
+| `settings.json`、`resources.db`、`seedbank` | `/state` | 模式一 `./state`；模式二命名卷 `finder-state` | 全部系统配置、订阅、入库台账与种子仓库 |
+| 字幕缓存 | `/subs` | Docker 命名卷 `streamer-subs` | 边下边播抽取的字幕缓存 |
+| Jellyfin 配置 | `/config` | `./jellyfin/config`（模式一） | Jellyfin 媒体库元数据与用户配置 |
+
 ---
 
 ## 安装与配置 qBittorrent（下载器）
@@ -113,12 +137,12 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
    - **端口**：记下端口号（常见默认 `8080`，如被占用可改成 `8081`、`8999` 或任意高位端口）；
    - **用户名 / 密码**：设置你的管理员账号与强密码并保存；
 3. 进入 **选项 → 下载**，将默认保存路径设为数据盘下的 `downloads` 目录（与媒体库 `media` 在同一块盘下，确保硬链生效）；
-4. *（Windows 宿主机运行 qB 时可选）* 若宿主机路径（如 `I:/lib`）与容器内 `/data` 不同，可在 `.env` 中配置 `QB_PATH_MAP=/data=I:/lib`，系统会自动完成双向路径映射。
+4. **路径自动映射**：当你在宿主机原生运行 qB（`host.docker.internal` 或 Windows 盘符 `D1_ROOT`）时，Cinema Hub 会**自动推导 `/data=<D1_ROOT>` 映射**，无需手动填写 `QB_PATH_MAP`！
 
 ### 3. 在 Cinema Hub 中自动检测并连接
 打开 Cinema Hub 首次开机向导（或 **管理中心 → 系统设置 → qBittorrent 下载器**）：
 1. 点击 **「自动检测端口」** —— 系统会自动并发扫描宿主机与容器内常见 qB 端口并校验指纹，识别后自动填入地址；
-2. 填入刚才设置的用户名和密码 → 点击 **「测试连接」**，看到绿色版本号即配置成功！
+2. 填入刚才设置的用户名和密码 → 点击 **「测试连接」**，看到绿色版本号即配置成功！如果检测到 qB 默认保存路径与数据盘不一致，向导还会提示并提供 **「一键对齐保存路径」** 按钮。
 
 > *(可选)* 如果你确实希望在 Docker 中运行 qBittorrent，项目 `compose/` 目录仍保留了可选叠加层 [compose/docker-compose.qb.yml](compose/docker-compose.qb.yml)，通过 `COMPOSE_FILE=docker-compose.yml;compose/docker-compose.qb.yml` 即可一并拉起。
 

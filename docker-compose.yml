@@ -413,6 +413,8 @@ services:
       - QB_USER=${QB_USER:-admin}
       - QB_PASS=${QB_PASS:-}
       - QB_PATH_MAP=${QB_PATH_MAP:-}
+      - D1_ROOT=${D1_ROOT:-./data}
+      - D2_ROOT=${D2_ROOT:-}
       - PORT=8900
       # 等一个还没下载的分片最多等多久（秒）。超时就断开，播放器会自己重试。
       - WAIT_MAX=${WAIT_MAX:-45}
