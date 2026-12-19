@@ -51,6 +51,7 @@ export function SettingsSection() {
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
   const [wizardOpen, setWizardOpen] = useState(false)
+  const [showMteamGuide, setShowMteamGuide] = useState(false)
 
   useEffect(() => {
     if (!settingsQ.data?.values) return
@@ -420,6 +421,71 @@ export function SettingsSection() {
               <Input value={form.mteam_base || ''} onChange={(e) => setVal('mteam_base', e.target.value)} placeholder="api2.m-team.cc" />
             </div>
             {renderTestResult('mteam')}
+
+            {/* 馒头防删号保活登录（密码 + 动态验证码二级验证 2FA/TOTP） */}
+            <div className="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-medium text-slate-200">账号防删号保活（每日自动真登录）</span>
+                  <p className="text-[10px] text-slate-500">
+                    馒头 40 天不登录网页会删号（仅刷 API 不算活跃）；填好账号密码与二级验证密钥即可每天凌晨 03:00 自动保活。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMteamGuide((v) => !v)}
+                  className="text-[11px] text-sky-400 hover:underline cursor-pointer"
+                >
+                  {showMteamGuide ? '收起获取教程' : '如何获取 API 密钥与二级验证密钥？'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="text-[11px] text-slate-400">登录用户名（非昵称）</label>
+                    <SourceTag source={sources.mteam_user} />
+                  </div>
+                  <Input
+                    value={form.mteam_user || ''}
+                    onChange={(e) => setVal('mteam_user', e.target.value)}
+                    placeholder="填入馒头登录账号"
+                  />
+                </div>
+                <div>{renderSecretInput('mteam_pass', '登录密码', '填入馒头登录密码')}</div>
+              </div>
+
+              <div>
+                {renderSecretInput(
+                  'mteam_totp',
+                  '动态验证码二级验证密钥（2FA / TOTP Base32 密钥）',
+                  '例如 JBSWY3DPEHPK3PXP（填绑定时给的 Base32 密钥，不是 6 位临时数字）',
+                )}
+              </div>
+
+              {showMteamGuide && (
+                <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-3 text-[11px] leading-relaxed text-slate-300 space-y-2.5">
+                  <div>
+                    <div className="font-semibold text-sky-300">一、获取 M-Team API 令牌（x-api-key）</div>
+                    <ol className="mt-1 list-decimal pl-4 space-y-0.5 text-slate-300/90">
+                      <li>登录 M-Team 网页，点右上角头像进入 <strong className="text-white">控制台</strong>；</li>
+                      <li>左侧菜单进入 <strong className="text-white">實驗室（实验室）→ 存取令牌</strong>；</li>
+                      <li>点击生成新令牌，复制形如 <code className="text-sky-200">a1b2c3d4-...</code> 的字符串粘贴到上方「M-Team API Key」→ 点「测试馒头」。</li>
+                    </ol>
+                  </div>
+                  <div>
+                    <div className="font-semibold text-sky-300">二、开启「密碼 + 動態驗證碼二級驗證」并获取 TOTP 密钥</div>
+                    <ol className="mt-1 list-decimal pl-4 space-y-0.5 text-slate-300/90">
+                      <li>在 M-Team 网页进入 <strong className="text-white">控制台 → 安全設定（安全设置）</strong>；</li>
+                      <li>开启 <strong className="text-white">「啟用密碼+動態驗證碼二級驗證」</strong>（2FA / OTP）；</li>
+                      <li>页面会显示二维码和一串 <strong className="text-white">Base32 字母数字密钥</strong>（如 <code className="text-sky-200">JBSWY3DPEHPK3PXP</code>）；</li>
+                      <li>先用手机验证器（Google / Microsoft Authenticator 等）扫码并输入 6 位动态码完成启用；</li>
+                      <li>把那串 <strong className="text-white">Base32 密钥</strong> 粘贴到上方「动态验证码二级验证密钥」框中（注意：<strong className="text-amber-300">不是</strong>每 30 秒变的 6 位数字），填好用户名和密码后点页面右上角「保存全部更改」即可热生效！</li>
+                    </ol>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">

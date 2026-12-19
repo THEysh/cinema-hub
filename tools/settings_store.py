@@ -51,6 +51,9 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("tmdb_proxy", "TMDB_PROXY", "", False, "url"),
     ("mteam_api_key", "MTEAM_API_KEY", "", True, "str"),
     ("mteam_base", "MTEAM_BASE", "api2.m-team.cc", False, "str"),
+    ("mteam_user", "MTEAM_USER", "", False, "str"),
+    ("mteam_pass", "MTEAM_PASS", "", True, "str"),
+    ("mteam_totp", "MTEAM_TOTP", "", True, "str"),
     ("jav_scrape", "JAV_SCRAPE", "1", False, "str"),
     # 5. 存储目录与边下边播
     ("dl_dir", "DL_DIR", "/data/downloads", False, "path"),
@@ -429,6 +432,30 @@ def apply_to_runtime(
                         server_mod.mteam_login.configure(hosts)
                     except Exception:  # noqa: BLE001
                         pass
+
+        # 馒头防删号保活凭据热重载（账号 / 密码 / 2FA TOTP 二级验证密钥）
+        if hasattr(server_mod, "mteam_login"):
+            ml = server_mod.mteam_login
+            ml_u = (vals.get("mteam_user") or "").strip()
+            ml_p = (vals.get("mteam_pass") or "").strip()
+            ml_totp = (vals.get("mteam_totp") or "").strip().replace(" ", "")
+            changed_ml = (
+                getattr(ml, "MTEAM_USER", "") != ml_u
+                or getattr(ml, "MTEAM_PASS", "") != ml_p
+                or getattr(ml, "MTEAM_TOTP", "") != ml_totp
+            )
+            ml.MTEAM_USER = ml_u
+            ml.MTEAM_PASS = ml_p
+            ml.MTEAM_TOTP = ml_totp
+            os.environ["MTEAM_USER"] = ml_u
+            os.environ["MTEAM_PASS"] = ml_p
+            os.environ["MTEAM_TOTP"] = ml_totp
+            if changed_ml and ml_u and ml_p:
+                try:
+                    ml.configure(getattr(server_mod, "MTEAM_HOSTS", ["api2.m-team.cc"]))
+                    ml.start()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ---- organizer.py 全局变量 ----
     if organizer_mod is not None:
