@@ -117,6 +117,8 @@ services:
       # 状态目录（SQLite / organized.json / seedbank / SMART 巡检）放在宿主机内置 NVMe（./state），
       # 彻底脱离 USB 外接盘 9P 挂载，大幅提速并杜绝 USB 掉盘导致状态库损坏。
       - ./state:/state
+      # 挂载 Docker Socket：支持在 Web 管理中心一键拉取新镜像并安全重建 finder（不想开启可注释此行）
+      - /var/run/docker.sock:/var/run/docker.sock
       # 整盘根（长语法，宿主侧来自 .env）：入库器要在这里下载 + 硬链接进 media
       - type: bind
         source: ${D1_ROOT:-./data}

@@ -139,10 +139,10 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 
 ## 版本检测、手动更新与扩展
 
-### 1. Finder 容器版本检测与手动更新
+### 1. Finder 容器版本检测与网页一键更新
 - 进入 **管理中心 → 系统设置** 顶部的 **「Finder 版本与更新」** 卡片，可随时点击「**检查更新**」查询 GitHub 最新 Release 与更新日志；
-- **Web 端一键更新**：叠加 [compose/docker-compose.updater.yml](compose/docker-compose.updater.yml)（挂载 `/var/run/docker.sock`）后，可直接在网页点击「**立即更新**」，自动拉取最新 `ghcr.io/theysh/cinema-hub` 镜像并安全重建 `finder`（新容器启动失败时自动回滚旧容器）；
-- **无 `docker.sock` 宿主机手动更新**：直接运行根目录脚本 [update-finder.ps1](update-finder.ps1)（Windows）或 [update-finder.sh](update-finder.sh)（Linux/NAS），或执行：
+- **开箱即用 Web 一键更新**：默认编排（`docker-compose.yml` 与 `docker-compose.lite.yml`）已配置 `/var/run/docker.sock` 挂载，发现新版本时直接在网页点击「**立即更新**」，即可自动拉取最新 `ghcr.io/theysh/cinema-hub` 镜像并安全重建 `finder`（新容器启动失败时自动回滚旧容器）；
+- **无 `docker.sock` 宿主机手动更新**：若出于安全策略注释掉了 `docker.sock` 挂载，可直接双击 [update-finder.bat](update-finder.bat)（Windows）或运行 [update-finder.sh](update-finder.sh)（Linux/NAS），或执行：
 
 ```bash
 # 模式一（3 容器）
