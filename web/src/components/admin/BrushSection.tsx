@@ -131,19 +131,22 @@ const STRATEGY_PRESETS = [
   {
     id: 'safe',
     name: '家宽省心',
-    desc: '低占用 · 2 并发 · 15% 配额 · 保种 24h',
+    descRecycle: '低占用 · 2 并发 · 15% 配额 · 满 24h 自动删',
+    descArchive: '低占用 · 2 并发 · 15% 配额 · 下完自动入库',
     patch: { max_active: 2, quota_ratio: 15, size_min_gb: 15, size_max_gb: 80, keep_hours: 24, dl_limit_mbps: 0 },
   },
   {
     id: 'balanced',
     name: '均衡推荐',
-    desc: '稳健刷量 · 3 并发 · 30% 配额 · 保种 24h',
+    descRecycle: '稳健刷量 · 3 并发 · 30% 配额 · 满 24h 自动删',
+    descArchive: '稳健刷量 · 3 并发 · 30% 配额 · 下完自动入库',
     patch: { max_active: 3, quota_ratio: 30, size_min_gb: 15, size_max_gb: 150, keep_hours: 24, dl_limit_mbps: 0 },
   },
   {
     id: 'turbo',
     name: '大盘满速',
-    desc: '吃满宽带 · 5 并发 · 50% 配额 · 保种 48h',
+    descRecycle: '吃满宽带 · 5 并发 · 50% 配额 · 满 48h 自动删',
+    descArchive: '吃满宽带 · 5 并发 · 50% 配额 · 下完自动入库',
     patch: { max_active: 5, quota_ratio: 50, size_min_gb: 15, size_max_gb: 200, keep_hours: 48, dl_limit_mbps: 0 },
   },
 ] as const
@@ -1455,7 +1458,9 @@ export function BrushSection() {
                   className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3 py-2 text-left transition-colors hover:border-blue-400/40 hover:bg-blue-500/10 cursor-pointer"
                 >
                   <div className="text-xs font-semibold text-white">{p.name}</div>
-                  <div className="mt-0.5 text-[11px] text-slate-400">{p.desc}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    {brushMode === 'archive' ? p.descArchive : p.descRecycle}
+                  </div>
                 </button>
               ))}
             </div>
@@ -1468,7 +1473,7 @@ export function BrushSection() {
                   {(
                     [
                       { id: 'normal', label: '综合区' },
-                      { id: 'adult', label: '成人区（大体积高收益）' },
+                      { id: 'adult', label: '成人区（大体积）' },
                     ] as const
                   ).map((m) => {
                     const active = modes.includes(m.id)
@@ -1478,7 +1483,7 @@ export function BrushSection() {
                         type="button"
                         onClick={() => toggleMode(m.id)}
                         className={cn(
-                          'flex-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+                          'flex-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer',
                           active
                             ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
                             : 'border-white/[0.08] bg-[#0B0E16]/70 text-slate-400 hover:text-slate-200',
@@ -1494,7 +1499,9 @@ export function BrushSection() {
               <label className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
                   <span>同时下载并发 (1~10)</span>
-                  <span className="text-[10px] text-slate-500">下完转做种不占名额</span>
+                  <span className="text-[10px] text-slate-500">
+                    {brushMode === 'archive' ? '下完自动入库不占名额' : '下完转做种不占名额'}
+                  </span>
                 </span>
                 <Input
                   type="number"
@@ -1511,7 +1518,7 @@ export function BrushSection() {
 
               <label className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
-                  <span>磁盘配额占比 (5%~80%)</span>
+                  <span>{brushMode === 'archive' ? '在途刷流配额占比 (5%~80%)' : '磁盘配额占比 (5%~80%)'}</span>
                   {quotaPreviewGb > 0 && (
                     <span className="tnum text-[10px] text-amber-300">≈ {quotaPreviewGb.toFixed(0)} GB</span>
                   )}
@@ -1558,42 +1565,48 @@ export function BrushSection() {
 
               <div className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
-                  <span>下完后保种时长 (小时)</span>
+                  <span>{brushMode === 'archive' ? '下完后处理方式' : '保种满多久自动删 (小时)'}</span>
                   {brushMode === 'archive' && (
-                    <span className="text-[10px] text-sky-400">并入库模式永久做种</span>
+                    <span className="text-[10px] text-sky-400">自动入库 · 永久做种</span>
                   )}
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    type="number"
-                    min={1}
-                    max={720}
-                    value={keepHours}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setKeepHours(e.target.value)
-                    }}
-                    className="tnum h-8 w-20 text-xs"
-                  />
-                  {[12, 24, 48, 72].map((h) => (
-                    <button
-                      key={h}
-                      type="button"
-                      onClick={() => {
+                {brushMode === 'archive' ? (
+                  <div className="flex h-8 items-center rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-2.5 text-[11px] text-sky-200">
+                    下完自动转正入库并持续做种（不限时删除）
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={keepHours}
+                      onChange={(e) => {
                         setCfgDirty(true)
-                        setKeepHours(String(h))
+                        setKeepHours(e.target.value)
                       }}
-                      className={cn(
-                        'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
-                        Number(keepHours) === h
-                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                      )}
-                    >
-                      {h}h
-                    </button>
-                  ))}
-                </div>
+                      className="tnum h-8 w-20 text-xs"
+                    />
+                    {[12, 24, 48, 72].map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        onClick={() => {
+                          setCfgDirty(true)
+                          setKeepHours(String(h))
+                        }}
+                        className={cn(
+                          'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
+                          Number(keepHours) === h
+                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                            : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                        )}
+                      >
+                        {h}h
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -2059,7 +2072,9 @@ export function BrushSection() {
                           {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
                           {pct >= 99.9 && (
                             <span className="text-slate-400">
-                              已做种 {Number(it.seeding_h || 0).toFixed(1)}h / {it.keep_hours ?? 24}h
+                              {st?.config?.brush_mode === 'archive'
+                                ? '已下完 · 等待自动入库'
+                                : `已做种 ${Number(it.seeding_h || 0).toFixed(1)}h / ${it.keep_hours ?? 24}h`}
                             </span>
                           )}
                         </div>
