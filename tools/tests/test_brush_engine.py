@@ -389,6 +389,107 @@ def main():
         organizer.DISKS = orig_disks
         brush.set_config({"brush_mode": "recycle", "enabled": False})
 
+    # ---- 10. 上传稳态优化（模块 A/B/C/D） ----
+    print("\n== 10. 上传稳态优化（补汇报 / 保上传让路 / 防红海换血 / qB 参数体检）==")
+    # 模块 A：90s 单次安全补汇报
+    reann_calls = []
+
+    class ReannQB:
+        def call(self, path, data=None):
+            if path == "/api/v2/torrents/reannounce":
+                reann_calls.append(dict(data or {}))
+            return ""
+
+    now_t = time.time()
+    h_new = "c" * 40
+    h_old = "d" * 40
+    brush._qb = ReannQB()
+    brush._cfg["auto_reannounce"] = True
+    brush._state["items"] = {
+        h_new: {"hash": h_new, "name": "New.Hot.2026", "added": now_t - 120},
+        h_old: {"hash": h_old, "name": "Old.Seed.2026", "added": now_t - 900},
+    }
+    alive_ra = {
+        h_new: {"hash": h_new, "progress": 0.1, "state": "downloading", "num_seeds": 1, "num_leechs": 0, "dlspeed": 0, "upspeed": 0},
+        h_old: {"hash": h_old, "progress": 0.1, "state": "downloading", "num_seeds": 0, "num_leechs": 0, "dlspeed": 0, "upspeed": 0},
+    }
+    check(brush._reannounce_tick(alive_ra, now=now_t) == 1 and len(reann_calls) == 1 and reann_calls[0].get("hashes") == h_new,
+          "模块 A：新种 120s 少 Peer 自动触发 1 次补汇报，老种不打扰", reann_calls)
+    check(brush._reannounce_tick(alive_ra, now=now_t + 60) == 0 and len(reann_calls) == 1,
+          "模块 A：同一颗种终身最多补汇报 1 次（绝不重复触发）", reann_calls)
+
+    # 模块 B：保上传下行自适应让路
+    up_dl_rows = [
+        {"hash": "e" * 40, "tags": "brush", "progress": 1.0, "state": "uploading", "upspeed": 4 * 1024 * 1024, "dl_limit": 0},
+        {"hash": "f" * 40, "tags": "brush", "progress": 0.3, "state": "downloading", "upspeed": 0, "dl_limit": 0},
+    ]
+
+    class UpProtQB:
+        def call(self, path, data=None):
+            if path == "/api/v2/torrents/info":
+                return json.dumps(up_dl_rows)
+            if path == "/api/v2/torrents/setDownloadLimit":
+                hs = set((data or {}).get("hashes", "").split("|"))
+                lim = int((data or {}).get("limit", "0"))
+                for r in up_dl_rows:
+                    if r["hash"] in hs:
+                        r["dl_limit"] = lim
+            return ""
+
+    brush._qb = UpProtQB()
+    brush._cfg["up_protect_dl"] = True
+    brush._cfg["upload_cap_mbps"] = 40
+    brush._cfg["dl_limit_mbps"] = 0
+    brush._DL_YIELD["mode"] = "idle"
+    brush._UP_PROTECT_DL["throttled"].clear()
+    brush._UP_PROTECT_DL["low_streak"] = 0
+    brush._up_protect_dl_tick()
+    check(brush._UP_PROTECT_DL["mode"] == "protecting" and up_dl_rows[1]["dl_limit"] > 0,
+          "模块 B：高上传时自动给刷流下载施加温和下行软限速", (brush._UP_PROTECT_DL["mode"], up_dl_rows[1]["dl_limit"]))
+    up_dl_rows[0]["upspeed"] = 100 * 1024
+    brush._up_protect_dl_tick()
+    brush._up_protect_dl_tick()
+    check(brush._UP_PROTECT_DL["mode"] == "idle" and up_dl_rows[1]["dl_limit"] == 0,
+          "模块 B：上传回落连续 2 轮后自动恢复全速下载", (brush._UP_PROTECT_DL["mode"], up_dl_rows[1]["dl_limit"]))
+
+    # 模块 C：无 Peer 快速换血 + 下载期红海止损
+    brush._cfg["fast_evict_stale"] = True
+    it_np = {"added": now_t - 4000}
+    info_np = {"progress": 1.0, "seeding_time": 3000, "upspeed": 0, "num_complete": 10, "num_incomplete": 0, "state": "stalledUP"}
+    check(not brush._is_low_yield_stale(it_np, info_np, now_t), "模块 C：无 Peer 首次观察记录计时不立刻删")
+    check(brush._is_low_yield_stale(it_np, info_np, now_t + 610), "模块 C：做种 50min 且无 Peer 持续 10min 提前换血")
+    it_red = {"added": now_t - 3600}
+    info_red = {"progress": 0.3, "seeding_time": 0, "upspeed": 1024, "num_complete": 40, "num_incomplete": 5, "state": "downloading"}
+    check(not brush._is_low_yield_stale(it_red, info_red, now_t), "模块 C：下载期红海首次观察开始计时")
+    check(brush._is_low_yield_stale(it_red, info_red, now_t + 910), "模块 C：下载中变红海持续 15min 提前止损让槽")
+
+    # 模块 D：qB 家宽参数体检与一键优化
+    mock_prefs = {
+        "upload_choking_algorithm": 0,
+        "upload_slots_behavior": 1,
+        "max_uploads": 0,
+        "max_uploads_per_torrent": 50,
+        "max_connec": 2000,
+        "max_connec_per_torrent": 200,
+        "async_io_threads": 2,
+    }
+
+    class TuneQB:
+        def call(self, path, data=None):
+            if path == "/api/v2/app/preferences":
+                return json.dumps(mock_prefs)
+            if path == "/api/v2/app/setPreferences":
+                patch = json.loads((data or {}).get("json") or "{}")
+                mock_prefs.update(patch)
+            return ""
+
+    brush._qb = TuneQB()
+    rep0 = brush.qb_tune_inspect()
+    check(rep0.get("ok") and rep0.get("need_tune") == 7, "模块 D：体检准确识别全部 7 项非最优家宽参数", rep0)
+    app_r = brush.qb_tune_apply()
+    check(app_r.get("ok") and app_r.get("applied") == 7 and app_r.get("report", {}).get("need_tune") == 0,
+          "模块 D：一键优化后全部 7 项参数达标（need_tune=0）", app_r)
+
     print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
                   else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
     for m in FAILED:

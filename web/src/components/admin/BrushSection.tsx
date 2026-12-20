@@ -181,6 +181,7 @@ export function BrushSection() {
 
   // Collapsible panels
   const [showCfg, setShowCfg] = useState(false)
+  const [showQbTune, setShowQbTune] = useState(false)
   const [showLog, setShowLog] = useState(false)
   const [showSplitGuide, setShowSplitGuide] = useState(false)
 
@@ -198,6 +199,9 @@ export function BrushSection() {
   const [proxyGuard, setProxyGuard] = useState(true)
   const [uploadPrioEnabled, setUploadPrioEnabled] = useState(true)
   const [uploadCapMbps, setUploadCapMbps] = useState('0')
+  const [autoReannounce, setAutoReannounce] = useState(true)
+  const [upProtectDl, setUpProtectDl] = useState(true)
+  const [fastEvictStale, setFastEvictStale] = useState(true)
 
   // Candidate UI state
   const [poolScope, setPoolScope] = useState<'all' | 'strict'>('all')
@@ -317,6 +321,29 @@ export function BrushSection() {
     staleTime: 60_000,
   })
 
+  const qbTuneQ = useQuery({
+    queryKey: ['brush-qb-tune'],
+    queryFn: api.brushQbTune,
+    enabled: showQbTune,
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const qbTuneApplyMut = useMutation({
+    mutationFn: (keys?: string[]) => api.brushQbTuneApply(keys),
+    onSuccess: (r) => {
+      if (!r.ok) return toast.error(r.error || '写入 qB 参数失败')
+      toast.success(r.msg || '已应用家宽刷流推荐参数')
+      if (r.report) {
+        qc.setQueryData(['brush-qb-tune'], r.report)
+      } else {
+        qc.invalidateQueries({ queryKey: ['brush-qb-tune'] })
+      }
+      refreshAll()
+    },
+    onError: (e: Error) => toast.error(e.message || '写入 qB 参数失败'),
+  })
+
   // Sync live limits into inputs unless user is actively typing
   useEffect(() => {
     const qb = stQ.data?.qb
@@ -343,6 +370,9 @@ export function BrushSection() {
     setProxyGuard(c.proxy_guard !== false)
     setUploadPrioEnabled(c.upload_prio_enabled !== false)
     setUploadCapMbps(String(c.upload_cap_mbps ?? 0))
+    setAutoReannounce(c.auto_reannounce !== false)
+    setUpProtectDl(c.up_protect_dl !== false)
+    setFastEvictStale(c.fast_evict_stale !== false)
   }, [stQ.data?.config, cfgDirty])
 
   const refreshAll = () => {
@@ -398,6 +428,9 @@ export function BrushSection() {
         proxy_guard: proxyGuard,
         upload_prio_enabled: uploadPrioEnabled,
         upload_cap_mbps: Math.max(0, Math.round(Number(uploadCapMbps) || 0)),
+        auto_reannounce: autoReannounce,
+        up_protect_dl: upProtectDl,
+        fast_evict_stale: fastEvictStale,
       })
     },
     onSuccess: () => {
@@ -1234,6 +1267,15 @@ export function BrushSection() {
                 <Settings2 className="h-3.5 w-3.5" />
                 策略
               </Button>
+              <Button
+                size="sm"
+                variant={showQbTune ? 'secondary' : 'ghost'}
+                title="体检并一键优化 qBittorrent 家宽刷流参数（上传算法/槽位/连接数/磁盘I/O）"
+                onClick={() => setShowQbTune((v) => !v)}
+              >
+                <Gauge className="h-3.5 w-3.5" />
+                qB 体检
+              </Button>
             </div>
           </div>
 
@@ -1368,6 +1410,95 @@ export function BrushSection() {
             )}
           </div>
         </div>
+
+        {/* Collapsible qBittorrent Home-Broadband Tuning Panel (Module D) */}
+        {showQbTune && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.04] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Gauge className="h-4 w-4 text-emerald-400" />
+                <span className="text-xs font-semibold text-emerald-200">qBittorrent 家宽刷流参数体检</span>
+                {qbTuneQ.data?.ok && (
+                  <Badge variant={qbTuneQ.data.need_tune ? 'warn' : 'ok'}>
+                    {qbTuneQ.data.need_tune
+                      ? `发现 ${qbTuneQ.data.need_tune} 项可优化（已达标 ${qbTuneQ.data.ok_count}/${qbTuneQ.data.total}）`
+                      : `全部 ${qbTuneQ.data.total} 项已达标`}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={qbTuneQ.isFetching}
+                  onClick={() => void qbTuneQ.refetch()}
+                >
+                  <RefreshCw className={cn('h-3 w-3', qbTuneQ.isFetching && 'animate-spin')} />
+                  重新检测
+                </Button>
+                {qbTuneQ.data?.ok && (qbTuneQ.data.need_tune ?? 0) > 0 && (
+                  <Button
+                    size="xs"
+                    disabled={qbTuneApplyMut.isPending}
+                    onClick={() => qbTuneApplyMut.mutate(undefined)}
+                  >
+                    {qbTuneApplyMut.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                    一键应用全部推荐项
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowQbTune(false)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {qbTuneQ.isLoading ? (
+              <div className="flex items-center gap-2 py-3 text-xs text-slate-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                正在读取 qBittorrent 当前设置…
+              </div>
+            ) : !qbTuneQ.data?.ok ? (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                {qbTuneQ.data?.error || '无法读取 qB 设置，请确认 qBittorrent 已连接'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {(qbTuneQ.data.items || []).map((it) => (
+                  <div
+                    key={it.key}
+                    className={cn(
+                      'rounded-xl border px-3 py-2 text-xs space-y-1',
+                      it.ok
+                        ? 'border-white/[0.06] bg-[#0B0E16]/60'
+                        : 'border-amber-500/30 bg-amber-500/[0.06]',
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-slate-100">{it.label}</span>
+                      <Badge variant={it.ok ? 'ok' : 'warn'}>{it.ok ? '已达标' : '建议优化'}</Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] tnum">
+                      <span className="text-slate-400">当前：</span>
+                      <span className={it.ok ? 'text-emerald-300' : 'text-amber-200'}>{it.current_text}</span>
+                      {!it.ok && (
+                        <>
+                          <span className="text-slate-500">→</span>
+                          <span className="text-slate-400">推荐：</span>
+                          <span className="font-medium text-emerald-300">{it.recommended_text}</span>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[10px] leading-relaxed text-slate-400">{it.reason}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Clean Collapsible Strategy Panel (zero legacy clutter, preset-driven) */}
         {showCfg && (
@@ -1703,6 +1834,67 @@ export function BrushSection() {
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* Upload Stability Optimizations (Modules A / B / C) */}
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-200">上传稳态优化（减少速度时快时慢）</span>
+                {st?.up_protect_dl?.mode === 'protecting' && (
+                  <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
+                )}
+              </div>
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">新种 90 秒安全补汇报（Reannounce）</div>
+                  <div className="text-[11px] text-slate-400">
+                    新刷流种加入 90 秒后若连入 Peer 偏少，自动补汇报 1 次抢首发连接（每颗种终身最多 1 次，安全不踩频控）
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={autoReannounce}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setAutoReannounce(e.target.checked)
+                  }}
+                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">保上传下行自适应让路</div>
+                  <div className="text-[11px] text-slate-400">
+                    总上传高负载（≥65%）时给正在下载的新刷流种温和软限速，避免机械盘 I/O 争抢与上行 ACK 拥塞把上传拉垮
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={upProtectDl}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setUpProtectDl(e.target.checked)
+                  }}
+                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">无 Peer 提前换血与下载期红海止损（仅循环模式）</div>
+                  <div className="text-[11px] text-slate-400">
+                    做种几乎无下载者持续 10 分钟或下载中彻底变红海持续 15 分钟时提前腾槽；刷流并入库模式下绝不触发
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={fastEvictStale}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setFastEvictStale(e.target.checked)
+                  }}
+                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                />
+              </label>
             </div>
 
             <div className="flex justify-end gap-2 pt-1">

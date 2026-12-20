@@ -11595,6 +11595,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if path == "/api/brush/qb-tune":
+            try:
+                self._json(brush.qb_tune_inspect())
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
         if path == "/api/brush/status":
             try:
                 st = brush.status()
@@ -13428,6 +13435,14 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/brush/netcheck":
             try:
                 self._json(brush.netcheck(force=True))
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/brush/qb-tune":
+            try:
+                keys = payload.get("keys") if isinstance(payload.get("keys"), list) else None
+                self._json(brush.qb_tune_apply(keys=keys))
             except Exception as exc:      # noqa: BLE001
                 self._err(exc)
             return

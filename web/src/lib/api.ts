@@ -827,6 +827,14 @@ export interface BrushStatusResp {
     limit_mbps?: number
     updated?: number
   }
+  up_protect_dl?: {
+    enabled?: boolean
+    mode?: 'off' | 'idle' | 'protecting' | string
+    limit_mbps?: number
+    throttled_count?: number
+    summary?: string
+    updated?: number
+  }
   qb_iface?: {
     bound?: string
     dead?: boolean
@@ -868,6 +876,9 @@ export interface BrushStatusResp {
     upload_cap_mbps?: number
     dl_yield_enabled?: boolean
     dl_yield_mbps?: number
+    auto_reannounce?: boolean
+    up_protect_dl?: boolean
+    fast_evict_stale?: boolean
   }
   disks?: Array<{ id: string; free: number; quota: number; used: number }>
   items?: BrushItem[]
@@ -912,6 +923,26 @@ export interface BrushStatusResp {
     busy?: boolean
     auto_paused?: boolean
   }
+}
+
+export interface BrushQbTuneItem {
+  key: string
+  label: string
+  current: number | string
+  current_text: string
+  recommended: number | string
+  recommended_text: string
+  ok: boolean
+  reason: string
+}
+
+export interface BrushQbTuneResp {
+  ok: boolean
+  items?: BrushQbTuneItem[]
+  ok_count?: number
+  total?: number
+  need_tune?: number
+  error?: string
 }
 
 export interface BrushCandidate {
@@ -1154,6 +1185,12 @@ export const api = {
   brushDrop: (hash: string) => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/brush/drop', { hash }),
   brushClean: () => apiPost<{ ok: boolean; acted?: number; msg?: string; error?: string }>('/api/brush/clean', {}),
   brushGc: (dry = true) => apiPost<BrushGcResp>('/api/brush/gc', { dry }),
+  brushQbTune: () => apiFetch<BrushQbTuneResp>('/api/brush/qb-tune'),
+  brushQbTuneApply: (keys?: string[]) =>
+    apiPost<{ ok: boolean; applied?: number; msg?: string; error?: string; report?: BrushQbTuneResp }>(
+      '/api/brush/qb-tune',
+      keys ? { keys } : {},
+    ),
   mteamAccount: () => apiFetch<MteamAccountResp>('/api/mteam/account'),
   mteamLoginNow: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/login', {}),
   mteamSubmitCode: (code: string) =>

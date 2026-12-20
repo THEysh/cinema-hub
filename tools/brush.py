@@ -105,6 +105,10 @@ DEFAULTS = {
     # ★ 用户下载优先 · 刷流下行自动避让：检测到普通影片下载时，置顶用户任务 + 刷流下载限速 1 MB/s + 暂缓拉新
     "dl_yield_enabled": True,
     "dl_yield_mbps": 1.0,      # 避让期间刷流种下载软上限（MB/s，默认 1 MB/s，不断连且不影响已做种上传）
+    # ★ 上传稳态优化三大开关（v2.4.0）：
+    "auto_reannounce": True,   # 模块 A：新刷流种加入 90s 后若 Peer 过少，自动执行单次安全补汇报（每颗种最多 1 次）
+    "up_protect_dl": True,     # 模块 B：保上传下行自适应让路（总上传高负载时抑制刷流下载防机械盘卡顿与 ACK 拥塞）
+    "fast_evict_stale": True,  # 模块 C：循环模式下无 Peer 提前换血 + 下载中红海止损（并入库模式绝不触发）
 }
 
 _lock = threading.RLock()   # RLock：读侧也要加锁（见 _disk_state），
@@ -651,6 +655,17 @@ def _score(row, now):
         vf = 0.85
     # 2x 免费 = 上传翻倍，同样体积收益高一档
     multi = 1.5 if "2X" in discount else 1.0
+    # ★ 盒子饱和度修正（v2.4.0）：家宽抢不过已涌入大量 10G 盒子的红海种，
+    #   给「真蓝海首发（做种<=15且供需比>=2.5）」加权，对「盒子已扎堆/做种反超下载」强惩罚。
+    ratio_sl = (leechers + 1.0) / (seeders + 1.0)
+    if seeders <= 15 and ratio_sl >= 2.5:
+        crowd = 1.25
+    elif age_h >= 1.5 and seeders > leechers:
+        crowd = 0.35
+    elif seeders >= 30 and ratio_sl < 1.5:
+        crowd = 0.55
+    else:
+        crowd = 1.0
     return {
         "tid": str(row.get("id") or ""),
         "name": (row.get("name") or "").strip(),
@@ -663,9 +678,10 @@ def _score(row, now):
         "free_left_h": round(left_h, 1) if left_h < 900 else None,
         "discount": discount,
         "mode": row.get("_mode") or "normal",
-        "score": round(fresh * supply * vf * multi, 2),
+        "score": round(fresh * supply * vf * multi * crowd, 2),
         "strict": True,
-        "why": ("首发窗口" if age_h < 2 and seeders < 10 else
+        "why": ("真蓝海首发" if seeders <= 15 and ratio_sl >= 2.5 and age_h < 2 else
+                "首发窗口" if age_h < 2 and seeders < 10 else
                 "供需失衡" if supply > 1.5 else "常规"),
         **_row_meta_tags(row),
     }
@@ -2279,10 +2295,13 @@ _LOW_UP_STALE_BPS = 50 * 1024
 
 
 def _is_low_yield_stale(it, info, now):
-    """已完成做种的「低产换血」判定：直接以真实上传产出为准，不再只卡红海比。
+    """循环刷流「低产换血」判定（已下完做种 + 开启 fast_evict_stale 时的无 Peer 快速换血与下载期红海止损）。
 
     - 正在高速上传（>= 50 KB/s）的种立即清零低速计时，坚决留住；
     - 已做种 >= 2 小时且连续 30 分钟上传 < 50 KB/s → 低产淘汰；
+    - 开启 fast_evict_stale 时：
+        · 已做种 >= 45 分钟、几乎无人下载（num_incomplete <= 1）且上传 < 15 KB/s 持续 10 分钟 → 提前换血；
+        · 下载中（5% ~ 85%）、已加入 >= 45 分钟、已彻底沦为红海（做种 >= 25 且做种 > 下载 × 2）且上传 < 30 KB/s 持续 15 分钟 → 提前止损让槽；
     - 兜底（重启后首轮）：已做种 >= 6 小时且上传 < 20 KB/s，或做种 >= 4 小时且红海比 >= 15 且上传 < 20 KB/s → 立刻换血。
     """
     if str(info.get("state") or "") in _PAUSED_STATES:
@@ -2295,12 +2314,42 @@ def _is_low_yield_stale(it, info, now):
         leech = int(info.get("num_incomplete") or 0)
     except (TypeError, ValueError):
         return False
+    fast = bool(_cfg.get("fast_evict_stale", True))
     if progress < 0.999:
         it.pop("low_up_since", None)
+        it.pop("no_peer_since", None)
+        # 下载期红海止损（仅 fast_evict_stale 开启且非并入库模式，且进度在 5%~85% 之间）
+        if fast and 0.05 <= progress < 0.85:
+            added = float(it.get("added") or 0)
+            age_s = (now - added) if added > 0 else 0.0
+            is_red_sea = (seeds >= 25 and seeds > max(1, leech) * 2 and upspeed < 30 * 1024)
+            if age_s >= 45 * 60 and is_red_sea:
+                since = float(it.get("dl_red_since") or 0)
+                if since <= 0:
+                    it["dl_red_since"] = now
+                elif (now - since) >= 900:
+                    return True
+            else:
+                it.pop("dl_red_since", None)
+        else:
+            it.pop("dl_red_since", None)
         return False
+
+    it.pop("dl_red_since", None)
     if upspeed >= _LOW_UP_STALE_BPS:
         it["low_up_since"] = 0.0
+        it.pop("no_peer_since", None)
         return False
+    # 无 Peer 快速换血：已做种 >= 45 分钟、几乎无下载者且上传 < 15 KB/s 持续 10 分钟
+    if fast and seeding >= 45 * 60 and leech <= 1 and upspeed < 15 * 1024:
+        np_since = float(it.get("no_peer_since") or 0)
+        if np_since <= 0:
+            it["no_peer_since"] = now
+        elif (now - np_since) >= 600:
+            return True
+    else:
+        it.pop("no_peer_since", None)
+
     low_since = float(it.get("low_up_since") or 0)
     if low_since <= 0:
         it["low_up_since"] = now
@@ -2314,6 +2363,64 @@ def _is_low_yield_stale(it, info, now):
     if seeding >= 4 * 3600 and upspeed < 20 * 1024 and seeds >= 30 and (seeds / float(max(1, leech))) >= 15.0:
         return True
     return False
+
+
+def _reannounce_tick(alive, now=None):
+    """模块 A：新刷流种加入 90s 后若连入 Peer 偏少或未起速，执行单次安全补汇报（每颗种终身最多 1 次）。"""
+    if not _cfg.get("auto_reannounce", True) or not _qb or not alive:
+        return 0
+    now = time.time() if now is None else now
+    fired = 0
+    dirty = False
+    with _lock:
+        snap = list(_state["items"].items())
+    for h, it in snap:
+        if not isinstance(it, dict) or it.get("reannounced"):
+            continue
+        added = float(it.get("added") or 0)
+        if added <= 0:
+            it["reannounced"] = True
+            dirty = True
+            continue
+        age_s = now - added
+        if age_s < 90:
+            continue
+        if age_s > 600:
+            # 超过 10 分钟的老种（如重启后）不再补汇报
+            it["reannounced"] = True
+            dirty = True
+            continue
+        info = alive.get(h)
+        if not info:
+            continue
+        if str(info.get("state") or "") in _PAUSED_STATES:
+            continue
+        try:
+            prog = float(info.get("progress") or 0)
+            n_seeds = int(info.get("num_seeds") or 0)
+            n_leechs = int(info.get("num_leechs") or 0)
+            dl_spd = int(info.get("dlspeed") or 0)
+            up_spd = int(info.get("upspeed") or 0)
+        except (TypeError, ValueError):
+            continue
+        if prog >= 0.999:
+            it["reannounced"] = True
+            dirty = True
+            continue
+        peers_conn = n_seeds + n_leechs
+        if peers_conn <= 2 or (dl_spd < 200 * 1024 and up_spd < 100 * 1024):
+            try:
+                _qb.call("/api/v2/torrents/reannounce", {"hashes": h})
+                fired += 1
+                _log("首发补汇报：%s（加入 %ds，当前连入 %d Peer）"
+                     % (str(it.get("name") or h)[:36], int(age_s), peers_conn))
+            except Exception:      # noqa: BLE001
+                pass
+        it["reannounced"] = True
+        dirty = True
+    if dirty:
+        _save()
+    return fired
 
 
 def clean():
@@ -2342,6 +2449,8 @@ def clean():
     now = time.time()
     frozen = (not _cfg.get("enabled")) or _proxy_blocked()
     archive_mode = _is_archive_mode()
+    if not frozen:
+        _reannounce_tick(alive, now=now)
     keep_sec = float(_cfg["keep_hours"]) * 3600
     acted = 0
     for h, it in list(_state["items"].items()):
@@ -2397,9 +2506,9 @@ def clean():
         if _is_dead(it, info, now):
             acted += _drop(h, "死种（0%无源）")
             continue
-        # ★ 低产种提前换血：已做种较久且持续低速上传，提前腾出空间给新热种
-        if _is_low_yield_stale(it, info, now):
-            acted += _drop(h, "低产换血（长期低速）")
+        # ★ 低产种提前换血（仅循环刷流模式；并入库模式绝不触发低产/红海删除）
+        if (not archive_mode) and _is_low_yield_stale(it, info, now):
+            acted += _drop(h, "低产换血（长期低速/红海）")
             continue
     if frozen or archive_mode:
         # 停机或「刷流并入库」模式下绝不执行配额淘汰删除，保护已完成资源不被删
@@ -3201,6 +3310,296 @@ def trigger_dl_yield_async(delay=1.5):
 
 
 # ----------------------------------------------------------------------------
+# 模块 B：保上传下行自适应让路（高上传时给刷流新种温和下行软限速，防机械盘卡顿与 ACK 拥塞）
+# ----------------------------------------------------------------------------
+_UP_PROTECT_DL = {
+    "throttled": {},       # {hash: limit_bps} 仅记录本模块临时限速的刷流下载种
+    "low_streak": 0,       # 连续低负载轮次（防抖）
+    "mode": "idle",        # "off" | "idle" | "protecting"
+    "limit_mbps": 0.0,
+    "throttled_count": 0,
+    "summary": "空闲（全速下载）",
+    "updated": 0.0,
+}
+
+
+def _up_protect_dl_restore_all(reason="空闲（全速下载）", mode="idle"):
+    with _lock:
+        old = list(_UP_PROTECT_DL["throttled"].keys())
+    if old and not _dl_yield_active():
+        _qb_set_dl_limit(old, _base_brush_dl_limit())
+    with _lock:
+        _UP_PROTECT_DL["throttled"].clear()
+        _UP_PROTECT_DL["low_streak"] = 0
+        _UP_PROTECT_DL["mode"] = mode
+        _UP_PROTECT_DL["throttled_count"] = 0
+        _UP_PROTECT_DL["limit_mbps"] = 0.0
+        _UP_PROTECT_DL["summary"] = reason
+        _UP_PROTECT_DL["updated"] = time.time()
+
+
+def _up_protect_dl_view():
+    with _lock:
+        return {
+            "enabled": bool(_cfg.get("up_protect_dl", True)),
+            "mode": _UP_PROTECT_DL["mode"],
+            "limit_mbps": _UP_PROTECT_DL["limit_mbps"],
+            "throttled_count": _UP_PROTECT_DL["throttled_count"],
+            "summary": _UP_PROTECT_DL["summary"],
+            "updated": _UP_PROTECT_DL["updated"],
+        }
+
+
+def _up_protect_dl_tick():
+    """模块 B 主调度：当总上传高负载（>=65% 上行参考值）时，温和抑制正在下载的刷流新种。
+    若用户影片下行避让（_dl_yield_active）正在生效，本模块自动让权，绝不覆写 1 MB/s 用户避让限速。
+    """
+    if not _cfg.get("up_protect_dl", True):
+        _up_protect_dl_restore_all("已关闭", mode="off")
+        return
+    if _dl_yield_active():
+        # 用户正在下载普通影片，已由 _dl_yield_tick 压低刷流下载，本模块不插手
+        with _lock:
+            _UP_PROTECT_DL["throttled"].clear()
+            _UP_PROTECT_DL["mode"] = "idle"
+            _UP_PROTECT_DL["throttled_count"] = 0
+            _UP_PROTECT_DL["summary"] = "用户下载避让接管中"
+            _UP_PROTECT_DL["updated"] = time.time()
+        return
+    if not _qb:
+        return
+    try:
+        raw = _qb.call("/api/v2/torrents/info")
+        all_torrents = json.loads(raw or "[]")
+    except Exception:              # noqa: BLE001
+        return
+    if not isinstance(all_torrents, list):
+        return
+
+    now = time.time()
+    total_up = sum(int(t.get("upspeed") or 0) for t in all_torrents)
+    with _lock:
+        tracked_brush = set(_state["items"].keys())
+        prev_throttled = dict(_UP_PROTECT_DL["throttled"])
+        low_streak = int(_UP_PROTECT_DL["low_streak"] or 0)
+        peak_bps = max(int(_UP_PRIO.get("peak_bps") or 0), total_up)
+        if total_up > int(_UP_PRIO.get("peak_bps") or 0):
+            _UP_PRIO["peak_bps"] = total_up
+
+    cfg_cap = int(_cfg.get("upload_cap_mbps") or 0)
+    cap_bps = (cfg_cap * 125_000) if cfg_cap > 0 else max(30 * 125_000, peak_bps)
+
+    brush_dls = {}
+    for t in all_torrents:
+        h = str(t.get("hash") or "").lower()
+        if not h:
+            continue
+        tags = {x.strip().lower() for x in str(t.get("tags") or "").split(",") if x.strip()}
+        if ("brush" in tags) or (h in tracked_brush):
+            st_name = str(t.get("state") or "")
+            prog = _num_or(t.get("progress"), 0.0)
+            if prog < 0.999 and st_name not in _BRUSH_DL_SKIP_STATES:
+                brush_dls[h] = int(t.get("dl_limit") or 0)
+
+    if not brush_dls:
+        _up_protect_dl_restore_all("空闲（无在途刷流下载）", mode="idle")
+        return
+
+    base_bps = _base_brush_dl_limit()
+    if total_up >= cap_bps * 0.65:
+        low_streak = 0
+        # 温和下行软上限：3~15 MB/s（默认按上行容量的 1.5 倍估算，兼顾下载进度与机械盘 I/O）
+        soft_bps = max(3 * 1024 * 1024, min(15 * 1024 * 1024, int(cap_bps * 1.5)))
+        target_bps = min(base_bps, soft_bps) if base_bps > 0 else soft_bps
+        need_set = [h for h, cur_lim in brush_dls.items() if cur_lim != target_bps]
+        if need_set:
+            _qb_set_dl_limit(need_set, target_bps)
+        # 已经下完或不再下载的旧记录恢复原限速
+        to_release = [h for h in prev_throttled if h not in brush_dls]
+        if to_release:
+            _qb_set_dl_limit(to_release, base_bps)
+        next_map = {h: target_bps for h in brush_dls}
+        lim_mb = round(target_bps / (1024 * 1024), 1)
+        with _lock:
+            _UP_PROTECT_DL["throttled"] = next_map
+            _UP_PROTECT_DL["low_streak"] = 0
+            _UP_PROTECT_DL["mode"] = "protecting"
+            _UP_PROTECT_DL["limit_mbps"] = lim_mb
+            _UP_PROTECT_DL["throttled_count"] = len(next_map)
+            _UP_PROTECT_DL["summary"] = f"保上传中：总上传高负载，{len(next_map)} 个刷流下载软限 {lim_mb:g} MB/s"
+            _UP_PROTECT_DL["updated"] = now
+    elif total_up <= cap_bps * 0.40:
+        low_streak += 1
+        if low_streak >= 2 or not prev_throttled:
+            _up_protect_dl_restore_all("空闲（全速下载）", mode="idle")
+        else:
+            with _lock:
+                _UP_PROTECT_DL["low_streak"] = low_streak
+                _UP_PROTECT_DL["updated"] = now
+    else:
+        with _lock:
+            _UP_PROTECT_DL["updated"] = now
+
+
+# ----------------------------------------------------------------------------
+# 模块 D：qBittorrent 家宽刷流参数体检与一键优化
+# ----------------------------------------------------------------------------
+_CHOKING_LABELS = {0: "轮询（RoundRobin）", 1: "最快上传优先（FastestUpload）", 2: "防吸血（AntiLeech）"}
+_SLOTS_LABELS = {0: "固定槽位（FixedSlots）", 1: "基于速率浮动（UploadRateBased）"}
+
+
+def _qb_tune_specs():
+    """返回家宽刷流 qB 参数体检规格列表。"""
+    return [
+        {
+            "key": "upload_choking_algorithm",
+            "label": "上传阻塞算法",
+            "recommended": 1,
+            "check": lambda v: int(v) == 1,
+            "fmt": lambda v: _CHOKING_LABELS.get(int(v), str(v)),
+            "reason": "优先把家宽上行喂给能吃满速度的快 Peer，避免轮询把带宽切碎导致掉速",
+        },
+        {
+            "key": "upload_slots_behavior",
+            "label": "上传槽位分配策略",
+            "recommended": 0,
+            "check": lambda v: int(v) == 0,
+            "fmt": lambda v: _SLOTS_LABELS.get(int(v), str(v)),
+            "reason": "固定槽位上限配合合理槽位数，防止连接激增时每个 Peer 速度骤降断连",
+        },
+        {
+            "key": "max_uploads",
+            "label": "全局最大上传槽位",
+            "recommended": 30,
+            "check": lambda v: 15 <= int(v) <= 60,
+            "fmt": lambda v: "不限" if int(v) <= 0 else f"{int(v)} 个",
+            "reason": "家宽上行建议 15~60 个槽位，过多会把带宽切碎、过少容易吃不满上行",
+        },
+        {
+            "key": "max_uploads_per_torrent",
+            "label": "单种最大上传槽位",
+            "recommended": 8,
+            "check": lambda v: 4 <= int(v) <= 15,
+            "fmt": lambda v: "不限" if int(v) <= 0 else f"{int(v)} 个",
+            "reason": "单种建议 4~15 个上传槽位，确保首发热种能集中吃满上行带宽",
+        },
+        {
+            "key": "max_connec",
+            "label": "全局最大连接数",
+            "recommended": 500,
+            "check": lambda v: 300 <= int(v) <= 1000,
+            "fmt": lambda v: "不限" if int(v) <= 0 else f"{int(v)}",
+            "reason": "家宽路由器 NAT 表有限，建议 300~1000，过高易导致路由卡死或全员断流",
+        },
+        {
+            "key": "max_connec_per_torrent",
+            "label": "单种最大连接数",
+            "recommended": 60,
+            "check": lambda v: 40 <= int(v) <= 120,
+            "fmt": lambda v: "不限" if int(v) <= 0 else f"{int(v)}",
+            "reason": "单种 40~120 连接兼顾抢 Peer 效率与家宽路由稳定性",
+        },
+        {
+            "key": "async_io_threads",
+            "label": "异步磁盘 I/O 线程数",
+            "recommended": 8,
+            "check": lambda v: 4 <= int(v) <= 16,
+            "fmt": lambda v: f"{int(v)} 线程",
+            "reason": "提升机械盘/多盘并发读写与哈希校验能力，减少刷流期间卡盘掉速",
+        },
+    ]
+
+
+def qb_tune_inspect():
+    """读取当前 qBittorrent 参数并生成家宽刷流优化体检报告。"""
+    if not _qb:
+        return {"ok": False, "error": "qB 客户端未就绪"}
+    try:
+        raw = _qb.call("/api/v2/app/preferences")
+        prefs = json.loads(raw or "{}")
+    except Exception as exc:       # noqa: BLE001
+        return {"ok": False, "error": f"读取 qB 设置失败：{type(exc).__name__}: {exc}"}
+    if not isinstance(prefs, dict):
+        return {"ok": False, "error": "qB 返回的配置格式异常"}
+
+    items = []
+    ok_cnt = 0
+    for sp in _qb_tune_specs():
+        k = sp["key"]
+        if k not in prefs:
+            continue
+        cur = prefs.get(k)
+        try:
+            is_ok = bool(sp["check"](cur))
+            cur_txt = sp["fmt"](cur)
+        except (TypeError, ValueError):
+            is_ok = False
+            cur_txt = str(cur)
+        rec = sp["recommended"]
+        rec_txt = sp["fmt"](rec)
+        if is_ok:
+            ok_cnt += 1
+        items.append({
+            "key": k,
+            "label": sp["label"],
+            "current": cur,
+            "current_text": cur_txt,
+            "recommended": rec,
+            "recommended_text": rec_txt,
+            "ok": is_ok,
+            "reason": sp["reason"],
+        })
+    return {
+        "ok": True,
+        "items": items,
+        "ok_count": ok_cnt,
+        "total": len(items),
+        "need_tune": len(items) - ok_cnt,
+    }
+
+
+def qb_tune_apply(keys=None):
+    """将家宽刷流推荐参数一键写入 qBittorrent（默认只写未达标项）。"""
+    if not _qb:
+        return {"ok": False, "error": "qB 客户端未就绪"}
+    report = qb_tune_inspect()
+    if not report.get("ok"):
+        return report
+    wanted = {str(x).strip() for x in (keys or []) if str(x).strip()} if keys else None
+    patch = {}
+    applied_labels = []
+    for it in report.get("items") or []:
+        k = it["key"]
+        if wanted is not None:
+            if k not in wanted:
+                continue
+        elif it["ok"]:
+            continue
+        patch[k] = it["recommended"]
+        applied_labels.append(f"{it['label']}→{it['recommended_text']}")
+    if not patch:
+        return {
+            "ok": True,
+            "applied": 0,
+            "msg": "当前 qB 参数已全部符合家宽刷流推荐标准，无需修改",
+            "report": report,
+        }
+    try:
+        _qb.call("/api/v2/app/setPreferences", {"json": json.dumps(patch)})
+    except Exception as exc:       # noqa: BLE001
+        return {"ok": False, "error": f"写入 qB 设置失败：{type(exc).__name__}: {exc}"}
+    _log("qB 家宽参数优化：" + "，".join(applied_labels))
+    after = qb_tune_inspect()
+    return {
+        "ok": True,
+        "applied": len(patch),
+        "applied_keys": list(patch.keys()),
+        "msg": f"已优化 {len(patch)} 项 qB 家宽刷流参数，立即生效",
+        "report": after if after.get("ok") else report,
+    }
+
+
+# ----------------------------------------------------------------------------
 # qB 绑定网卡健康巡检与失效自动自愈（防 Windows 网卡编号变化导致全员 disconnected / 0 上传）
 # ----------------------------------------------------------------------------
 _IFACE_SKIP_KW = (
@@ -3372,6 +3771,12 @@ def _loop():
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 上传优先调度失败：{type(exc).__name__}: {exc}",
                       flush=True)
+            # 保上传下行自适应让路：总上传高负载时抑制刷流下载防机械盘 I/O 卡顿
+            try:
+                _up_protect_dl_tick()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 保上传下行让路调度失败：{type(exc).__name__}: {exc}",
+                      flush=True)
         except Exception as exc:      # noqa: BLE001
             _state["error"] = f"{type(exc).__name__}: {exc}"
             print(f"[brush] 循环异常：{type(exc).__name__}: {exc}", flush=True)
@@ -3504,6 +3909,11 @@ def set_config(patch):
             _dl_yield_tick()
         except Exception as exc:      # noqa: BLE001
             print(f"[brush] 下行避让配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
+    if "up_protect_dl" in changed or "dl_limit_mbps" in changed or "upload_cap_mbps" in changed:
+        try:
+            _up_protect_dl_tick()
+        except Exception as exc:      # noqa: BLE001
+            print(f"[brush] 保上传下行让路即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
     if "brush_mode" in changed and _is_archive_mode() and _cfg.get("enabled"):
         # 刚切到「刷流并入库」且刷流开启中：后台立即触发一轮归档检查，不必等下一轮 60s 轮询
         threading.Thread(target=clean, daemon=True).start()
@@ -3643,6 +4053,7 @@ def status():
         "net": net_info,
         "upload_prio": _upload_prio_view(),
         "dl_yield": _dl_yield_view(),
+        "up_protect_dl": _up_protect_dl_view(),
         "qb_iface": _qb_iface_view(),
         "paused_count": sum(1 for x in items if x.get("paused")),
         "holds": sum(1 for x in items if x.get("hold")),
