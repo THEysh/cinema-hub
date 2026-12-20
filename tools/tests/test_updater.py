@@ -36,7 +36,7 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.3.8")
+        self.assertEqual(updater.current_version(), "2.3.9")
         os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
@@ -64,7 +64,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.3.8")
+        self.assertEqual(res["current_version"], "2.3.9")
         self.assertEqual(res["latest_version"], "2.4.0")
         self.assertTrue(res["has_update"])
         self.assertIn("2.4.0", res["update_cmd"])
@@ -86,8 +86,26 @@ class TestUpdater(unittest.TestCase):
 
         with mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
              mock.patch.object(updater.time, "sleep"):
-            updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.8", attempts=3)
+            ref = updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.9", attempts=3)
         self.assertEqual(calls["n"], 2)
+        self.assertEqual(ref, "ghcr.io/theysh/cinema-hub:2.3.9")
+
+    def test_pull_with_retry_falls_back_to_ghcr_mirror_and_retags(self):
+        pulled_repos = []
+
+        def fake_pull(repo, tag, timeout=600.0):
+            pulled_repos.append(repo)
+            if repo.startswith("ghcr.io/"):
+                raise RuntimeError('failed to copy: httpReadSeeker: failed open: Get "https://pkg-containers.githubusercontent.com/blob?sig=x": EOF')
+
+        with mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
+             mock.patch.object(updater, "_retag_image", return_value=True) as mock_retag, \
+             mock.patch.object(updater.time, "sleep"):
+            ref = updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.9", attempts=1)
+        self.assertEqual(pulled_repos[0], "ghcr.io/theysh/cinema-hub")
+        self.assertTrue(pulled_repos[1].startswith("ghcr.nju.edu.cn/"))
+        mock_retag.assert_called_once_with("ghcr.nju.edu.cn/theysh/cinema-hub:2.3.9", "ghcr.io/theysh/cinema-hub", "2.3.9")
+        self.assertEqual(ref, "ghcr.io/theysh/cinema-hub:2.3.9")
 
 
 if __name__ == "__main__":

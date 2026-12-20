@@ -23,11 +23,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_VERSION = "2.3.8"
+DEFAULT_VERSION = "2.3.9"
 GITHUB_REPO = (os.environ.get("FINDER_GITHUB_REPO") or "THEysh/cinema-hub").strip()
 IMAGE_REPO = (os.environ.get("FINDER_IMAGE") or f"ghcr.io/{GITHUB_REPO.lower()}").strip()
+GHCR_MIRRORS: Tuple[str, ...] = tuple(
+    m.strip().rstrip("/")
+    for m in (os.environ.get("GHCR_MIRRORS") or "ghcr.nju.edu.cn,ghcr.m.daocloud.io").split(",")
+    if m.strip()
+)
 DOCKER_SOCK = (os.environ.get("DOCKER_SOCK") or "/var/run/docker.sock").strip()
 
 _CACHE_TTL_SEC = 3600.0
@@ -500,35 +505,86 @@ def _is_transient_pull_error(err: str) -> bool:
     return any(h in low for h in _TRANSIENT_PULL_HINTS)
 
 
-def _pull_with_retry(image_repo: str, tag: str, attempts: int = 3, timeout: float = 600.0) -> None:
-    """拉取镜像并在遇到 GHCR/代理瞬时断流（EOF/超时/重置）时自动断点重试。"""
+def _candidate_pull_repos(image_repo: str) -> List[Tuple[str, str]]:
+    """生成镜像拉取候选列表：[(repo, 展示名), ...]，ghcr.io 自动追加国内加速镜像。"""
+    cands: List[Tuple[str, str]] = [(image_repo, "官方源")]
+    if image_repo.startswith("ghcr.io/"):
+        suffix = image_repo[len("ghcr.io/"):]
+        for mirror in GHCR_MIRRORS:
+            if mirror and mirror != "ghcr.io":
+                cands.append((f"{mirror}/{suffix}", mirror))
+    return cands
+
+
+def _retag_image(src_ref: str, dest_repo: str, dest_tag: str) -> bool:
+    """将加速镜像拉下的镜像重新打上官方仓库标签，保持容器镜像名与 compose 一致。"""
+    q_src = urllib.parse.quote(src_ref, safe="")
+    q_repo = urllib.parse.quote(dest_repo, safe="")
+    q_tag = urllib.parse.quote(dest_tag, safe="")
+    try:
+        st, _ = _docker_api("POST", f"/images/{q_src}/tag?repo={q_repo}&tag={q_tag}", timeout=15.0)
+        return st in (200, 201, 204)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: float = 600.0) -> str:
+    """拉取镜像：遇 GHCR 瞬时断流自动重试，仍失败则自动切换国内镜像源并 retag 回官方名。"""
+    cands = _candidate_pull_repos(image_repo)
+    canonical_ref = f"{image_repo}:{tag}"
     last_exc: Optional[Exception] = None
-    for i in range(1, max(1, attempts) + 1):
-        try:
-            _docker_pull_with_progress(image_repo, tag, timeout=timeout)
-            return
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            msg = str(exc)
-            if i >= attempts or not _is_transient_pull_error(msg):
-                break
-            wait_s = i * 2
-            _set_job(
-                "pulling",
-                f"镜像层传输遇到网络抖动（EOF/重置），{wait_s} 秒后自动续拉（第 {i + 1}/{attempts} 次）...",
-                "",
-                stage="重试拉取",
-            )
-            time.sleep(wait_s)
+
+    for idx, (cand_repo, label) in enumerate(cands):
+        # 官方源最多尝试 attempts 次；切换镜像源时各尝试最多 2 次
+        tries = max(1, attempts) if idx == 0 else 2
+        for i in range(1, tries + 1):
+            try:
+                if idx > 0 and i == 1:
+                    _set_job(
+                        "pulling",
+                        f"官方源拉取中断，自动切换加速源 {label} 拉取 {tag} ...",
+                        "",
+                        stage=f"镜像源 {label}",
+                        progress=8,
+                    )
+                _docker_pull_with_progress(cand_repo, tag, timeout=timeout)
+                if cand_repo != image_repo:
+                    mirror_ref = f"{cand_repo}:{tag}"
+                    if _retag_image(mirror_ref, image_repo, tag):
+                        return canonical_ref
+                    return mirror_ref
+                return canonical_ref
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                msg = str(exc)
+                low = msg.lower()
+                # 404 / manifest unknown 说明该版本镜像尚未发布，不必尝试镜像源
+                if "not found" in low or "manifest unknown" in low:
+                    raise RuntimeError(
+                        f"镜像 {canonical_ref} 尚未就绪（GitHub Actions 可能仍在构建中，请 1~2 分钟后再试）"
+                    ) from exc
+                if not _is_transient_pull_error(msg):
+                    break
+                if i < tries:
+                    wait_s = i * 2
+                    _set_job(
+                        "pulling",
+                        f"{label} 传输抖动（EOF/重置），{wait_s} 秒后重试（第 {i + 1}/{tries} 次）...",
+                        "",
+                        stage="重试拉取",
+                    )
+                    time.sleep(wait_s)
+
     if last_exc is not None:
         raw = str(last_exc)
         if _is_transient_pull_error(raw):
-            # 截掉冗长的 GHCR 签名 URL 查询参数，只保留核心错误方便用户阅读
             short = re.sub(r"\?[^\s\"]+", "?...", raw)[:240]
+            tried_labels = " / ".join(lbl for _, lbl in cands)
             raise RuntimeError(
-                f"拉取镜像连续 {attempts} 次遇到网络中断（通常是 GHCR/代理节点抖动），请稍后再点一次更新：{short}"
+                f"已尝试 {tried_labels} 均遇到网络中断（EOF/超时），请检查宿主机代理或稍后重试：{short}"
             ) from last_exc
         raise last_exc
+    return canonical_ref
 
 
 def _run_self_update_worker(target_version: str) -> None:
@@ -549,7 +605,7 @@ def _run_self_update_worker(target_version: str) -> None:
             layers_done=0,
             layers_total=0,
         )
-        _pull_with_retry(IMAGE_REPO, tag, attempts=3, timeout=600.0)
+        image_ref = _pull_with_retry(IMAGE_REPO, tag, attempts=2, timeout=600.0)
 
         _set_job(
             "recreating",
