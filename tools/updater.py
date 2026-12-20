@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-DEFAULT_VERSION = "2.3.7"
+DEFAULT_VERSION = "2.3.8"
 GITHUB_REPO = (os.environ.get("FINDER_GITHUB_REPO") or "THEysh/cinema-hub").strip()
 IMAGE_REPO = (os.environ.get("FINDER_IMAGE") or f"ghcr.io/{GITHUB_REPO.lower()}").strip()
 DOCKER_SOCK = (os.environ.get("DOCKER_SOCK") or "/var/run/docker.sock").strip()
@@ -481,6 +481,56 @@ def _docker_pull_with_progress(image_repo: str, tag: str, timeout: float = 600.0
         conn.close()
 
 
+_TRANSIENT_PULL_HINTS = (
+    "eof",
+    "httpreadseeker",
+    "timeout",
+    "connection reset",
+    "broken pipe",
+    "tls handshake",
+    "temporary failure",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+)
+
+
+def _is_transient_pull_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(h in low for h in _TRANSIENT_PULL_HINTS)
+
+
+def _pull_with_retry(image_repo: str, tag: str, attempts: int = 3, timeout: float = 600.0) -> None:
+    """拉取镜像并在遇到 GHCR/代理瞬时断流（EOF/超时/重置）时自动断点重试。"""
+    last_exc: Optional[Exception] = None
+    for i in range(1, max(1, attempts) + 1):
+        try:
+            _docker_pull_with_progress(image_repo, tag, timeout=timeout)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            msg = str(exc)
+            if i >= attempts or not _is_transient_pull_error(msg):
+                break
+            wait_s = i * 2
+            _set_job(
+                "pulling",
+                f"镜像层传输遇到网络抖动（EOF/重置），{wait_s} 秒后自动续拉（第 {i + 1}/{attempts} 次）...",
+                "",
+                stage="重试拉取",
+            )
+            time.sleep(wait_s)
+    if last_exc is not None:
+        raw = str(last_exc)
+        if _is_transient_pull_error(raw):
+            # 截掉冗长的 GHCR 签名 URL 查询参数，只保留核心错误方便用户阅读
+            short = re.sub(r"\?[^\s\"]+", "?...", raw)[:240]
+            raise RuntimeError(
+                f"拉取镜像连续 {attempts} 次遇到网络中断（通常是 GHCR/代理节点抖动），请稍后再点一次更新：{short}"
+            ) from last_exc
+        raise last_exc
+
+
 def _run_self_update_worker(target_version: str) -> None:
     tag = (target_version or "latest").strip().lstrip("vV") or "latest"
     image_ref = f"{IMAGE_REPO}:{tag}"
@@ -499,7 +549,7 @@ def _run_self_update_worker(target_version: str) -> None:
             layers_done=0,
             layers_total=0,
         )
-        _docker_pull_with_progress(IMAGE_REPO, tag, timeout=600.0)
+        _pull_with_retry(IMAGE_REPO, tag, attempts=3, timeout=600.0)
 
         _set_job(
             "recreating",

@@ -36,7 +36,7 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.3.7")
+        self.assertEqual(updater.current_version(), "2.3.8")
         os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
@@ -64,7 +64,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.3.7")
+        self.assertEqual(res["current_version"], "2.3.8")
         self.assertEqual(res["latest_version"], "2.4.0")
         self.assertTrue(res["has_update"])
         self.assertIn("2.4.0", res["update_cmd"])
@@ -75,6 +75,19 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["mode"], "manual")
         self.assertIn("docker compose pull finder", res["update_cmd"])
+
+    def test_pull_with_retry_recovers_from_transient_eof(self):
+        calls = {"n": 0}
+
+        def fake_pull(repo, tag, timeout=600.0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError('failed to copy: httpReadSeeker: failed open: Get "https://pkg-containers.githubusercontent.com/blob?sig=secret": EOF')
+
+        with mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
+             mock.patch.object(updater.time, "sleep"):
+            updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.8", attempts=3)
+        self.assertEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":
