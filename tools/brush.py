@@ -57,6 +57,10 @@ STATE_FILE = os.path.join(organizer.STATE_DIR, "brush.json")
 # 默认策略。改值走前端 POST /api/brush/config，落 brush.json，重启不丢。
 DEFAULTS = {
     "enabled": False,          # 全自动开关，默认关：第一次部署不该自己动磁盘
+    # ★ 刷流模式：
+    #   "recycle" = 循环刷流模式（默认：做种到期/低产换血/超配额自动删种删文件腾空间）
+    #   "archive" = 刷流并入库模式（下完自动按分区同盘零拷贝转正入库，qB 继续做种，绝不删已入库资源）
+    "brush_mode": "recycle",
     "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
     "size_min_gb": 15,         # 太小上传天花板低（几小时就吃满）
     "size_max_gb": 150,
@@ -144,7 +148,7 @@ def _norm_item(key, it):
     out["hash"] = h
     out["added"] = _num_or(it.get("added"), 0.0)
     out["size"] = int(_num_or(it.get("size"), 0))
-    for k in ("name", "tag", "mode", "hold", "free_end"):
+    for k in ("name", "tag", "mode", "hold", "free_end", "cat_path", "cat_key"):
         if k in out and not isinstance(out.get(k), (str, int, float, type(None))):
             out[k] = ""
     return out
@@ -227,6 +231,8 @@ def _load():
                 ok = bool(v)
             else:
                 ok = isinstance(v, str)
+                if ok and k == "brush_mode":
+                    ok = v in ("recycle", "archive")
             if ok:
                 _cfg[k] = v
     # ★ 配额比例的「历史默认值」太紧：0.02 在 2.5 TB 的盘上只有 ~46 GB，
@@ -1061,6 +1067,8 @@ def add(tid, by="manual", disk=None, subdir=""):
             "dir": target_dir, "disk": ds["id"] if ds else "",
             "added": time.time(), "free_end": end,
             "mode": meta.get("mode") or "normal", "by": by,
+            "cat_path": str(meta.get("cat_path") or "").strip(),
+            "cat_key": str(meta.get("cat_key") or "").strip(),
         }
         _state["stats"]["added"] += 1
     _save()
@@ -1644,22 +1652,88 @@ def _keep_claim(h, it, info):
         time.sleep(0.5)
     if not tag_gone:
         return False, "qB 没摘掉 brush 标签（下一轮自动重试）"
+    done_now = False
+    try:
+        done_now = float(info2.get("progress") or (info or {}).get("progress") or 0) >= 0.999
+    except (TypeError, ValueError):
+        done_now = False
     with _lock:
         cur = _keeps.get(h)
         if cur:
-            cur.update(state="downloading", dest=dest, error="", tries=0,
-                       at_state=time.time())
+            cur.update(state="ingesting" if done_now else "downloading",
+                       dest=dest, error="", tries=0, at_state=time.time())
             cur["name"] = cur.get("name") or info2.get("name") or it.get("name") or ""
             cur["size"] = int(_num_or(info2.get("size"), cur.get("size") or 0))
         _state["items"].pop(h, None)   # 不再是刷流种：不占配额、不进刷流列表
     _keep_save()
     _save()
-    _log("保留：已从刷流移出，转为普通下载 → %s（同盘移动，不复制）"
-         % cat)
+    _log("保留：已从刷流移出，%s → %s（同盘移动，不复制）"
+         % ("已下完等待自动入库" if done_now else "转为普通下载", cat))
     return True, ""
 
 
-def keep_mark(h, cat):
+_ARCHIVE_TV_RE = re.compile(
+    r"(?:S\d{1,2}(?:E\d{1,3})?|Season\s*\d+|第\s*[0-9一二三四五六七八九十]+\s*季|全\s*\d+\s*集|Complete\.?Series)",
+    re.I,
+)
+_ARCHIVE_VIDEO_RE = re.compile(
+    r"(?:2160p|1080p|720p|4K|UHD|BluRay|Blu-Ray|REMUX|WEB-DL|WEBRip|x264|x265|HEVC|H\.?264|H\.?265|HDR)",
+    re.I,
+)
+
+
+def _is_archive_mode():
+    return str(_cfg.get("brush_mode") or "recycle").strip().lower() == "archive"
+
+
+def _resolve_archive_cat(it, info=None):
+    """为「刷流并入库」模式推导默认入库分类（保证命中 organizer 已注册分类）。"""
+    try:
+        reg = organizer.cats() or []
+    except Exception:            # noqa: BLE001
+        reg = []
+    if not reg:
+        reg = ["movies", "tv", "adult", "other"]
+    reg_set = set(reg)
+
+    name = str((it or {}).get("name") or (info or {}).get("name") or "").strip()
+    mode = str((it or {}).get("mode") or "normal").strip().lower()
+    cat_path = str((it or {}).get("cat_path") or "").strip().strip("/")
+    cat_key = str((it or {}).get("cat_key") or "").strip().strip("/")
+
+    cands = []
+    if cat_path:
+        cands.append(cat_path)
+    if cat_key:
+        cands.append(cat_key)
+
+    if mode == "adult" or cat_key == "adult" or cat_path.startswith("adult/"):
+        try:
+            leaf = organizer.classify_adult_leaf(name, "")
+            if leaf:
+                cands.append(f"adult/{leaf}")
+        except Exception:        # noqa: BLE001
+            pass
+        dsub = str(getattr(organizer, "ADULT_DEFAULT_SUB", "") or "").strip("/")
+        if dsub:
+            cands.append(f"adult/{dsub}")
+        cands.append("adult")
+    else:
+        if _ARCHIVE_TV_RE.search(name):
+            cands.append("tv")
+        elif _ARCHIVE_VIDEO_RE.search(name):
+            cands.append("movies")
+        cands.append("other")
+
+    for c in cands:
+        if c in reg_set:
+            return c
+    if "other" in reg_set:
+        return "other"
+    return reg[0]
+
+
+def keep_mark(h, cat, auto_archive=False):
     """标记「保留」：**立刻**从刷流区挪进「同一块盘」的 downloads/<cat>。
 
     返回 (code, payload)。可以在一加进刷流就标（用户：一下载就能标）。
@@ -1686,6 +1760,9 @@ def keep_mark(h, cat):
         return 409, {"ok": False,
                      "error": "找不到这条种落在哪块盘的 brush 目录，先让它出现在列表里再标"}
     prev = _keep_get(h)
+    if auto_archive and prev and prev.get("state") in ("claiming", "downloading", "ingesting", "done"):
+        # 并发幂等保护：已在转正队列中，不重复触发 _keep_claim
+        return 200, {"ok": True, "keep": prev}
     with _lock:
         _keeps[h] = {
             "hash": h,
@@ -1698,6 +1775,7 @@ def keep_mark(h, cat):
             "dest": _norm_p(organizer.disk_dl_root(disk["id"]) + "/" + cat),
             "at_state": time.time(),
             "tries": 0,
+            "auto_archive": bool(auto_archive or prev.get("auto_archive")),
         }
     _keep_save()
     ok, err = _keep_claim(h, it, info)
@@ -1710,6 +1788,19 @@ def keep_mark(h, cat):
         _log("保留：还没挪走（%s），下一轮重试" % err)
         return 200, {"ok": True, "keep": _keep_get(h), "note": err}
     return 200, {"ok": True, "keep": _keep_get(h)}
+
+
+def _auto_archive_item(h, it, info):
+    """「刷流并入库」模式：下载完成后自动按默认分类转正入库（同盘零拷贝，qB 继续做种）。"""
+    cat = _resolve_archive_cat(it, info)
+    code, payload = keep_mark(h, cat, auto_archive=True)
+    if code == 200:
+        _log("自动入库：%s → %s（同盘零拷贝转正，继续做种）"
+             % (str((it or {}).get("name") or (info or {}).get("name") or h)[:40], cat))
+        return 1
+    _log("自动入库跳过：%s（%s）"
+         % (str((it or {}).get("name") or h)[:36], (payload or {}).get("error") or code))
+    return 0
 
 
 def keep_unmark(h):
@@ -2250,6 +2341,7 @@ def clean():
     _sync_records(alive)
     now = time.time()
     frozen = (not _cfg.get("enabled")) or _proxy_blocked()
+    archive_mode = _is_archive_mode()
     keep_sec = float(_cfg["keep_hours"]) * 3600
     acted = 0
     for h, it in list(_state["items"].items()):
@@ -2288,6 +2380,10 @@ def clean():
         #   转正成功时会摘掉 brush 标签并移出记录，之后这里根本不认识它。
         if h in _keeps:
             continue
+        if progress >= 0.999 and archive_mode:
+            # ★ 刷流并入库模式：下载完成后立即自动按分区同盘转正入库，绝不按保种到期/低产换血删除
+            acted += _auto_archive_item(h, it, info)
+            continue
         if progress < 0.999 and free_end and now > free_end:
             # 免费期结束还没下完 → 之后的流量全额计下载，立刻停手
             acted += _drop(h, "免费已结束仍未下完")
@@ -2305,9 +2401,8 @@ def clean():
         if _is_low_yield_stale(it, info, now):
             acted += _drop(h, "低产换血（长期低速）")
             continue
-    if frozen:
-        # 配额删除同样冻结：它删的正是「已完成、正在做种」的种 —— 一删就不只
-        # 是停了下载，连上传也没了。磁盘告急由页面提示 + 用户手动清理。
+    if frozen or archive_mode:
+        # 停机或「刷流并入库」模式下绝不执行配额淘汰删除，保护已完成资源不被删
         return acted
     # 配额：某块盘超了就从「已完成且做种最久」开始删
     for ds in _disk_state():
@@ -2521,8 +2616,9 @@ def _preempt_for_candidate(need_bytes):
     """配额不足时，为高分新热种执行「抢占式换血」：
     仅淘汰已完成且低速（< 100 KB/s、至少已做种 30 分钟、非保留）的老种，
     绝不动正在下载或高速上传（>= 100 KB/s）的种；且先算总可腾空间够用才动手。
+    「刷流并入库」模式下绝不淘汰已完成种子。
     """
-    if not _qb or need_bytes <= 0:
+    if _is_archive_mode() or not _qb or need_bytes <= 0:
         return False
     alive, ok = _qb_brush_map()
     if not ok:
@@ -2628,11 +2724,21 @@ def _auto_fill():
             if not (_preempt_for_candidate(int(c["size"])) and _pick_disk(int(c["size"])) is not None):
                 room = _room_bytes()
                 smallest = min(int(x["size"]) for x in cands if x.get("size")) if cands else 0
-                _state["idle_why"] = (
-                    "磁盘配额放不下：配额还剩 %.0f GB，最小的候选要 %.0f GB"
-                    % (max(0, room if room is not None else 0) / 1024.0 ** 3,
-                       smallest / 1024.0 ** 3)
-                    if room is not None else "磁盘配额放不下，而且盘信息读不到")
+                if _is_archive_mode():
+                    _state["idle_why"] = (
+                        "刷流并入库模式：磁盘可用空间已接近安全下限（保留 %.0f GB，可用配额 %.0f GB，最小候选 %.0f GB），"
+                        "已自动暂停拉新，不会删除已入库资源"
+                        % (float(_cfg["min_free_after_gb"]),
+                           max(0, room if room is not None else 0) / 1024.0 ** 3,
+                           smallest / 1024.0 ** 3)
+                        if room is not None else "刷流并入库模式：盘信息读不到，已暂停拉新"
+                    )
+                else:
+                    _state["idle_why"] = (
+                        "磁盘配额放不下：配额还剩 %.0f GB，最小的候选要 %.0f GB"
+                        % (max(0, room if room is not None else 0) / 1024.0 ** 3,
+                           smallest / 1024.0 ** 3)
+                        if room is not None else "磁盘配额放不下，而且盘信息读不到")
                 continue       # 跳过这个放不下的大种，继续看后面更小的候选
         ok, msg = add(c["tid"], by="auto")
         if ok:
@@ -3360,6 +3466,10 @@ def set_config(patch):
                 v = max(0, min(10000, int(v)))
             if k == "dl_yield_mbps":
                 v = round(max(0.1, min(100.0, float(v))), 2)
+            if k == "brush_mode":
+                v = str(v or "recycle").strip().lower()
+                if v not in ("recycle", "archive"):
+                    continue
             if k == "default_disk":
                 # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
                 # 而失败原因藏在「配额不足」里，很难看出是配置写错了。
@@ -3394,6 +3504,9 @@ def set_config(patch):
             _dl_yield_tick()
         except Exception as exc:      # noqa: BLE001
             print(f"[brush] 下行避让配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
+    if "brush_mode" in changed and _is_archive_mode() and _cfg.get("enabled"):
+        # 刚切到「刷流并入库」且刷流开启中：后台立即触发一轮归档检查，不必等下一轮 60s 轮询
+        threading.Thread(target=clean, daemon=True).start()
     return {"ok": True, "changed": changed, "config": dict(_cfg)}
 
 

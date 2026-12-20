@@ -286,6 +286,109 @@ def main():
     check(not brush._dl_yield_active(), "用户影片下完 → 自动退出避让模式")
     check(b_dl["dl_limit"] == 0, "刷流种自动恢复原限速（0 不限速）", b_dl["dl_limit"])
 
+    # ---- 9. 「刷流并入库」模式：下完即按分区同盘转正入库，不删已完成种；免费过期未下完仍止损 ----
+    print("\n== 9. 刷流并入库模式（archive）==")
+    r_bad = brush.set_config({"brush_mode": "unknown_mode"})
+    check(brush._cfg["brush_mode"] == "recycle", "非法 brush_mode 被拦截，保持 recycle", r_bad)
+    brush.set_config({"brush_mode": "archive", "enabled": True})
+    check(brush._is_archive_mode(), "切换 brush_mode=archive 成功")
+
+    # 分类自动推导
+    check(brush._resolve_archive_cat({"cat_path": "movies", "name": "Test.2025.2160p"}) == "movies",
+          "有 cat_path=movies 时直接命中 movies")
+    check(brush._resolve_archive_cat({"name": "Some.Show.S01E01.1080p", "mode": "normal"}) == "tv",
+          "无 cat_path 的剧集名自动归入 tv")
+    adult_cat = brush._resolve_archive_cat({"mode": "adult", "name": "ABC-123 成人测试"})
+    check(adult_cat == "adult" or adult_cat.startswith("adult/"), "成人区自动归入 adult 分类", adult_cat)
+
+    # 构造一个独立磁盘 + 刷流并入库 mock qB
+    arc_disk = os.path.join(TMP, "arc_disk")
+    arc_brush = os.path.join(arc_disk, "brush")
+    os.makedirs(arc_brush, exist_ok=True)
+    orig_disks = list(organizer.DISKS)
+    organizer.DISKS = [{"id": "d1", "root": arc_disk, "label": "D1"}]
+    h_done = "a" * 40
+    h_exp = "b" * 40
+    arc_rows = {
+        h_done: {
+            "hash": h_done, "name": "Archive.Movie.2025.2160p", "tags": "brush",
+            "progress": 1.0, "seeding_time": 999999, "upspeed": 0, "dlspeed": 0,
+            "size": 20 * 1024 ** 3, "save_path": arc_brush, "content_path": arc_brush + "/Archive.Movie.2025.2160p",
+        },
+        h_exp: {
+            "hash": h_exp, "name": "Expired.Unfinished.2025.1080p", "tags": "brush",
+            "progress": 0.25, "seeding_time": 0, "upspeed": 0, "dlspeed": 1000,
+            "size": 10 * 1024 ** 3, "save_path": arc_brush, "content_path": arc_brush + "/Expired.Unfinished.2025.1080p",
+        },
+    }
+    arc_deleted = []
+
+    class ArchiveQB:
+        def ensure_category(self, cat, disk_id):
+            return True
+
+        def delete(self, hx, delete_files=True):
+            arc_deleted.append(hx)
+            arc_rows.pop(hx, None)
+            return True
+
+        def delete_hashes(self, hs, delete_files=True):
+            for hx in hs:
+                arc_deleted.append(hx)
+                arc_rows.pop(hx, None)
+            return True
+
+        def call(self, path, data=None):
+            if path.startswith("/api/v2/torrents/info"):
+                if "tag=brush" in path:
+                    return json.dumps([r for r in arc_rows.values() if "brush" in (r.get("tags") or "")])
+                if "hashes=" in path:
+                    qs = path.split("hashes=", 1)[1].split("&", 1)[0].split("|")
+                    return json.dumps([arc_rows[x] for x in qs if x in arc_rows])
+                return json.dumps(list(arc_rows.values()))
+            if path == "/api/v2/torrents/setCategory":
+                hx = (data or {}).get("hashes", "")
+                if hx in arc_rows:
+                    arc_rows[hx]["category"] = (data or {}).get("category", "")
+                return ""
+            if path == "/api/v2/torrents/setLocation":
+                hx = (data or {}).get("hashes", "")
+                if hx in arc_rows:
+                    arc_rows[hx]["save_path"] = (data or {}).get("location", "")
+                return ""
+            if path == "/api/v2/torrents/removeTags":
+                hx = (data or {}).get("hashes", "")
+                if hx in arc_rows:
+                    arc_rows[hx]["tags"] = ""
+                return ""
+            return ""
+
+    arc_qb = ArchiveQB()
+    brush._qb = arc_qb
+    brush._drop = fake_drop(arc_qb)
+    brush._keeps.clear()
+    brush._state["items"] = {
+        h_done: {"hash": h_done, "name": "Archive.Movie.2025.2160p", "size": 20 * 1024 ** 3,
+                 "dir": arc_brush, "save_path": arc_brush, "added": time.time() - 999999,
+                 "free_end": None, "mode": "normal", "cat_path": "movies", "cat_key": "movies"},
+        h_exp: {"hash": h_exp, "name": "Expired.Unfinished.2025.1080p", "size": 10 * 1024 ** 3,
+                "dir": arc_brush, "save_path": arc_brush, "added": time.time() - 7200,
+                "free_end": time.time() - 60, "mode": "normal", "cat_path": "movies", "cat_key": "movies"},
+    }
+    try:
+        brush.clean()
+        check(h_done not in arc_deleted, "刷流并入库模式：已完成且超保种时长的种子绝不被删除", arc_deleted)
+        check(h_done not in brush._state["items"], "已完成种子已自动从刷流列表移出")
+        kp = brush._keeps.get(h_done) or {}
+        check(kp.get("state") == "ingesting" and kp.get("cat") == "movies" and kp.get("auto_archive") is True,
+              "已完成种子已自动转正入库队列（state=ingesting, cat=movies, auto_archive=True）", kp)
+        check(h_exp in arc_deleted, "免费期已过仍未下完的种子照常止损删除", arc_deleted)
+        check(brush._preempt_for_candidate(1024 ** 3) is False,
+              "刷流并入库模式下 _preempt_for_candidate 绝不抢占淘汰已完成种子")
+    finally:
+        organizer.DISKS = orig_disks
+        brush.set_config({"brush_mode": "recycle", "enabled": False})
+
     print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
                   else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
     for m in FAILED:

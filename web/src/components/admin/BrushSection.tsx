@@ -183,6 +183,7 @@ export function BrushSection() {
 
   // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
   const [cfgDirty, setCfgDirty] = useState(false)
+  const [brushMode, setBrushMode] = useState<'recycle' | 'archive'>('recycle')
   const [modes, setModes] = useState<string[]>(['normal', 'adult'])
   const [maxActive, setMaxActive] = useState('3')
   const [quotaRatio, setQuotaRatio] = useState('30')
@@ -327,6 +328,7 @@ export function BrushSection() {
   useEffect(() => {
     const c = stQ.data?.config
     if (!c || cfgDirty) return
+    setBrushMode(c.brush_mode === 'archive' ? 'archive' : 'recycle')
     setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
     setMaxActive(String(c.max_active ?? 3))
     setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.3) * 100)))
@@ -381,6 +383,7 @@ export function BrushSection() {
       const kh = Math.min(720, Math.max(1, Math.round(Number(keepHours) || 24)))
       const dl = Math.max(0, Number(brushDlLim) || 0)
       return api.brushConfig({
+        brush_mode: brushMode,
         modes: modes.length > 0 ? modes : ['normal'],
         max_active: ma,
         quota_ratio: qr / 100,
@@ -1193,11 +1196,16 @@ export function BrushSection() {
                   <Flame className={cn('h-4 w-4', enabled ? 'text-amber-400' : 'text-slate-500')} />
                   自动刷流引擎
                 </span>
-                <Badge variant={enabled ? 'ok' : 'muted'}>{enabled ? '自动运行中' : '已暂停'}</Badge>
+                <div className="flex items-center gap-1.5">
+                  {st?.config?.brush_mode === 'archive' && <Badge variant="primary">刷流并入库</Badge>}
+                  <Badge variant={enabled ? 'ok' : 'muted'}>{enabled ? '自动运行中' : '已暂停'}</Badge>
+                </div>
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
                 {enabled
-                  ? `自动抢首发免费种（同时下载并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
+                  ? st?.config?.brush_mode === 'archive'
+                    ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 3} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
+                    : `自动抢首发免费种（同时下载并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
             </div>
@@ -1379,6 +1387,56 @@ export function BrushSection() {
               </button>
             </div>
 
+            {/* Brush Mode Switcher: Recycle vs Archive */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-200">刷流运行模式</span>
+                <span className="text-[11px] text-slate-400">决定刷流下完后的资源是「到期回收」还是「自动保存入库」</span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {(
+                  [
+                    {
+                      id: 'recycle',
+                      title: '循环刷流模式（默认）',
+                      badge: '省磁盘',
+                      desc: '落盘刷流专区，做种到期 / 低产换血 / 超配额自动删种删文件腾空间（仅手动点「保留」的入库）',
+                    },
+                    {
+                      id: 'archive',
+                      title: '刷流并入库模式',
+                      badge: '自动保存',
+                      desc: '下完立即按分区默认位置（电影/剧集/成人/其他）同盘零拷贝转正入库并继续做种；剩余空间不足时自动暂停拉新，绝不删已入库资源',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = brushMode === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setCfgDirty(true)
+                        setBrushMode(opt.id)
+                      }}
+                      className={cn(
+                        'rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                        active
+                          ? 'border-blue-400/50 bg-blue-500/15 ring-1 ring-blue-400/30'
+                          : 'border-white/[0.08] bg-[#0B0E16]/70 hover:border-white/20',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">{opt.title}</span>
+                        <Badge variant={active ? 'primary' : 'muted'}>{opt.badge}</Badge>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">{opt.desc}</p>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
             {/* One-Click Presets */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {STRATEGY_PRESETS.map((p) => (
@@ -1499,7 +1557,12 @@ export function BrushSection() {
               </div>
 
               <div className="space-y-1">
-                <span className="text-slate-300">下完后保种时长 (小时)</span>
+                <span className="flex items-center justify-between text-slate-300">
+                  <span>下完后保种时长 (小时)</span>
+                  {brushMode === 'archive' && (
+                    <span className="text-[10px] text-sky-400">并入库模式永久做种</span>
+                  )}
+                </span>
                 <div className="flex items-center gap-1.5">
                   <Input
                     type="number"
@@ -2100,6 +2163,7 @@ export function BrushSection() {
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge variant={meta.variant}>{meta.label}</Badge>
+                      {kp.auto_archive && <Badge variant="primary">自动入库</Badge>}
                       <Badge variant="muted">分类：{kp.cat}</Badge>
                       {kp.size ? <span className="tnum text-[11px] text-slate-400">{fmtBytes(kp.size)}</span> : null}
                       {kp.state === 'downloading' && (

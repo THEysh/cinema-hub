@@ -749,6 +749,7 @@ export interface BrushKeepRow {
   dest?: string
   at?: number
   in_qb?: boolean
+  auto_archive?: boolean
 }
 
 export interface BrushGcResp {
@@ -848,6 +849,7 @@ export interface BrushStatusResp {
   stats?: { added?: number; deleted?: number; uploaded?: number }
   config?: {
     enabled?: boolean
+    brush_mode?: 'recycle' | 'archive' | string
     modes?: string[]
     max_active?: number
     quota_ratio?: number
