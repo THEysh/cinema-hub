@@ -28,7 +28,7 @@ import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
 import { VersionUpdateCard } from '@/components/admin/VersionUpdateCard'
 
-type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam'
+type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'mteam_login'
 
 function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
   if (source === 'file') return <Badge variant="primary">UI 已保存</Badge>
@@ -518,7 +518,7 @@ export function SettingsSection() {
               <span className="text-xs font-medium text-slate-200">M-Team 馒头 PT</span>
               <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
                 {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                测试馒头
+                测试 API
               </Button>
             </div>
             {renderSecretInput('mteam_api_key', 'M-Team API Key', '粘贴馒头 x-api-key')}
@@ -537,13 +537,19 @@ export function SettingsSection() {
                     馒头 40 天不登录网页会删号（仅刷 API 不算活跃）；填好账号密码与二级验证密钥即可每天凌晨 03:00 自动保活。
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowMteamGuide((v) => !v)}
-                  className="text-[11px] text-sky-400 hover:underline cursor-pointer"
-                >
-                  {showMteamGuide ? '收起获取教程' : '如何获取 API 密钥与二级验证密钥？'}
-                </button>
+                <div className="flex items-center gap-2">
+                  <Button size="xs" variant="secondary" disabled={testing.mteam_login} onClick={() => void runTest('mteam_login')}>
+                    {testing.mteam_login ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                    测试登录
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMteamGuide((v) => !v)}
+                    className="text-[11px] text-sky-400 hover:underline cursor-pointer"
+                  >
+                    {showMteamGuide ? '收起教程' : '获取教程'}
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -568,6 +574,7 @@ export function SettingsSection() {
                   '例如 JBSWY3DPEHPK3PXP（填绑定时给的 Base32 密钥，不是 6 位临时数字）',
                 )}
               </div>
+              {renderTestResult('mteam_login')}
 
               {showMteamGuide && (
                 <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-3 text-[11px] leading-relaxed text-slate-300 space-y-2.5">

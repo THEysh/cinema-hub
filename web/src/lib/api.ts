@@ -1363,7 +1363,7 @@ export const api = {
     complete_setup?: boolean
     skip_setup?: boolean
   }) => apiPost<RuntimeSettingsResp>('/api/settings', payload),
-  testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam', config?: Record<string, string>) =>
+  testSettings: (target: 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'mteam_login', config?: Record<string, string>) =>
     apiPost<SettingsTestResp>('/api/settings/test', { target, config: config || {} }),
   detectQb: (hint_url?: string) =>
     apiPost<DetectQbResp>('/api/settings/detect-qb', hint_url ? { hint_url } : {}),

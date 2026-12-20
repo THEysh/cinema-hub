@@ -937,6 +937,22 @@ def test_connection(
                 "latency_ms": int((time.time() - t0) * 1000),
             }
 
+        if t == "mteam_login":
+            import mteam_login as _mtl
+
+            user = pick("mteam_user")
+            pwd = pick("mteam_pass")
+            totp = pick("mteam_totp")
+            base_raw = pick("mteam_base") or "api2.m-team.cc"
+            hosts = []
+            for piece in re.split(r"[\s,;]+", base_raw):
+                h = piece.strip().replace("https://", "").replace("http://", "").split("/", 1)[0]
+                if h and re.match(r"^[a-zA-Z0-9._:-]+$", h) and h not in hosts:
+                    hosts.append(h)
+            res = _mtl.test_login(user, pwd, totp, hosts=hosts or None)
+            res["target"] = t
+            return res
+
         return {"ok": False, "target": t, "error": f"不支持的测试目标：{t}"}
     except ValueError as exc:
         return {"ok": False, "target": t, "error": str(exc), "latency_ms": int((time.time() - t0) * 1000)}

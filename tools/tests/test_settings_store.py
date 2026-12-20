@@ -369,6 +369,61 @@ class SettingsStoreTests(unittest.TestCase):
             ss._COMMON_PROXY_PORTS = old_ports
             listener.close()
 
+    def test_mteam_login_tester(self):
+        import mteam_login as mtl
+
+        # 1. 缺少账号密码
+        r_empty = ss.test_connection("mteam_login", {"mteam_user": "", "mteam_pass": ""}, self.tmp)
+        self.assertFalse(r_empty["ok"])
+        self.assertIn("用户名和密码", r_empty["error"])
+
+        # 2. 误填 6 位数字验证码而非 Base32 密钥 → 本地直接拦截
+        r_6d = ss.test_connection("mteam_login", {
+            "mteam_user": "alice", "mteam_pass": "secret", "mteam_totp": "123456"
+        }, self.tmp)
+        self.assertFalse(r_6d["ok"])
+        self.assertIn("Base32", r_6d["error"])
+
+        # 3. 模拟 2FA/TOTP 两轮登录成功 + 邮箱验证码提示
+        old_post = mtl._post
+        old_prof = mtl._profile
+        seen_payloads = []
+
+        def fake_post(path, payload):
+            seen_payloads.append(dict(payload))
+            if not payload.get("otpCode"):
+                return {}, {"code": 1001, "data": ["otp"]}
+            return {"authorization": "mock-jwt-token"}, {"code": 0, "data": {}}
+
+        def fake_prof(token):
+            return {"username": "alice", "memberStatus": {"lastLogin": "2026-12-20 22:00:00"}}
+
+        mtl._post = fake_post
+        mtl._profile = fake_prof
+        try:
+            r_ok = ss.test_connection("mteam_login", {
+                "mteam_user": "alice",
+                "mteam_pass": "secret",
+                "mteam_totp": "JBSWY3DPEHPK3PXP",
+            }, self.tmp)
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertTrue(r_ok["used_totp"])
+            self.assertEqual(r_ok["username"], "alice")
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertTrue(seen_payloads[1].get("otpCode", "").isdigit())
+
+            # 邮箱验证码场景
+            mtl._post = lambda path, payload: ({}, {"code": 1001, "data": ["email"]})
+            r_mail = ss.test_connection("mteam_login", {
+                "mteam_user": "alice", "mteam_pass": "secret", "mteam_totp": ""
+            }, self.tmp)
+            self.assertFalse(r_mail["ok"])
+            self.assertTrue(r_mail.get("need_code"))
+            self.assertIn("邮箱验证码", r_mail["error"])
+        finally:
+            mtl._post = old_post
+            mtl._profile = old_prof
+
 
 if __name__ == "__main__":
     unittest.main()

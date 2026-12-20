@@ -793,6 +793,132 @@ def _login_inner(reason, email_code=""):
         return {"ok": False, "code": -9, "msg": msg}
 
 
+def test_login(username, password, totp="", hosts=None):
+    """用给定（或草稿）凭据实测一次馒头账号保活登录（含 2FA/TOTP 校验，不落盘密码）。"""
+    u = str(username or "").strip()
+    p = str(password or "").strip()
+    t_secret = str(totp or "").strip().replace(" ", "").replace("-", "")
+    if not u or not p:
+        return {"ok": False, "error": "请先填写馒头登录用户名和密码"}
+    # 若填了二级验证密钥，先在本地校验 Base32 格式，避免误填 6 位数字白耗一次登录请求
+    if t_secret:
+        if re.fullmatch(r"\d{6}", t_secret):
+            return {
+                "ok": False,
+                "error": "二级验证密钥不能填 6 位动态数字，请填验证器绑定时的 Base32 密钥（字母+数字串）",
+            }
+        try:
+            if not _totp(t_secret):
+                raise ValueError("empty")
+        except Exception:        # noqa: BLE001
+            return {
+                "ok": False,
+                "error": "二级验证密钥（2FA/TOTP）Base32 格式无效，请检查是否多拷了空格或特殊字符",
+            }
+    if not _busy.acquire(False):
+        return {"ok": False, "error": "上一次保活登录正在进行中，请稍等几秒再测"}
+    t0 = time.time()
+    old_hosts = list(_HOSTS)
+    try:
+        if hosts:
+            configure(hosts)
+        payload = {"username": u, "password": p, "turnstile": ""}
+        used_totp = False
+        hdrs, data = {}, {}
+        for _round in range(2):
+            hdrs, data = _post("/api/login", payload)
+            code = int(data.get("code") or 0)
+            if code == 0:
+                break
+            types = data.get("data") or []
+            if isinstance(types, str):
+                types = [types]
+            types = [str(x) for x in types]
+            if code == 1001 and "otp" in types:
+                if not t_secret:
+                    return {
+                        "ok": False,
+                        "error": "账号密码正确，但馒头要求两步验证（2FA）：请在下方填入「动态验证码二级验证密钥（Base32）」后再测",
+                        "latency_ms": int((time.time() - t0) * 1000),
+                    }
+                if used_totp:
+                    return {
+                        "ok": False,
+                        "error": "账号密码正确，但二级验证（2FA/TOTP）未通过：请核对 Base32 密钥或检查容器系统时间",
+                        "latency_ms": int((time.time() - t0) * 1000),
+                    }
+                payload["otpCode"] = _totp(t_secret)
+                used_totp = True
+                continue
+            if code in (1001, 1002):
+                return {
+                    "ok": False,
+                    "need_code": True,
+                    "error": "账号密码已验证通过，但馒头要求「邮箱验证码」完成新设备授权：请先保存设置，再到刷流中心「馒头防删号保活」卡片点「立即保活登录」并填入 6 位邮箱验证码",
+                    "latency_ms": int((time.time() - t0) * 1000),
+                }
+            return {
+                "ok": False,
+                "error": _friendly(data.get("message")),
+                "latency_ms": int((time.time() - t0) * 1000),
+            }
+        else:
+            return {
+                "ok": False,
+                "error": "馒头反复要求验证（OTP/邮箱），请先在浏览器登录一次后再试",
+                "latency_ms": int((time.time() - t0) * 1000),
+            }
+
+        token = _hget(hdrs, "authorization")
+        who = u
+        server_last = ""
+        if token:
+            try:
+                prof = _profile(token)
+                who = str(prof.get("username") or u)
+                ms_obj = prof.get("memberStatus")
+                if isinstance(ms_obj, dict):
+                    server_last = str(ms_obj.get("lastLogin") or "")
+            except Exception:    # noqa: BLE001
+                pass
+            # 若测试账号与当前已配账号一致，顺手保存最新 JWT 与保活时间，避免重复登录
+            if MTEAM_USER and u.lower() == MTEAM_USER.lower():
+                ok_ts = time.time()
+                with _lock:
+                    _state["last_ok_ts"] = ok_ts
+                    _state["last_ok_human"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ok_ts))
+                    _state["last_error"] = ""
+                    _state["fails"] = 0
+                    if server_last:
+                        _state["server_last_login"] = server_last
+                try:
+                    _save_token(token, ok_ts, who)
+                    _save()
+                except Exception:  # noqa: BLE001
+                    pass
+        ms = int((time.time() - t0) * 1000)
+        parts = [f"馒头登录测试通过！账号 {who}"]
+        if used_totp:
+            parts.append("2FA 动态验证已通过")
+        if server_last:
+            parts.append(f"最近登录 {server_last}")
+        return {
+            "ok": True,
+            "username": who,
+            "used_totp": used_totp,
+            "server_last_login": server_last,
+            "latency_ms": ms,
+            "message": "（".join([parts[0], "，".join(parts[1:]) + f"，{ms}ms）"]) if len(parts) > 1 else f"{parts[0]}（{ms}ms）",
+        }
+    except LoginError as exc:
+        return {"ok": False, "error": exc.msg, "latency_ms": int((time.time() - t0) * 1000)}
+    except Exception as exc:      # noqa: BLE001
+        return {"ok": False, "error": f"登录测试异常：{type(exc).__name__}: {exc}", "latency_ms": int((time.time() - t0) * 1000)}
+    finally:
+        _HOSTS[:] = old_hosts
+        _busy.release()
+
+
 def start_login(reason="manual", email_code=""):
     """后台线程登录，立刻返回。
 

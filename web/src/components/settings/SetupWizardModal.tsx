@@ -32,7 +32,7 @@ interface SetupWizardModalProps {
   initialData?: RuntimeSettingsResp | null
 }
 
-type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam'
+type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'mteam_login'
 
 const STEPS = [
   { id: 0, label: '部署与安全', icon: Shield },
@@ -729,7 +729,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   <span className="text-xs font-semibold text-white">M-Team 馒头 PT（直连官方 API）</span>
                   <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
                     {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                    测试馒头
+                    测试 API
                   </Button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -756,13 +756,19 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                         馒头 40 天不登录网页会删号，仅刷 API 不算活跃。
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowMteamGuide((v) => !v)}
-                      className="text-[11px] text-sky-400 hover:underline cursor-pointer"
-                    >
-                      {showMteamGuide ? '收起获取教程' : '如何获取 API 密钥与二级验证密钥？'}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <Button size="xs" variant="secondary" disabled={testing.mteam_login} onClick={() => void runTest('mteam_login')}>
+                        {testing.mteam_login ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                        测试登录
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => setShowMteamGuide((v) => !v)}
+                        className="text-[11px] text-sky-400 hover:underline cursor-pointer"
+                      >
+                        {showMteamGuide ? '收起教程' : '获取教程'}
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <Input
@@ -787,6 +793,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                         : '动态验证码二级验证密钥（2FA Base32 密钥，非 6 位临时数字）'
                     }
                   />
+                  {renderTestBadge('mteam_login')}
                   {showMteamGuide && (
                     <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-2.5 text-[11px] leading-relaxed text-slate-300 space-y-2">
                       <div>
