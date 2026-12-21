@@ -1642,12 +1642,14 @@ export const api = {
     apiPost<SystemVersionResp>('/api/system/check-update', { force: true }),
   triggerSystemUpdate: (version?: string) =>
     apiPost<SystemUpdateResp>('/api/system/update', version ? { version } : {}),
+  cancelSystemUpdate: () =>
+    apiPost<{ ok: boolean; message?: string; error?: string; job?: SystemUpdateJob }>('/api/system/update/cancel', {}),
   systemUpdateStatus: () =>
     apiFetch<{ ok: boolean; current_version: string; job: SystemUpdateJob }>('/api/system/update/status'),
 }
 
 export interface SystemUpdateJob {
-  state: 'idle' | 'pulling' | 'recreating' | 'done' | 'error' | string
+  state: 'idle' | 'pulling' | 'recreating' | 'done' | 'error' | 'cancelled' | string
   stage?: string
   target_version: string
   progress?: number

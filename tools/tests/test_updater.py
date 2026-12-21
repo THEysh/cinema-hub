@@ -30,13 +30,14 @@ class TestUpdater(unittest.TestCase):
             })
 
     def tearDown(self):
+        updater._CANCEL_EV.clear()
         if self._saved_ver is not None:
             os.environ["APP_VERSION"] = self._saved_ver
         else:
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.6.2")
+        self.assertEqual(updater.current_version(), "2.6.3")
         os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
@@ -64,7 +65,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.6.2")
+        self.assertEqual(res["current_version"], "2.6.3")
         self.assertEqual(res["latest_version"], "9.9.9")
         self.assertTrue(res["has_update"])
         self.assertIn("9.9.9", res["update_cmd"])
@@ -138,6 +139,20 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(pulled[0], ("ghcr.io/theysh/cinema-hub", True))
         self.assertEqual(pulled[1][0], "ghcr.nju.edu.cn/theysh/cinema-hub")
         self.assertEqual(ref, "ghcr.io/theysh/cinema-hub:2.6.2")
+
+    def test_cancel_update_aborts_pulling_and_blocks_recreating(self):
+        updater._set_job("pulling", "拉取中...", "", target_version="2.6.1", progress=25)
+        updater._CANCEL_EV.clear()
+        res = updater.cancel_update()
+        self.assertTrue(res["ok"])
+        self.assertEqual(updater.get_update_status()["state"], "cancelled")
+        self.assertTrue(updater._CANCEL_EV.is_set())
+
+        # During recreating, cancel must be rejected to protect container switch
+        updater._set_job("recreating", "重建容器中...", "", target_version="2.6.1", progress=90)
+        res2 = updater.cancel_update()
+        self.assertFalse(res2["ok"])
+        self.assertIn("无法取消", res2["error"])
 
 
 if __name__ == "__main__":

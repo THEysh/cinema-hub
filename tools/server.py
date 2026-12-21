@@ -13203,6 +13203,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if parsed.path == "/api/system/update/cancel":
+            try:
+                self._json(updater.cancel_update())
+            except Exception as exc:  # noqa: BLE001
+                self._err(exc)
+            return
+
         if parsed.path == "/api/settings/test":
             try:
                 target = str(payload.get("target") or "").strip().lower()

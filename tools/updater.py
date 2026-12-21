@@ -38,8 +38,11 @@ DOCKER_SOCK = (os.environ.get("DOCKER_SOCK") or "/var/run/docker.sock").strip()
 _CACHE_TTL_SEC = 3600.0
 _LOCK = threading.RLock()
 _CHECK_CACHE: Dict[str, Any] = {}
+_JOB_SEQ = 0
+_CANCEL_EV = threading.Event()
+_ACTIVE_PULL_CONN: Optional[Any] = None
 _UPDATE_JOB: Dict[str, Any] = {
-    "state": "idle",       # idle | pulling | recreating | done | error
+    "state": "idle",       # idle | pulling | recreating | done | error | cancelled
     "stage": "",           # 拉取镜像 | 解压镜像 | 重建容器 | 等待重启
     "target_version": "",
     "progress": 0,         # 0 ~ 100
@@ -249,9 +252,12 @@ def _set_job(
     total_bytes: Optional[int] = None,
     layers_done: Optional[int] = None,
     layers_total: Optional[int] = None,
+    job_seq: Optional[int] = None,
 ) -> None:
     now = int(time.time())
     with _LOCK:
+        if job_seq is not None and job_seq != _JOB_SEQ:
+            return
         _UPDATE_JOB["state"] = state
         _UPDATE_JOB["message"] = message
         _UPDATE_JOB["error"] = error
@@ -271,7 +277,7 @@ def _set_job(
             _UPDATE_JOB["layers_total"] = int(layers_total)
         if state == "pulling" and not _UPDATE_JOB.get("started_at"):
             _UPDATE_JOB["started_at"] = now
-        if state in ("idle", "done", "error"):
+        if state in ("idle", "done", "error", "cancelled"):
             _UPDATE_JOB["started_at"] = _UPDATE_JOB.get("started_at") or now
         _UPDATE_JOB["updated_at"] = now
 
@@ -436,6 +442,15 @@ class _SlowPullError(RuntimeError):
     """镜像拉取持续龟速，主动中断以切换更快的备用镜像源。"""
 
 
+class _UpdateCancelled(RuntimeError):
+    """用户主动取消了镜像拉取更新。"""
+
+
+def _check_cancelled(job_seq: Optional[int] = None) -> None:
+    if _CANCEL_EV.is_set() or (job_seq is not None and job_seq != _JOB_SEQ):
+        raise _UpdateCancelled("已取消更新")
+
+
 # 龟速熔断阈值：持续下载满 15 秒且窗口均速 < 150 KB/s 且剩余 > 3 MB 时触发切源
 _SLOW_PULL_MIN_SEC = 15.0
 _SLOW_PULL_MIN_BPS = 150 * 1024
@@ -448,11 +463,16 @@ def _docker_pull_with_progress(
     timeout: float = 600.0,
     source_label: str = "",
     allow_slow_abort: bool = False,
+    job_seq: Optional[int] = None,
 ) -> None:
     """流式调用 Docker Engine POST /images/create 并实时更新 _UPDATE_JOB 进度条。"""
+    global _ACTIVE_PULL_CONN
+    _check_cancelled(job_seq)
     q_from = urllib.parse.quote(image_repo, safe="")
     q_tag = urllib.parse.quote(tag, safe="")
     conn = _UnixHTTPConnection(DOCKER_SOCK, timeout=timeout)
+    with _LOCK:
+        _ACTIVE_PULL_CONN = conn
     layers: Dict[str, Dict[str, Any]] = {}
     last_emit = 0.0
     dl_start_ts = 0.0
@@ -469,8 +489,14 @@ def _docker_pull_with_progress(
             raise RuntimeError(f"拉取镜像失败（HTTP {resp.status}）：{raw[:200]}")
 
         while True:
-            line = resp.readline()
+            _check_cancelled(job_seq)
+            try:
+                line = resp.readline()
+            except OSError:
+                _check_cancelled(job_seq)
+                raise
             if not line:
+                _check_cancelled(job_seq)
                 break
             try:
                 ev = json.loads(line.decode("utf-8", "replace"))
@@ -557,9 +583,16 @@ def _docker_pull_with_progress(
                     total_bytes=dl_tot,
                     layers_done=done_layers,
                     layers_total=total_layers,
+                    job_seq=job_seq,
                 )
     finally:
-        conn.close()
+        with _LOCK:
+            if _ACTIVE_PULL_CONN is conn:
+                _ACTIVE_PULL_CONN = None
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 _TRANSIENT_PULL_HINTS = (
@@ -661,17 +694,27 @@ def _retag_image(src_ref: str, dest_repo: str, dest_tag: str) -> bool:
         return False
 
 
-def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: float = 600.0) -> str:
+def _pull_with_retry(
+    image_repo: str,
+    tag: str,
+    attempts: int = 2,
+    timeout: float = 600.0,
+    job_seq: Optional[int] = None,
+) -> str:
     """智能测速选源拉取镜像：优先使用当前网络最快的源，遇断流或持续龟速自动切换备用源并 retag 回官方名。"""
-    _set_job("pulling", "正在测速选择最快的镜像源...", "", stage="测速选源", progress=4)
+    _check_cancelled(job_seq)
+    _set_job("pulling", "正在测速选择最快的镜像源...", "", stage="测速选源", progress=4, job_seq=job_seq)
     cands = _rank_pull_candidates(image_repo)
+    _check_cancelled(job_seq)
     canonical_ref = f"{image_repo}:{tag}"
     last_exc: Optional[Exception] = None
 
     for idx, (cand_repo, label) in enumerate(cands):
+        _check_cancelled(job_seq)
         has_fallback = idx + 1 < len(cands)
         tries = max(1, attempts) if idx == 0 else 2
         for i in range(1, tries + 1):
+            _check_cancelled(job_seq)
             try:
                 if i == 1:
                     _set_job(
@@ -682,6 +725,7 @@ def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: floa
                         "",
                         stage="拉取镜像",
                         progress=6,
+                        job_seq=job_seq,
                     )
                 _docker_pull_with_progress(
                     cand_repo,
@@ -689,18 +733,23 @@ def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: floa
                     timeout=timeout,
                     source_label=label,
                     allow_slow_abort=has_fallback,
+                    job_seq=job_seq,
                 )
+                _check_cancelled(job_seq)
                 if cand_repo != image_repo:
                     mirror_ref = f"{cand_repo}:{tag}"
                     if _retag_image(mirror_ref, image_repo, tag):
                         return canonical_ref
                     return mirror_ref
                 return canonical_ref
+            except _UpdateCancelled:
+                raise
             except _SlowPullError as exc:
                 last_exc = exc
                 # 当前源过慢，直接跳到下一个更快的镜像源，不再原地重试
                 break
             except Exception as exc:  # noqa: BLE001
+                _check_cancelled(job_seq)
                 last_exc = exc
                 msg = str(exc)
                 low = msg.lower()
@@ -721,8 +770,10 @@ def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: floa
                         f"{label} 传输抖动（EOF/重置），{wait_s} 秒后重试（第 {i + 1}/{tries} 次）...",
                         "",
                         stage="重试拉取",
+                        job_seq=job_seq,
                     )
-                    time.sleep(wait_s)
+                    if _CANCEL_EV.wait(wait_s):
+                        raise _UpdateCancelled("已取消更新")
 
     if last_exc is not None:
         raw = str(last_exc)
@@ -736,14 +787,17 @@ def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: floa
     return canonical_ref
 
 
-def _run_self_update_worker(target_version: str) -> None:
+def _run_self_update_worker(target_version: str, job_seq: Optional[int] = None) -> None:
     tag = (target_version or "latest").strip().lstrip("vV") or "latest"
     if not re.fullmatch(r"(latest|[0-9A-Za-z][0-9A-Za-z._-]{0,63})", tag):
-        _set_job("error", "无效的目标版本号格式", f"非法版本标签: {tag[:64]}", stage="参数校验失败", progress=0)
+        _set_job("error", "无效的目标版本号格式", f"非法版本标签: {tag[:64]}", stage="参数校验失败", progress=0, job_seq=job_seq)
         return
     image_ref = f"{IMAGE_REPO}:{tag}"
     try:
+        _check_cancelled(job_seq)
         with _LOCK:
+            if job_seq is not None and job_seq != _JOB_SEQ:
+                return
             _UPDATE_JOB["started_at"] = int(time.time())
         _set_job(
             "pulling",
@@ -756,15 +810,19 @@ def _run_self_update_worker(target_version: str) -> None:
             total_bytes=0,
             layers_done=0,
             layers_total=0,
+            job_seq=job_seq,
         )
-        image_ref = _pull_with_retry(IMAGE_REPO, tag, attempts=2, timeout=600.0)
+        image_ref = _pull_with_retry(IMAGE_REPO, tag, attempts=2, timeout=600.0, job_seq=job_seq)
 
+        # 关键护栏：进入容器重建前最后一次核对是否已取消，绝不启动被取消的切换
+        _check_cancelled(job_seq)
         _set_job(
             "recreating",
             "镜像拉取完成，正在安全重建 finder 容器...",
             "",
             stage="重建容器",
             progress=90,
+            job_seq=job_seq,
         )
         self_id = _detect_self_container_id()
 
@@ -794,13 +852,60 @@ def _run_self_update_worker(target_version: str) -> None:
             "",
             stage="等待重启",
             progress=95,
+            job_seq=job_seq,
         )
+    except _UpdateCancelled:
+        _set_job("cancelled", "已取消更新，可重新检查并选择最新版本", "", stage="已取消", progress=0, job_seq=job_seq)
     except Exception as exc:  # noqa: BLE001
-        _set_job("error", "更新失败", str(exc), stage="更新失败")
+        _set_job("error", "更新失败", str(exc), stage="更新失败", job_seq=job_seq)
+
+
+def cancel_update() -> Dict[str, Any]:
+    """取消正在拉取中的更新任务（仅 pulling 阶段可安全取消；已进入 recreating 切换容器阶段拒绝取消）。"""
+    global _JOB_SEQ, _ACTIVE_PULL_CONN
+    conn_to_close = None
+    with _LOCK:
+        cur_state = _UPDATE_JOB.get("state")
+        if cur_state == "recreating":
+            return {
+                "ok": False,
+                "error": "已进入容器切换重建阶段，为避免服务中断无法取消，请等待几秒完成",
+                "job": get_update_status(),
+            }
+        if cur_state != "pulling":
+            return {
+                "ok": False,
+                "error": "当前没有正在拉取中的更新任务",
+                "job": get_update_status(),
+            }
+        _CANCEL_EV.set()
+        _JOB_SEQ += 1
+        conn_to_close = _ACTIVE_PULL_CONN
+        _ACTIVE_PULL_CONN = None
+        _set_job("cancelled", "已取消更新，可重新检查并选择最新版本", "", stage="已取消", progress=0)
+
+    if conn_to_close is not None:
+        try:
+            sock = getattr(conn_to_close, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            conn_to_close.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "ok": True,
+        "message": "已取消当前更新任务，现在可以重新选择最新版本更新",
+        "job": get_update_status(),
+    }
 
 
 def trigger_update(target_version: Optional[str] = None) -> Dict[str, Any]:
     """手动触发 finder 容器更新。"""
+    global _JOB_SEQ
     ver = (target_version or "").strip().lstrip("vV")
     if not ver:
         info = version_info(check_if_stale=False)
@@ -823,11 +928,14 @@ def trigger_update(target_version: Optional[str] = None) -> Dict[str, Any]:
                 "already_running": True,
                 "job": dict(_UPDATE_JOB),
             }
-        _set_job("pulling", f"准备拉取版本 {ver} ...", "", target_version=ver)
+        _CANCEL_EV.clear()
+        _JOB_SEQ += 1
+        my_seq = _JOB_SEQ
+        _set_job("pulling", f"准备拉取版本 {ver} ...", "", target_version=ver, progress=3, job_seq=my_seq)
 
     t = threading.Thread(
         target=_run_self_update_worker,
-        args=(ver,),
+        args=(ver, my_seq),
         name="finder-self-update",
         daemon=True,
     )

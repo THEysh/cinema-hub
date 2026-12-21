@@ -8,6 +8,7 @@ import {
   Loader2,
   RefreshCw,
   Terminal,
+  XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, type SystemUpdateJob } from '@/lib/api'
@@ -24,6 +25,7 @@ export function VersionUpdateCard() {
 
   const [checking, setChecking] = useState(false)
   const [updating, setUpdating] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [liveJob, setLiveJob] = useState<Partial<SystemUpdateJob> | null>(null)
   const [showNotes, setShowNotes] = useState(false)
   const [manualCmd, setManualCmd] = useState('')
@@ -64,6 +66,13 @@ export function VersionUpdateCard() {
           setUpdating(false)
           setLiveJob(job)
           toast.error(job.error || '更新失败')
+          return
+        }
+
+        if (job?.state === 'cancelled') {
+          setUpdating(false)
+          setLiveJob(job)
+          void qc.invalidateQueries({ queryKey: ['system-version'] })
           return
         }
 
@@ -134,7 +143,12 @@ export function VersionUpdateCard() {
     try {
       const r = await api.triggerSystemUpdate(target)
       if (r.ok) {
-        toast.success(`已开始拉取并更新 finder 至 v${target}`)
+        if (r.already_running) {
+          const runVer = r.job?.target_version || target
+          toast.info(`当前正在更新 v${runVer}，如需切换版本请先点「取消更新」`)
+        } else {
+          toast.success(`已开始拉取并更新 finder 至 v${target}`)
+        }
         if (r.job) setLiveJob(r.job)
       } else {
         setUpdating(false)
@@ -149,6 +163,25 @@ export function VersionUpdateCard() {
     }
   }
 
+  const onCancelUpdate = async () => {
+    setCancelling(true)
+    try {
+      const r = await api.cancelSystemUpdate()
+      if (r.ok) {
+        setUpdating(false)
+        setLiveJob(r.job || { state: 'cancelled', stage: '已取消', message: r.message || '已取消更新', progress: 0 })
+        void qc.invalidateQueries({ queryKey: ['system-version'] })
+        toast.info(r.message || '已取消更新，可重新选择最新版本')
+      } else {
+        toast.warning(r.error || '当前阶段无法取消更新')
+      }
+    } catch (e) {
+      toast.error((e as Error).message || '取消更新失败')
+    } finally {
+      setCancelling(false)
+    }
+  }
+
   const copyCmd = async (cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd)
@@ -158,10 +191,13 @@ export function VersionUpdateCard() {
     }
   }
 
-  const curVer = data?.current_version || '2.5.5'
+  const curVer = data?.current_version || '2.6.3'
   const latestVer = data?.latest_version || ''
   const hasUpdate = Boolean(data?.has_update)
   const displayCmd = manualCmd || data?.update_cmd || ''
+  const activeState = liveJob?.state || jobState
+  const isRunning = updating || activeState === 'pulling' || activeState === 'recreating'
+  const canCancel = activeState === 'pulling'
   const pct = Math.max(0, Math.min(100, Number(liveJob?.progress ?? 0)))
   const showProgress = Boolean(liveJob && (updating || liveJob.state === 'pulling' || liveJob.state === 'recreating' || liveJob.state === 'done'))
 
@@ -209,15 +245,15 @@ export function VersionUpdateCard() {
           <Button
             size="sm"
             variant="secondary"
-            disabled={checking || updating}
+            disabled={checking || isRunning}
             onClick={() => void onCheck()}
           >
             {checking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             检查更新
           </Button>
           {hasUpdate && (
-            <Button size="sm" disabled={updating} onClick={() => void onUpdate()}>
-              {updating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowUpCircle className="h-3.5 w-3.5" />}
+            <Button size="sm" disabled={isRunning} onClick={() => void onUpdate()}>
+              {isRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowUpCircle className="h-3.5 w-3.5" />}
               {data?.can_self_update ? `立即更新到 v${latestVer}` : `获取 v${latestVer} 更新命令`}
             </Button>
           )}
@@ -243,6 +279,17 @@ export function VersionUpdateCard() {
                 <span>已用 {liveJob?.elapsed_sec}s</span>
               )}
               <span className="font-semibold text-white">{pct}%</span>
+              {canCancel && (
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={cancelling}
+                  onClick={() => void onCancelUpdate()}
+                >
+                  {cancelling ? <Loader2 className="h-3 w-3 animate-spin" /> : <XCircle className="h-3 w-3" />}
+                  取消更新
+                </Button>
+              )}
             </div>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-black/40">
