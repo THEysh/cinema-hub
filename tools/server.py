@@ -64,6 +64,7 @@ import brush
 import disk_manager
 import doctor
 import jav_meta
+import mteam_cards
 import mteam_login
 import organizer
 import ledger_events
@@ -11663,6 +11664,73 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
+        if path == "/api/mteam/cards/overview":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_overview(force=force))
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/inventory":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                page = int((qs.get("page") or ["1"])[0] or 1)
+                size = int((qs.get("size") or ["50"])[0] or 50)
+                rarity = (qs.get("rarity") or [""])[0]
+                kw = (qs.get("keyword") or [""])[0]
+                only_tr = (qs.get("only_tradeable") or [""])[0] in ("1", "true", "yes")
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_inventory(page=page, size=size, rarity=rarity, keyword=kw, only_tradeable=only_tr, force=force))
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/market":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                page = int((qs.get("page") or ["1"])[0] or 1)
+                size = int((qs.get("size") or ["50"])[0] or 50)
+                rarity = (qs.get("rarity") or [""])[0]
+                kw = (qs.get("keyword") or [""])[0]
+                sort = (qs.get("sort") or [""])[0]
+                side = (qs.get("side") or [""])[0]
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_market(page=page, size=size, rarity=rarity, keyword=kw, sort=sort, side=side, force=force))
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/orderbook":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                fid = (qs.get("filmId") or [""])[0]
+                rar = (qs.get("rarity") or [""])[0]
+                prov = (qs.get("provenance") or ["real"])[0] or "real"
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_orderbook(fid, rar, prov, force=force))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/myorders":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                page = int((qs.get("page") or ["1"])[0] or 1)
+                size = int((qs.get("size") or ["50"])[0] or 50)
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_my_orders(page=page, size=size, force=force))
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/batch-status":
+            self._json({"ok": True, "batch": mteam_cards.get_batch_status()})
+            return
+
         if path == "/api/hot":
             # 热门页的单个榜单。前端每个板块一次请求、滚到才拉（见 loadHotBoard），
             # 所以这里只做「一榜 20 条」，不做多榜聚合。
@@ -13505,6 +13573,60 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
                 return
             self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if parsed.path == "/api/mteam/cards/sell":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                res = mteam_cards.sell_card(payload.get("cardId"), payload.get("netPrice"))
+                self._json(res)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if parsed.path == "/api/mteam/cards/sell-batch":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                res = mteam_cards.start_batch_sell(payload.get("items") or [])
+                self._json(res)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 409)
+            return
+
+        if parsed.path == "/api/mteam/cards/batch-stop":
+            self._json(mteam_cards.stop_batch_sell())
+            return
+
+        if parsed.path == "/api/mteam/cards/buy":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                res = mteam_cards.buy_card(
+                    payload.get("filmId"),
+                    payload.get("rarity"),
+                    payload.get("price"),
+                    provenance=payload.get("provenance") or "real",
+                    order_id=payload.get("orderId") or 0,
+                )
+                self._json(res)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if parsed.path == "/api/mteam/cards/cancel":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                res = mteam_cards.cancel_order(payload.get("orderId"))
+                self._json(res)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
             return
 
         if parsed.path == "/api/brush/clean":
