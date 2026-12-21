@@ -10514,7 +10514,7 @@ def _reidentify_from_media(key, rec, media_files, sync=False):
             show_q = (ep2.get("show") or "").strip() if isinstance(ep2, dict) else ""
         if not show_q:
             show_q = name
-        tm = _tmdb_tv(show_q)
+        tm = tmdb_show(show_q)
         if tm and tm.get("title"):
             meta = {
                 "title": _safe_name(tm["title"]),
