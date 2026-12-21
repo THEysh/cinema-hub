@@ -6843,6 +6843,41 @@ def _log_keep_good(path, err):
           % ((err or "没有给原因")[:120], os.path.basename(path)), flush=True)
 
 
+def _prune_stale_failed_records():
+    """清理源已消失的纯失败记录（ok=False 且 0 文件入库），避免片库长期残留无海报幽灵异常卡片。
+    安全守卫：仅当源路径所属磁盘的 downloads 根在线挂载、且源路径已不存在时才移除。
+    """
+    org = _state.get("organized")
+    if not isinstance(org, dict) or not org:
+        return 0
+    online_dl_roots = []
+    for d in DISKS:
+        r = disk_dl_root(d["id"]).replace("\\", "/").rstrip("/")
+        if r and os.path.isdir(r):
+            online_dl_roots.append(r)
+    if not online_dl_roots:
+        return 0
+    pruned = []
+    for k, rec in list(org.items()):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ok") is not False:
+            continue
+        if rec.get("files"):
+            continue
+        kn = str(k or "").replace("\\", "/")
+        if not any(kn.startswith(r + "/") for r in online_dl_roots):
+            continue
+        if os.path.exists(k):
+            continue
+        org.pop(k, None)
+        pruned.append(str(rec.get("src") or os.path.basename(kn)))
+    if pruned:
+        print(f"[organizer] 已自动清理 {len(pruned)} 条源已消失的纯失败异常记录：{', '.join(pruned[:5])}",
+              flush=True)
+    return len(pruned)
+
+
 def scan_once(force=False):
     """扫一遍下载目录（所有盘）。返回新增记录列表。"""
     added = []
@@ -6912,7 +6947,8 @@ def scan_once(force=False):
                 _state["organized"][path] = rec
                 if rec.get("ok"):
                     added.append(rec)
-        if added:
+        pruned_ghosts = _prune_stale_failed_records()
+        if added or pruned_ghosts:
             _save_state()
     if added:
         notify_jellyfin()

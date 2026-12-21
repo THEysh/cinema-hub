@@ -495,6 +495,53 @@ class TestSubscribe(unittest.TestCase):
         nxt2 = subscribe._parse_iso(upd2["item"]["state"]["next_check_at"])
         self.assertLessEqual(nxt2 - time.time(), 10)
 
+    def test_aired_pack_skip_and_no_future_ep_marking(self):
+        # 复现《梦响年代》场景：共 22 集，已播 1..15 集，16..22 集未来才播
+        air_dates = {str(i): "2020-01-01" for i in range(1, 16)}
+        air_dates.update({str(i): "2099-12-25" for i in range(16, 23)})
+        pack_row = {
+            "title": "Tantara S01 2026 2160p NF WEB-DL DV H.265 DDP 5.1 Atmos-HHWEB",
+            "small_descr": "梦响年代",
+            "url": "mteam:1317526",
+            "key": "mt:1317526",
+            "source": "馒头",
+            "sub_official": True,
+            "seeders": 30,
+        }
+        added = []
+        subscribe.configure(
+            search_source=lambda src, q: [pack_row],
+            add_torrent=lambda p: (added.append(p["name"]) or {"ok": True, "hash": "pack_h1", "cat_key": "tv"}),
+            local_owned=lambda tid, k, sn, t, al: {"owned": True, "episodes": list(range(1, 16))},
+        )
+        res, code = subscribe.create_sub({
+            "target": {
+                "tmdb_id": 256726, "type": "tv", "title": "梦响年代", "year": 2026,
+                "season": None, "total_episodes": 22, "aired_episodes": 15, "air_dates": air_dates,
+            },
+            "sources": ["mteam"],
+            "rule": {"res": ["2160p", "1080p"], "subtitle": "zh", "backfill": True, "start_episode": 1},
+        })
+        self.assertEqual(code, 201)
+        sid = res["item"]["id"]
+
+        # 1. 已播 1..15 集全部收齐时，无明确集号的 S01 旧包必须跳过，绝不重复抓
+        dry = subscribe.run_check_for_sub(sid, dryrun=True, channel="manual")
+        self.assertEqual(dry["would_download"], 0)
+        self.assertIn("已全部收齐", dry["items"][0]["reason"])
+
+        # 2. 若已播集里还缺集（如本地只有 1..8），抓取无集号 S01 包后也只能标到已播上限 15，绝不误标未播的 16..22
+        subscribe.configure(
+            local_owned=lambda tid, k, sn, t, al: {"owned": True, "episodes": list(range(1, 9))},
+        )
+        subscribe.run_check_for_sub(sid, dryrun=False, channel="manual")
+        self.assertEqual(len(added), 1)
+        sub_after = subscribe.get_sub(sid)
+        eps = sub_after["state"]["episodes"]
+        self.assertIn("15", eps)
+        for future_ep in range(16, 23):
+            self.assertNotIn(str(future_ep), eps)
+
 
 if __name__ == "__main__":
     unittest.main()

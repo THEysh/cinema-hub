@@ -921,6 +921,31 @@ def query_local_owned(tmdb_id=None, kind="tv", season=1, title="", aliases=None)
     }
 
 
+def _aired_ep_ceiling(tgt):
+    """计算剧集截至今日已播出的最大集号（用于防止无集号 S01 包误抓或误标未播集）。"""
+    tot = int((tgt or {}).get("total_episodes") or 0)
+    aired = int((tgt or {}).get("aired_episodes") or 0)
+    tv_st = str((tgt or {}).get("tv_status") or "").strip().lower()
+    if tv_st in ("ended", "canceled") and tot > 0:
+        return tot
+    air_dates = (tgt or {}).get("air_dates") or {}
+    if isinstance(air_dates, dict) and air_dates:
+        today = time.strftime("%Y-%m-%d")
+        aired_eps = []
+        for k, ds in air_dates.items():
+            if not str(k).isdigit() or not ds:
+                continue
+            if str(ds)[:10] <= today:
+                aired_eps.append(int(k))
+        if aired_eps:
+            hi = max(aired_eps)
+            return min(hi, tot) if tot > 0 else hi
+        return 0
+    if aired > 0:
+        return min(aired, tot) if tot > 0 else aired
+    return tot
+
+
 def evaluate_candidate(row, sub, existing_hashes=None, local_owned=None):
     """对单条候选执行匹配 + 过滤 + 去重 + 打分。
 
@@ -1039,6 +1064,19 @@ def evaluate_candidate(row, sub, existing_hashes=None, local_owned=None):
             # 没有明确集号区间的整季包（如 S01 Complete）：设了起始集 > 1 时绝不误下
             return {**base, "ok": False, "decision": "skip",
                     "reason": f"无明确集号（已设第 {start_ep} 集起，跳过整季包）", "score": 0}
+        else:
+            # 无明确集号的 S01 包：若截至今日已播出的集数已全部拥有（如在播剧已收齐 E01-E15，
+            # E16-E22 尚未播出），绝不重复抓取只标 S01 的旧包/重压包。
+            ceil_ep = _aired_ep_ceiling(tgt)
+            if ceil_ep > 0:
+                aired_need = [e for e in range(start_ep, ceil_ep + 1) if e not in owned_eps]
+                if not aired_need:
+                    return {**base, "ok": False, "decision": "skip",
+                            "reason": f"已播集（E{start_ep:02d}-E{ceil_ep:02d}）已全部收齐，跳过无集号整季包", "score": 0}
+            elif isinstance(tgt.get("air_dates"), dict) and tgt.get("air_dates"):
+                # air_dates 非空且 ceil_ep == 0 → 该季尚未开播
+                return {**base, "ok": False, "decision": "skip",
+                        "reason": "该季尚未开播，跳过无集号整季包", "score": 0}
 
     # 7. 三重去重：grabbed / tombstones / qB + ledger
     keys = _row_dedup_keys(row)
@@ -1277,8 +1315,11 @@ def _grab_candidate(sub, ev_row, local_owned=None):
                             "title": ev_row.get("title") or "",
                             "at": now_iso,
                         }
-                elif ev_row.get("is_pack") and int(s["target"].get("total_episodes") or 0) > 0:
-                    tot_pack = min(int(s["target"]["total_episodes"]), 300)
+                elif ev_row.get("is_pack"):
+                    # 整季包兜底：上限严格限制在已播出集数（_aired_ep_ceiling），
+                    # 绝不把未来未播出的集提前标成已抓取，避免真正播出时漏抓。
+                    ceil_pack = _aired_ep_ceiling(s["target"])
+                    tot_pack = min(ceil_pack, 300) if ceil_pack > 0 else 0
                     for e in range(1, tot_pack + 1):
                         st["episodes"].setdefault(str(e), {
                             "got": qual,
