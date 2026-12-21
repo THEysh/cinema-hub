@@ -127,30 +127,6 @@ function clampPct(p?: number | null): number {
   return Math.min(100, n)
 }
 
-const STRATEGY_PRESETS = [
-  {
-    id: 'safe',
-    name: '家宽省心',
-    descRecycle: '低占用 · 2 并发 · 15% 配额 · 满 24h 自动删',
-    descArchive: '低占用 · 2 并发 · 15% 配额 · 下完自动入库',
-    patch: { max_active: 2, quota_ratio: 15, size_min_gb: 15, size_max_gb: 80, keep_hours: 24, dl_limit_mbps: 0 },
-  },
-  {
-    id: 'balanced',
-    name: '均衡推荐',
-    descRecycle: '稳健刷量 · 3 并发 · 30% 配额 · 满 24h 自动删',
-    descArchive: '稳健刷量 · 3 并发 · 30% 配额 · 下完自动入库',
-    patch: { max_active: 3, quota_ratio: 30, size_min_gb: 15, size_max_gb: 150, keep_hours: 24, dl_limit_mbps: 0 },
-  },
-  {
-    id: 'turbo',
-    name: '大盘满速',
-    descRecycle: '吃满宽带 · 5 并发 · 50% 配额 · 满 48h 自动删',
-    descArchive: '吃满宽带 · 5 并发 · 50% 配额 · 下完自动入库',
-    patch: { max_active: 5, quota_ratio: 50, size_min_gb: 15, size_max_gb: 200, keep_hours: 48, dl_limit_mbps: 0 },
-  },
-] as const
-
 const KEEP_STATE_META: Record<string, { label: string; variant: 'primary' | 'ok' | 'warn' | 'danger' | 'muted' }> = {
   claiming: { label: '正在移出刷流区', variant: 'warn' },
   downloading: { label: '普通下载中', variant: 'primary' },
@@ -1654,31 +1630,6 @@ export function BrushSection() {
                 </div>
               </div>
             )}
-
-            {/* One-Click Presets */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {STRATEGY_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => {
-                    setCfgDirty(true)
-                    setMaxActive(String(p.patch.max_active))
-                    setQuotaRatio(String(p.patch.quota_ratio))
-                    setSizeMin(String(p.patch.size_min_gb))
-                    setSizeMax(String(p.patch.size_max_gb))
-                    setKeepHours(String(p.patch.keep_hours))
-                    setBrushDlLim(String(p.patch.dl_limit_mbps))
-                  }}
-                  className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3 py-2 text-left transition-colors hover:border-blue-400/40 hover:bg-blue-500/10 cursor-pointer"
-                >
-                  <div className="text-xs font-semibold text-white">{p.name}</div>
-                  <div className="mt-0.5 text-[11px] text-slate-400">
-                    {brushMode === 'archive' ? p.descArchive : p.descRecycle}
-                  </div>
-                </button>
-              ))}
-            </div>
 
             {/* 6 Clean Controls */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
