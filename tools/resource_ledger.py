@@ -560,6 +560,7 @@ class ResourceLedger:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._lock = threading.RLock()
+        self._journal_set = False
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -568,22 +569,19 @@ class ResourceLedger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        # ★ 日志模式：默认 DELETE，不用 WAL。
-        #   这台机器的 STATE_DIR 在 Docker Desktop 的 9P 挂载上，而 WAL 依赖共享内存
-        #   映射 + 精确文件锁，9P 两者都不保证。2026-11-26 就因此把库写成了
-        #   `database disk image is malformed`（同一天 H: 盘还有介质级 CRC 错）。
-        #   DELETE 模式的代价只是每次提交多一次 rename —— 这个库本来就慢在提交上。
-        #   想换回 WAL：LEDGER_JOURNAL=WAL（例如把 STATE_DIR 挪到本地盘之后）。
-        mode = (os.environ.get("LEDGER_JOURNAL") or "DELETE").strip().upper()
-        if mode not in ("DELETE", "TRUNCATE", "PERSIST", "WAL", "MEMORY", "OFF"):
-            mode = "DELETE"
-        try:
-            conn.execute("PRAGMA journal_mode=%s;" % mode)
-        except sqlite3.DatabaseError:
+        # ★ 日志模式仅初始化设一次，避免每次只读查询都执行 PRAGMA journal_mode 抢写锁
+        if not self._journal_set:
+            mode = (os.environ.get("LEDGER_JOURNAL") or "DELETE").strip().upper()
+            if mode not in ("DELETE", "TRUNCATE", "PERSIST", "WAL", "MEMORY", "OFF"):
+                mode = "DELETE"
             try:
-                conn.execute("PRAGMA journal_mode=DELETE;")
+                conn.execute("PRAGMA journal_mode=%s;" % mode)
             except sqlite3.DatabaseError:
-                pass
+                try:
+                    conn.execute("PRAGMA journal_mode=DELETE;")
+                except sqlite3.DatabaseError:
+                    pass
+            self._journal_set = True
         conn.execute("PRAGMA synchronous=%s;"
                      % (os.environ.get("LEDGER_SYNC") or "NORMAL").strip().upper())
         return conn
@@ -619,9 +617,8 @@ class ResourceLedger:
         target = "%s.corrupt-%s" % (self.db_path, stamp)
         moved = []
         for _attempt in range(3):
-            moved = []
             failed = False
-            for suf in ("", "-wal", "-shm"):
+            for suf in ("", "-wal", "-shm", "-journal"):
                 src = self.db_path + suf
                 if not os.path.exists(src):
                     continue
@@ -635,6 +632,7 @@ class ResourceLedger:
             if not failed:
                 break
             time.sleep(0.25)
+        self._journal_set = False
         if not moved:
             print("[ledger] 账本库损坏（%s），但文件挪不动（%s）"
                   % (why, type(last).__name__ if 'last' in dir() else "未知"), flush=True)

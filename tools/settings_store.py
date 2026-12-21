@@ -170,20 +170,29 @@ def _save_raw(data: Dict[str, Any], override_state_dir: Optional[str] = None) ->
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
     with _LOCK:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.flush()
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
             try:
-                os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
             except OSError:
                 pass
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _migrate_env_once(raw: Dict[str, Any], override_state_dir: Optional[str] = None) -> Dict[str, Any]:
@@ -399,7 +408,12 @@ def apply_to_runtime(
         if vals["streamer_url"]:
             server_mod.STREAM_INTERNAL = vals["streamer_url"]
 
-        server_mod.TMDB_PROXY = vals["tmdb_proxy"]
+        if getattr(server_mod, "TMDB_PROXY", "") != vals["tmdb_proxy"]:
+            server_mod.TMDB_PROXY = vals["tmdb_proxy"]
+            try:
+                server_mod.TMDB_OPENER = _http_opener(vals["tmdb_proxy"])
+            except Exception:  # noqa: BLE001
+                pass
 
         if getattr(server_mod, "MTEAM_API_KEY", "") != vals["mteam_api_key"] or _has_override("mteam_api_key"):
             server_mod.MTEAM_API_KEY = vals["mteam_api_key"]
@@ -497,8 +511,8 @@ def apply_to_runtime(
         organizer_mod.ADULT_DEFAULT_SUB = (vals["adult_default_sub"] or "").strip("/")
 
         # 字幕凭据热加载：subtitle_fetch.creds_from_env() 读 OS_API_KEY；
-        # 清掉 organizer 的「没凭据」闸门，配好后无需重启即可恢复自动补字幕。
-        if _has_override("os_api_key"):
+        # 无论新增还是清空都同步更新 os.environ，并清掉 organizer 的「没凭据」闸门。
+        if _has_override("os_api_key") or os.environ.get("OS_API_KEY", "") != vals["os_api_key"]:
             os.environ["OS_API_KEY"] = vals["os_api_key"]
             if hasattr(organizer_mod, "_SUB_NO_CRED"):
                 organizer_mod._SUB_NO_CRED[0] = False
@@ -790,6 +804,15 @@ def test_connection(
     draft = draft if isinstance(draft, dict) else {}
     cur_vals, _src, _raw = effective_values(override_state_dir)
 
+    def _origin_of(u: str) -> str:
+        s = (u or "").strip()
+        if not s:
+            return ""
+        if "://" not in s:
+            s = "https://" + s
+        p = urllib.parse.urlparse(s)
+        return f"{p.scheme.lower()}://{(p.netloc or '').lower()}"
+
     def pick(key: str) -> str:
         if key in draft and draft[key] is not None:
             v = str(draft[key]).strip()
@@ -797,12 +820,25 @@ def test_connection(
                 return v
         return cur_vals.get(key, "")
 
+    def pick_secret(key: str, bound_url_key: Optional[str] = None) -> str:
+        """安全读取密钥：若调用方把服务 URL 改成了与已存配置不同的主机，绝不自动回退发送已存生产密钥（防 SSRF 窃密）。"""
+        if key in draft and draft[key] is not None:
+            v = str(draft[key]).strip()
+            if v:
+                return v
+        if bound_url_key and bound_url_key in draft and draft[bound_url_key] is not None:
+            draft_u = str(draft[bound_url_key]).strip()
+            saved_u = str(cur_vals.get(bound_url_key) or "").strip()
+            if draft_u and saved_u and _origin_of(draft_u) != _origin_of(saved_u):
+                return ""
+        return cur_vals.get(key, "")
+
     t0 = time.time()
     try:
         if t == "qb":
             url = _validate_url(pick("qb_url"), allow_empty=False)
             user = pick("qb_user") or "admin"
-            pwd = pick("qb_pass")
+            pwd = pick_secret("qb_pass", "qb_url")
             try:
                 return _probe_qb(url, user, pwd, 8.0)
             except urllib.error.HTTPError:
@@ -812,9 +848,9 @@ def test_connection(
 
         if t == "jellyfin":
             url = _validate_url(pick("jellyfin_url"), allow_empty=False)
-            key = pick("jellyfin_api_key")
+            key = pick_secret("jellyfin_api_key", "jellyfin_url")
             if not key:
-                return {"ok": False, "target": t, "error": "请先填写 Jellyfin API Key"}
+                return {"ok": False, "target": t, "error": "请先填写 Jellyfin API Key（更改地址时需重新输入密钥）"}
             try:
                 return _probe_jellyfin(url, key, 8.0)
             except urllib.error.HTTPError:
@@ -823,7 +859,7 @@ def test_connection(
                 return _try_docker_fallbacks("jellyfin", "jellyfin_url", url, lambda u, tm: _probe_jellyfin(u, key, tm), exc, t0)
 
         if t == "tmdb":
-            raw_keys = pick("tmdb_api_key")
+            raw_keys = pick_secret("tmdb_api_key", "tmdb_proxy")
             keys = [k for k in re.split(r"[\s,;]+", raw_keys) if k]
             if not keys:
                 return {"ok": False, "target": t, "error": "请先填写 TMDB API Key"}
@@ -847,9 +883,9 @@ def test_connection(
             }
 
         if t == "mteam":
-            key = pick("mteam_api_key")
+            key = pick_secret("mteam_api_key", "mteam_base")
             if not key:
-                return {"ok": False, "target": t, "error": "请先填写 M-Team API Key"}
+                return {"ok": False, "target": t, "error": "请先填写 M-Team API Key（更改域名时需重新输入密钥）"}
             base_raw = pick("mteam_base") or "api2.m-team.cc"
             hosts: List[str] = []
             for piece in re.split(r"[\s,;]+", base_raw):

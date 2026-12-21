@@ -811,15 +811,13 @@ def link_one(h):
             held += 1
             restore.append(f.get("index", pos))
             continue
-        src = _pick(idx.get(want, []), os.path.basename(rel))
+        src = _pick(_same_dev_cands(idx.get(want, []), dst), os.path.basename(rel))
         if not src:
             dead.append(f.get("index", pos))
             continue
         try:
             os.makedirs(os.path.dirname(dst) or base, exist_ok=True)
-            if os.path.isfile(dst):
-                os.remove(dst)
-            os.link(src, dst)
+            _safe_replace_hardlink(src, dst)
             linked += 1
             restore.append(f.get("index", pos))
         except OSError:
@@ -1274,6 +1272,51 @@ CHECK_SKIP_STATES = {"checkingDL", "checkingUP", "checkingResumeData",
 DL_STATES = {"downloading", "forcedDL", "stalledDL", "queuedDL", "metaDL"}
 
 
+def _safe_replace_hardlink(src, dst):
+    """原子替换硬链接：先建临时硬链再 os.replace，避免 os.link 失败（如 EXDEV）时已删掉原 dst。"""
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    if not os.path.exists(dst):
+        os.link(src, dst)
+        return
+    tmp = f"{dst}.linktmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _same_dev_cands(cands, dst):
+    """优先只选与目标所在目录同一设备(st_dev)的候选源，防止多盘场景跨盘 EXDEV。"""
+    if not cands:
+        return []
+    probe = dst if os.path.exists(dst) else os.path.dirname(dst)
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not probe:
+        return cands
+    try:
+        dst_dev = os.stat(probe).st_dev
+    except OSError:
+        return cands
+    same = []
+    for p in cands:
+        try:
+            if os.stat(p).st_dev == dst_dev:
+                same.append(p)
+        except OSError:
+            continue
+    return same
+
+
 def _size_index(sizes):
     """把盘上「大小命中 sizes」的文件建成 {size: [路径, ...]}。
 
@@ -1441,7 +1484,7 @@ def _check_impl():
                     rel = rel[len(top) + 1:]
                 dst_name = rel
             dst = os.path.join(base, dst_name)
-            src = _pick(idx.get(int(f.get("size") or 0), []), os.path.basename(rel))
+            src = _pick(_same_dev_cands(idx.get(int(f.get("size") or 0), []), dst), os.path.basename(rel))
             if not src:
                 remain.append(f.get("index", pos))
                 continue
@@ -1450,9 +1493,7 @@ def _check_impl():
                     held += 1
                     continue
                 os.makedirs(os.path.dirname(dst) or base, exist_ok=True)
-                if os.path.isfile(dst):
-                    os.remove(dst)
-                os.link(src, dst)
+                _safe_replace_hardlink(src, dst)
                 n += 1
             except OSError:
                 continue

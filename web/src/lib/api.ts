@@ -75,7 +75,19 @@ export async function apiFetch<T = unknown>(
   }
 
   const ct = res.headers.get('content-type') || ''
-  const data = ct.includes('application/json') ? await res.json() : await res.text()
+  let data: unknown
+  if (res.status === 204) {
+    data = null
+  } else if (ct.includes('application/json')) {
+    const raw = await res.text()
+    try {
+      data = raw ? JSON.parse(raw) : null
+    } catch {
+      throw new ApiError(`响应 JSON 解析失败 (${res.status})`, res.status, raw)
+    }
+  } else {
+    data = await res.text()
+  }
 
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`
@@ -1938,17 +1950,31 @@ export interface AdultFsResp {
 export async function waitAsyncJob(
   jobRef: AsyncJobRef,
   onProgress?: (msg: string) => void,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; msg?: string; error?: string }> {
   const jobId = jobIdOf(jobRef)
   if (!jobId) return { ok: true }
   // 心跳续期机制：只要后端持续汇报新进度就重置空闲计数，彻底避免大库巡检「假超时」
   let lastProg = ''
   let idleTicks = 0
+  let consecutiveNetErrs = 0
   const MAX_IDLE_TICKS = 220 // 连续 ~154 秒无任何新进展才判定卡死
   const MAX_TOTAL_TICKS = 900 // 最长 10.5 分钟硬上限
   for (let i = 0; i < MAX_TOTAL_TICKS; i++) {
+    if (signal?.aborted) return { ok: false, error: '已取消等待' }
     await new Promise((r) => setTimeout(r, 700))
-    const resp = await api.taskPoll(jobId)
+    if (signal?.aborted) return { ok: false, error: '已取消等待' }
+    let resp: Awaited<ReturnType<typeof api.taskPoll>>
+    try {
+      resp = await api.taskPoll(jobId)
+      consecutiveNetErrs = 0
+    } catch (e) {
+      consecutiveNetErrs++
+      if (consecutiveNetErrs >= 4) {
+        return { ok: false, error: (e as Error).message || '查询任务状态失败，请稍后刷新查看' }
+      }
+      continue
+    }
     const j = resp.job
     if (!j) {
       idleTicks++
@@ -2003,12 +2029,15 @@ export async function streamMetaBatch(
   let buf = ''
   while (true) {
     const { value, done } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
+    if (value) {
+      buf += decoder.decode(value, { stream: !done })
+    } else if (done) {
+      buf += decoder.decode()
+    }
     let nl = buf.indexOf('\n')
-    while (nl >= 0) {
-      const line = buf.slice(0, nl).trim()
-      buf = buf.slice(nl + 1)
+    while (nl >= 0 || (done && buf.trim().length > 0)) {
+      const line = (nl >= 0 ? buf.slice(0, nl) : buf).trim()
+      buf = nl >= 0 ? buf.slice(nl + 1) : ''
       if (line) {
         try {
           const obj = JSON.parse(line) as {
@@ -2059,6 +2088,7 @@ export async function streamMetaBatch(
       }
       nl = buf.indexOf('\n')
     }
+    if (done) break
   }
 }
 

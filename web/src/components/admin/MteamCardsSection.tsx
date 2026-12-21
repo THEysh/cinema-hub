@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpDown,
@@ -134,15 +134,27 @@ export function MteamCardsSection() {
     retry: false,
   })
 
-  const batchRunning = overviewQ.data?.batch?.state === 'running'
   const batchQ = useQuery({
     queryKey: ['mteam-cards-batch'],
     queryFn: api.mteamCardsBatchStatus,
-    refetchInterval: batchRunning ? 2000 : false,
+    refetchInterval: (query) => {
+      const st = query.state.data?.batch?.state || overviewQ.data?.batch?.state
+      return st === 'running' ? 2000 : false
+    },
     staleTime: 2000,
   })
 
   const batchJob = batchQ.data?.batch || overviewQ.data?.batch
+  const prevBatchStateRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const cur = batchJob?.state
+    if (prevBatchStateRef.current === 'running' && cur && cur !== 'running') {
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-inventory'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
+    }
+    prevBatchStateRef.current = cur
+  }, [batchJob?.state, qc])
   const rarityMap = rarityFloorQ.data?.rarities || {}
 
   const refreshCurrent = (includeRarity = true) => {
@@ -330,6 +342,10 @@ export function MteamCardsSection() {
         })
       } else {
         const floor = rarityMap[r.rarity]?.floorAsk || 0
+        if (floor < 1) {
+          toast.warning(`「${r.rarity} 卡」地板价尚未加载或市场无挂单，请先刷新行情或填写自定义售价`)
+          return
+        }
         items.push({
           cardId: r.cardId,
           netPrice: floor,
@@ -346,10 +362,17 @@ export function MteamCardsSection() {
       fixedOverride >= 1
         ? `统一自定义售价 ${fixedOverride.toLocaleString()}`
         : '按各稀有度当前市场在售最低价（地板价）'
+    const highRareFloor = items.filter(
+      (it) => it.pricingMode === 'rarity_floor' && ['SR', 'SSR', 'UR'].includes(it.rarity),
+    )
+    const rareWarn =
+      highRareFloor.length > 0
+        ? `\n\n⚠️ 注意：包含 ${highRareFloor.length} 张高稀有度卡（${Array.from(new Set(highRareFloor.map((x) => x.rarity))).join('/')}），将按该稀有度全市场最低地板价挂卖，建议确认无误后再继续！`
+        : ''
 
     if (
       !window.confirm(
-        `确认启动安全串行批量挂卖？\n共 ${items.length} 张卡片\n定价方式：${modeDesc}\n（后端以每笔 2 秒安全节流执行，遇限流自动熔断）`,
+        `确认启动安全串行批量挂卖？\n共 ${items.length} 张卡片\n定价方式：${modeDesc}\n（后端以每笔 3.5 秒安全节流执行，遇限流自动熔断）${rareWarn}`,
       )
     ) {
       return

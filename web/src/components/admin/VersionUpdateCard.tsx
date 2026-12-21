@@ -84,10 +84,16 @@ export function VersionUpdateCard() {
         }
       }
     }
-    void poll()
-    const iv = window.setInterval(() => {
-      void poll()
-    }, 1000)
+    let inFlight = false
+    const runPoll = () => {
+      if (inFlight || stopped) return
+      inFlight = true
+      void poll().finally(() => {
+        inFlight = false
+      })
+    }
+    runPoll()
+    const iv = window.setInterval(runPoll, 1000)
     return () => {
       stopped = true
       window.clearInterval(iv)

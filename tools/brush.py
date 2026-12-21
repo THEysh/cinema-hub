@@ -193,13 +193,18 @@ def configure(qb, search, torrent, throttle=None, detail=None):
 
 # ---------------------------------------------------------------- 持久化
 def _atomic_json(path, obj):
-    tmp = path + ".tmp"
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
     except Exception as exc:      # noqa: BLE001
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
         print(f"[brush] 写状态失败：{type(exc).__name__}: {exc}", flush=True)
 
 
@@ -482,19 +487,39 @@ def _now_cn():
 
 
 def _parse_dt(s):
-    """把馒头时间字符串（东八区）解析为带 UTC+8 时区的 datetime。"""
-    s = (s or "").replace("/", "-").strip()
+    """把馒头时间字符串（东八区）或 Unix 时间戳解析为带 UTC+8 时区的 datetime。"""
+    if s is None or isinstance(s, bool):
+        return None
+    if isinstance(s, (int, float)):
+        ts = float(s)
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts > 0:
+            try:
+                return datetime.fromtimestamp(ts, tz=_CN_TZ)
+            except (OSError, OverflowError, ValueError):
+                return None
+        return None
+    s = str(s).replace("/", "-").strip()
     if not s:
         return None
-    # 兼容 ISO 8601 带 Z 或 +08:00 后缀
+    if s.isdigit():
+        ts = float(s)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=_CN_TZ)
+        except (OSError, OverflowError, ValueError):
+            return None
+    # 兼容 ISO 8601 带 Z / +08:00 / -05:00 后缀或小数秒
     try:
         iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-        if "T" in iso or "+" in iso[10:]:
+        if "T" in iso or "+" in iso[10:] or "-" in iso[10:]:
             dt = datetime.fromisoformat(iso)
             return dt.astimezone(_CN_TZ) if dt.tzinfo else dt.replace(tzinfo=_CN_TZ)
     except ValueError:
         pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             return datetime.strptime(s, fmt).replace(tzinfo=_CN_TZ)
         except ValueError:
@@ -529,12 +554,16 @@ def _extract_free_info(row, now_ts=None):
         nonlocal has_permanent_free
         if "FREE" not in disc_str:
             return False
+        has_raw = raw_end is not None and str(raw_end).strip() != ""
         dt = _parse_dt(raw_end)
         if dt is not None:
             ts = dt.timestamp()
             if ts > now_ts:
                 end_candidates.append(ts)
                 return True
+            return False
+        if has_raw:
+            # Fail-Closed：有非空截止时间字段但解析失败，绝不能误判为永久免费
             return False
         # 明确无截止时间（全站永久/官方永久免费）
         has_permanent_free = True
@@ -1151,23 +1180,24 @@ def add(tid, by="manual", disk=None, subdir=""):
             except Exception as exc:      # noqa: BLE001
                 det = None
                 _log(f"手动加种详情校验失败（tid={tid}）：{type(exc).__name__}: {exc}")
-            if isinstance(det, dict):
-                fi = _extract_free_info(det)
-                if not fi["is_free"]:
-                    return False, "该种子当前不是免费种，已拦截（防止刷流计入下载量；如需下载请走正常搜片）"
-                if fi["free_end"] is not None and fi["free_end"] - time.time() <= FREE_STOP_BUFFER_SEC:
-                    return False, "该种子免费期已不足 5 分钟，已拦截（防止刷流计入下载量）"
-                try:
-                    det_size = int(det.get("size") or 0)
-                except (TypeError, ValueError):
-                    det_size = 0
-                meta.update({
-                    "name": str(det.get("name") or tid).strip() or tid,
-                    "size": det_size,
-                    "size_gb": round(det_size / 1024.0 ** 3, 1) if det_size else 0,
-                    "free_end": fi["free_end"],
-                    "discount": fi["discount"],
-                })
+            if not isinstance(det, dict):
+                return False, "无法核实该种子的免费状态（馒头详情查询失败），已拦截（防止刷流计入下载量）"
+            fi = _extract_free_info(det)
+            if not fi["is_free"]:
+                return False, "该种子当前不是免费种，已拦截（防止刷流计入下载量；如需下载请走正常搜片）"
+            if fi["free_end"] is not None and fi["free_end"] - time.time() <= FREE_STOP_BUFFER_SEC:
+                return False, "该种子免费期已不足 5 分钟，已拦截（防止刷流计入下载量）"
+            try:
+                det_size = int(det.get("size") or 0)
+            except (TypeError, ValueError):
+                det_size = 0
+            meta.update({
+                "name": str(det.get("name") or tid).strip() or tid,
+                "size": det_size,
+                "size_gb": round(det_size / 1024.0 ** 3, 1) if det_size else 0,
+                "free_end": fi["free_end"],
+                "discount": fi["discount"],
+            })
     # 无论来自候选池缓存还是详情实查，加种前再核一遍精确免费截止时间
     end = None
     if meta.get("free_end") is not None:
@@ -1488,7 +1518,7 @@ def _qb_allstats(max_age=4.0):
         sum_up += up
         sum_dl += dl
         state = t.get("state") or ""
-        is_brush = "brush" in (t.get("tags") or "").split(",")
+        is_brush = "brush" in [x.strip() for x in (t.get("tags") or "").split(",")]
         if is_brush:
             brush_up += up
             brush_dl += dl
@@ -2386,12 +2416,19 @@ def _sync_records(alive, dry=False):
         names.append(r.get("name") or h)
         if dry:
             continue
+        try:
+            prog_sync = float(r.get("progress") or 0.0)
+        except (TypeError, ValueError):
+            prog_sync = 0.0
         with _lock:
             _state["items"][h] = {
                 "tid": "", "name": r.get("name") or h, "size": size,
                 "save_path": os.path.join(save, top) if top else content,
                 "dir": save, "added": float(r.get("added_on") or time.time()),
-                "free_end": None, "mode": "normal", "by": "sync",
+                # Fail-Closed：对账补回的未完成种子无法确认免费截止时间，立置当前时间触发免费止损，
+                # 防止丢失记录后偷跑计费下载量；已完成在做种的种子保持 None 不误删
+                "free_end": None if prog_sync >= 0.999 else time.time(),
+                "mode": "normal", "by": "sync",
             }
     if names and not dry:
         _save()
@@ -2565,24 +2602,37 @@ def _reannounce_tick(alive, now=None):
 
 def _stop_free_expired(h, it, reason, drop_item=True):
     """免费期不足 5 分钟仍未下完时的三段式防计费止损：
-      1. 立即 pause 止血（哪怕后续删种因 qB 瞬时超时失败，也不会多下 1 字节）；
-      2. 趁仍在 5 分钟免费缓冲期内，尽力触发一次 reannounce 把已下流量结清给 Tracker；
+      1. 趁仍在活动态先触发一次 reannounce 把已下免费流量结清给 Tracker（暂停后 libtorrent 不会汇报）；
+      2. 立即 pause 止血（哪怕后续删种因 qB 瞬时超时失败，也不会多下 1 字节）；
       3. drop_item=True 时执行删种删文件；若删种失败或冻结模式仅暂停，则标记 hold='free_over'。
     """
     global _hold_tag_ok
+    paused_ok = False
     if _qb:
-        try:
-            _qb.pause(h)
-        except Exception:      # noqa: BLE001
-            pass
         try:
             _qb.call("/api/v2/torrents/reannounce", {"hashes": h})
         except Exception:      # noqa: BLE001
             pass
+        try:
+            _qb.pause(h)
+            paused_ok = True
+        except Exception as exc:      # noqa: BLE001
+            _log(f"免费止损暂停失败（{str((it or {}).get('name') or h)[:32]}）：{type(exc).__name__}: {exc}")
     if drop_item:
         if _drop(h, reason):
             return 1
-        # 删种瞬时失败时已处于 paused 止血态，打标防止被误恢复，下一轮继续删
+        if paused_ok:
+            if _hold_tag_ok is None:
+                _hold_tag_ok = _qb_add_tags(h, HOLD_TAG)
+            elif _hold_tag_ok:
+                _qb_add_tags(h, HOLD_TAG)
+            if isinstance(it, dict) and it.get("hold") != "free_over":
+                it["hold"] = "free_over"
+                _save()
+            _log(f"免费止损已先暂停止血（删种将在下轮重试）：{str((it or {}).get('name') or h)[:40]}")
+            return 1
+        return 0
+    if paused_ok:
         if _hold_tag_ok is None:
             _hold_tag_ok = _qb_add_tags(h, HOLD_TAG)
         elif _hold_tag_ok:
@@ -2590,17 +2640,9 @@ def _stop_free_expired(h, it, reason, drop_item=True):
         if isinstance(it, dict) and it.get("hold") != "free_over":
             it["hold"] = "free_over"
             _save()
-        _log(f"免费止损已先暂停止血（删种将在下轮重试）：{str((it or {}).get('name') or h)[:40]}")
+        _log(f"免费止损强制暂停（{reason}）：{str((it or {}).get('name') or h)[:40]}")
         return 1
-    if _hold_tag_ok is None:
-        _hold_tag_ok = _qb_add_tags(h, HOLD_TAG)
-    elif _hold_tag_ok:
-        _qb_add_tags(h, HOLD_TAG)
-    if isinstance(it, dict) and it.get("hold") != "free_over":
-        it["hold"] = "free_over"
-        _save()
-    _log(f"免费止损强制暂停（{reason}）：{str((it or {}).get('name') or h)[:40]}")
-    return 1
+    return 0
 
 
 def clean():
@@ -2666,11 +2708,15 @@ def clean():
         #   转正成功时会摘掉 brush 标签并移出记录，之后这里根本不认识它。
         if h in _keeps:
             continue
+        try:
+            free_end_f = float(free_end) if free_end is not None else None
+        except (TypeError, ValueError):
+            free_end_f = None
         if frozen:
             # 停机/代理冻结期间不删文件；但若未保留且距免费结束不足 5 分钟仍在下载，
             # 必须立即强制 pause 止血，杜绝任何情况下偷跑计费下载量！
             st_cur = str(info.get("state") or "")
-            if (progress < 0.999 and free_end and now >= float(free_end) - FREE_STOP_BUFFER_SEC
+            if (progress < 0.999 and free_end_f is not None and now >= free_end_f - FREE_STOP_BUFFER_SEC
                     and st_cur not in _PAUSED_STATES):
                 acted += _stop_free_expired(h, it, "免费期不足5分钟（冻结保护强停）", drop_item=False)
             continue
@@ -2678,7 +2724,7 @@ def clean():
             # ★ 刷流并入库模式：下载完成后立即自动按分区同盘转正入库，绝不按保种到期/低产换血删除
             acted += _auto_archive_item(h, it, info)
             continue
-        if progress < 0.999 and free_end and now >= float(free_end) - FREE_STOP_BUFFER_SEC:
+        if progress < 0.999 and free_end_f is not None and now >= free_end_f - FREE_STOP_BUFFER_SEC:
             # 距免费结束不足 5 分钟仍未下完（循环模式 & 刷流并入库模式通用）→
             # 先立刻 pause 止血 + 趁仍在免费期触发一次 reannounce 结清流量 → 再删除种子和文件
             acted += _stop_free_expired(h, it, "免费期不足5分钟仍未下完（防计费止损）", drop_item=True)
@@ -2919,7 +2965,12 @@ def _preempt_for_candidate(need_bytes):
     if not ok:
         return False
     min_free = float(_cfg["min_free_after_gb"]) * 1024 ** 3
+    pref_disk = str(_cfg.get("default_disk") or "").strip().lower()
     for ds in _disk_state():
+        if pref_disk and str(ds.get("id") or "").strip().lower() != pref_disk:
+            continue
+        if hasattr(organizer, "_is_disk_writable") and not organizer._is_disk_writable(ds["id"]):
+            continue
         # 检查该盘物理空间是否够（即便腾空 brush 也不可能装下的超大种直接跳过）
         ds_norm = _norm_p(ds["dir"])
         evictable = []
@@ -3867,7 +3918,7 @@ def fix_qb_iface():
         _QB_IFACE["checked_at"] = now
         _QB_IFACE["last_healed_at"] = now
         _QB_IFACE["last_healed_msg"] = msg
-        _QB_OV_CACHE["ts"] = 0.0   # 立刻失效 qB 概览缓存，刷新 conn_status
+        _OV_CACHE["ts"] = 0.0   # 立刻失效 qB 概览缓存，刷新 conn_status
     _log(msg)
     return {"ok": True, "iface": new_val, "name": new_name, "msg": msg}
 

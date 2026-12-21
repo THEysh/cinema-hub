@@ -304,7 +304,7 @@ export function BrushSection() {
     //   页面不重新聚焦就永远不重拉 —— 站内上传量于是停在打开页面那一刻的数字，
     //   看起来像「馒头很久没更新」。后端另有 120 秒缓存，60 秒轮询正好每次都是新读数。
     refetchInterval: 60_000,
-    refetchIntervalInBackground: true,
+    refetchIntervalInBackground: false,
     staleTime: 55_000,
     retry: false,
   })
@@ -815,6 +815,7 @@ export function BrushSection() {
     streamMetaBatch(
       pending,
       (title, meta) => {
+        if (metaAbortRef.current !== ac) return
         received.add(title)
         setMetaMap((prev) => ({ ...prev, [title]: meta }))
       },
@@ -828,10 +829,12 @@ export function BrushSection() {
         }
       })
       .finally(() => {
-        metaInFlightRef.current = false
-        setMetaLoading(false)
-        // Trigger next batch if more displayed titles remain unfetched
-        setMetaTick((n) => n + 1)
+        if (metaAbortRef.current === ac) {
+          metaInFlightRef.current = false
+          setMetaLoading(false)
+          // Trigger next batch if more displayed titles remain unfetched
+          setMetaTick((n) => n + 1)
+        }
       })
   }, [items, displayedCandidates, metaTick])
 

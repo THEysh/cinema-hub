@@ -174,7 +174,8 @@ def _post_card_api(path: str, payload: Optional[Dict[str, Any]] = None, timeout:
             if he.code == 401:
                 raise RuntimeError("M-Team API Key 无效或已过期（HTTP 401）") from he
             if he.code == 429:
-                _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
+                with _API_PACE_LOCK:
+                    _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
                 raise RuntimeError("馒头接口触发限流（HTTP 429 请求过于频繁），请稍等片刻再试") from he
             if he.code == 403 and ("<html" in body_txt.lower() or "forbidden" in body_txt.lower()):
                 last_err = f"{host} 返回地区/WAF 403"
@@ -189,7 +190,8 @@ def _post_card_api(path: str, payload: Optional[Dict[str, Any]] = None, timeout:
         if code != "0":
             msg = str(data.get("message") or f"code={code}")
             if "頻繁" in msg or "频繁" in msg:
-                _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
+                with _API_PACE_LOCK:
+                    _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
                 raise RuntimeError("馒头接口触发限流（请求过于频繁），请稍等片刻再试")
             raise RuntimeError(msg)
         return data
@@ -362,13 +364,15 @@ def get_inventory(
     resp = _post_card_api("/pt-card/inventory", body)
     d = resp.get("data") or {}
     rows_raw = d.get("data") or []
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    from datetime import datetime, timedelta, timezone
+    now_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
     rows = []
     for r in rows_raw:
         if not isinstance(r, dict):
             continue
-        lock_until = str(r.get("tradeLockUntil") or "")
-        locked = bool(lock_until and lock_until > now_str)
+        lock_until = str(r.get("tradeLockUntil") or "").strip()
+        lock_norm = lock_until.replace("T", " ").replace("/", "-")[:19]
+        locked = bool(len(lock_norm) >= 10 and lock_norm > now_str)
         rows.append({
             "cardId": _to_int(r.get("id"), 0),
             "filmId": str(r.get("filmId") or ""),
@@ -736,15 +740,29 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
                     _BATCH_JOB["done"] += 1
                     _BATCH_JOB["results"].append(entry)
                     _BATCH_JOB["updated_at"] = int(time.time())
-                    # 连续退避重试仍限流，或遇到鉴权失效时，安全熔断停止
-                    if _is_rate_limit_err(err_s) or "401" in err_s:
+                    # 连续退避重试仍限流，或遇到鉴权失效/WAF/服务端异常时，安全熔断停止
+                    low_err = err_s.lower()
+                    if (
+                        _is_rate_limit_err(err_s)
+                        or any(k in low_err for k in ("401", "403", "502", "503", "waf", "turnstile"))
+                    ):
                         _BATCH_JOB["state"] = "error"
                         _BATCH_JOB["error"] = f"已自动熔断停止：{err_s}"
                         _BATCH_JOB["current"] = ""
                         return
                 break
         if idx + 1 < len(items):
-            time.sleep(_BATCH_DELAY_SEC)
+            slept = 0.0
+            while slept < _BATCH_DELAY_SEC:
+                with _LOCK:
+                    if _BATCH_JOB["stop_requested"]:
+                        _BATCH_JOB["state"] = "stopped"
+                        _BATCH_JOB["current"] = ""
+                        _BATCH_JOB["updated_at"] = int(time.time())
+                        return
+                step = min(0.5, _BATCH_DELAY_SEC - slept)
+                time.sleep(step)
+                slept += step
 
     with _LOCK:
         _BATCH_JOB["state"] = "done"

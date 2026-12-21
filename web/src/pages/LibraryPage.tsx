@@ -391,7 +391,11 @@ export function LibraryPage() {
               value={q}
               onChange={(e) => {
                 setQ(e.target.value)
-                if (searchParams.get('q')) setSearchParams({})
+                if (searchParams.get('q')) {
+                  const next = new URLSearchParams(searchParams)
+                  next.delete('q')
+                  setSearchParams(next, { replace: true })
+                }
               }}
               placeholder={
                 section === 'adult'

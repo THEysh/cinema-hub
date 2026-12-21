@@ -285,7 +285,7 @@ def _episode_info(title):
         e1 = int(m.group(1))
         e2 = int(m.group(2)) if m.group(2) else e1
         return {"season": None, "ep_start": e1, "ep_end": e2, "is_pack": e2 - e1 >= 3, "show": ""}
-    m = re.search(r"[Ss](\d{1,2})(?![0-9Ee])", t)
+    m = re.search(r"(?<![A-Za-z0-9])[Ss](\d{1,2})(?![0-9Ee])", t)
     if m:
         return {"season": int(m.group(1)), "ep_start": None, "ep_end": None, "is_pack": True, "show": ""}
     return {"season": None, "ep_start": None, "ep_end": None, "is_pack": False, "show": ""}
@@ -650,11 +650,18 @@ def match_candidate_to_sub(row, sub):
     # 2. 名称/别名匹配（IMDb 已一致则跳过名称检查）
     if not imdb_matched:
         norm_comb = _norm(combined)
-        names = [tgt.get("title"), tgt.get("original_title")] + list(tgt.get("aliases") or [])
-        norm_names = [_norm(n) for n in names if len(_norm(n)) >= 2]
-        if not norm_names:
+        raw_names = [str(n or "").strip() for n in ([tgt.get("title"), tgt.get("original_title")] + list(tgt.get("aliases") or []))]
+        norm_pairs = [(raw, _norm(raw)) for raw in raw_names if len(_norm(raw)) >= 2]
+        if not norm_pairs:
             return False, "订阅缺少片名"
-        if not any(n in norm_comb for n in norm_names):
+
+        def _name_hit(raw_n, norm_n):
+            # 短纯 ASCII 片名（如 "It", "Up", "Us", "AI"）要求词边界匹配，避免误中 "edition"/"subtitle"/"group"
+            if len(norm_n) <= 3 and norm_n.isascii() and norm_n.isalnum():
+                return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(raw_n)}(?![A-Za-z0-9])", combined, re.I))
+            return norm_n in norm_comb
+
+        if not any(_name_hit(rn, nn) for rn, nn in norm_pairs):
             return False, "片名/别名不匹配"
 
         # 电影年份校验：若标题里明确带年份且与目标年份差 > 1，排除同名异片
@@ -1086,8 +1093,9 @@ def evaluate_candidate(row, sub, existing_hashes=None, local_owned=None):
             grabbed_keys.add(str(g["hash"]).lower())
         if g.get("key"):
             grabbed_keys.add(str(g["key"]).lower())
+    now_tomb = time.time()
     with _LOCK:
-        tomb_hit = any(k in _TOMBSTONES for k in keys)
+        tomb_hit = any(float(_TOMBSTONES.get(k) or 0) > now_tomb for k in keys)
     if any(k in grabbed_keys for k in keys) or tomb_hit:
         return {**base, "ok": False, "decision": "skip", "reason": "已下载过（历史记录）", "score": 0}
     if existing_hashes and any(k in existing_hashes for k in keys):
@@ -1148,7 +1156,7 @@ def _check_disk_space(disk_id, size_bytes):
         return False, f"目标磁盘「{target.get('label') or target.get('id')}」为只读"
     free = int(target.get("free") or 0)
     need = max(int(size_bytes or 0) + MIN_FREE_MARGIN_BYTES, MIN_FREE_MARGIN_BYTES)
-    if free > 0 and free < need:
+    if "free" in target and free < need:
         return False, (
             f"目标磁盘「{target.get('label') or target.get('id')}」剩余空间不足"
             f"（剩余 {free / 1024**3:.1f}GB，需要 {need / 1024**3:.1f}GB），已暂停订阅"
@@ -2101,8 +2109,28 @@ def update_sub(sub_id, patch):
     if changed_season:
         _enrich_target_from_tmdb(sub)
     with _LOCK:
-        if sub_id not in _SUBS:
+        cur = _SUBS.get(sub_id)
+        if not cur:
             return {"ok": False, "error": "订阅不存在"}, 404
+        # 保留锁外 TMDB 期间后台轮询可能新抓到的运行态（episodes / grabbed / last_check_at 等）
+        if not changed_season and isinstance(cur.get("state"), dict):
+            cur_st = cur["state"]
+            sub_st = sub["state"]
+            if cur_st.get("episodes"):
+                merged_eps = dict(cur_st.get("episodes") or {})
+                merged_eps.update(sub_st.get("episodes") or {})
+                # 以最新后台状态为主保留新集
+                for ek, ev in (cur_st.get("episodes") or {}).items():
+                    if ek not in (sub_st.get("episodes") or {}):
+                        merged_eps[ek] = ev
+                sub_st["episodes"] = merged_eps
+            if len(cur_st.get("grabbed") or []) > len(sub_st.get("grabbed") or []):
+                sub_st["grabbed"] = list(cur_st.get("grabbed") or [])
+            if not patch.get("mark_read"):
+                sub_st["unread_hits"] = max(int(cur_st.get("unread_hits") or 0), int(sub_st.get("unread_hits") or 0))
+            for rk in ("last_check_at", "last_hit_at"):
+                if cur_st.get(rk) and (not sub_st.get(rk) or str(cur_st[rk]) > str(sub_st[rk])):
+                    sub_st[rk] = cur_st[rk]
         old_tier = str((old.get("state") or {}).get("tier") or "")
         new_tier = compute_tier(sub)
         sub["state"]["tier"] = new_tier

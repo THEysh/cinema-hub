@@ -54,6 +54,7 @@ cd cinema-hub
 
 - **Windows**：直接双击项目文件夹里的 **`setup.bat`**（按提示输入数据盘路径，选模式 1 或模式 2 即可）。
 - **Linux / macOS / NAS**：在终端执行：
+  
   ```bash
   bash setup.sh
   ```
@@ -65,6 +66,7 @@ cd cinema-hub
 如果你习惯直接用 `docker compose` 命令，按是否已有 Jellyfin 选择一种：
 
 **模式一：完整 3 容器（`finder` + `streamer` + `jellyfin`）** — 适合还没装 Jellyfin 的用户
+
 ```bash
 git clone https://github.com/THEysh/cinema-hub.git
 cd cinema-hub
@@ -75,12 +77,14 @@ D1_ROOT=/mnt/disk1/media docker compose up -d
 # Windows PowerShell：
 $env:D1_ROOT="D:/media"; docker compose up -d
 ```
+
 - 浏览器先打开 `http://<你的IP>:8096` 完成 Jellyfin 初始向导：
   1. 添加媒体库：电影选 `/media/movies`，剧集选 `/media/tv`；
   2. 进入 **控制台 → 高级 → API 密钥 → `+`**，新建一把 API Key 复制备用。
 - 然后打开 Cinema Hub：`http://<你的IP>:8899`。
 
 **模式二：轻量 2 容器（`finder` + `streamer`）** — 适合已有 Jellyfin 的用户
+
 ```bash
 mkdir cinema-hub && cd cinema-hub
 curl -fsSLO https://raw.githubusercontent.com/THEysh/cinema-hub/main/docker-compose.lite.yml
@@ -88,6 +92,7 @@ curl -fsSLO https://raw.githubusercontent.com/THEysh/cinema-hub/main/docker-comp
 # 把 /volume1/media 换成你的大容量硬盘目录：
 D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 ```
+
 - 启动后打开 Cinema Hub：`http://<你的IP>:44881`。
 
 ---
@@ -130,11 +135,11 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 
 **不会丢数据。** 所有电影、做种文件和系统配置都保存在宿主机硬盘上，不在容器内部：
 
-| 内容 | 宿主机位置 | 说明 |
-| :--- | :--- | :--- |
-| 下载文件、电影/剧集库、`.seed_vault` | 你设置的 `D1_ROOT` 数据盘 | 同一块盘内秒级硬链入库，不占双倍空间 |
-| 系统配置、订阅、入库记录、种子库 | `./state`（轻量版为 Docker 卷 `finder-state`） | 升级或重装容器配置全保留 |
-| Jellyfin 海报与媒体库配置 | `./jellyfin/config`（模式一） | 随宿主机持久化 |
+| 内容                        | 宿主机位置                                   | 说明                 |
+|:------------------------- |:--------------------------------------- |:------------------ |
+| 下载文件、电影/剧集库、`.seed_vault` | 你设置的 `D1_ROOT` 数据盘                      | 同一块盘内秒级硬链入库，不占双倍空间 |
+| 系统配置、订阅、入库记录、种子库          | `./state`（轻量版为 Docker 卷 `finder-state`） | 升级或重装容器配置全保留       |
+| Jellyfin 海报与媒体库配置         | `./jellyfin/config`（模式一）                | 随宿主机持久化            |
 
 ---
 
@@ -153,6 +158,7 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
 <summary>进阶：可选叠加层（NVIDIA 显卡硬解 / 按需代理 / Docker 版 qB）</summary>
 
 在项目目录的 `.env` 文件中通过 `COMPOSE_FILE` 按需叠加（Windows 用 `;` 分隔，Linux/macOS 用 `:` 分隔）：
+
 - `compose/docker-compose.gpu.yml`：为 Jellyfin 开启 NVIDIA 显卡硬件转码
 - `compose/docker-compose.proxy.yml`：外网字幕/刮削走宿主机代理
 - `compose/docker-compose.qb.yml`：如不想在宿主机装 qB，改在 Docker 内运行 qBittorrent

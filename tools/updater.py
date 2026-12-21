@@ -393,6 +393,29 @@ if st_st not in (200, 204):
     api("POST", f"/containers/{urllib.parse.quote(name)}/start")
     sys.exit(f"start failed: {st_st} {raw_st[:200]!r}")
 
+# 启动后持续确认新容器稳定运行至少 3 秒（最长等 15 秒），若新镜像启动即崩溃则自动回滚旧容器
+stable_ok = 0
+for _ in range(15):
+    time.sleep(1.0)
+    st_chk, raw_chk = api("GET", f"/containers/{urllib.parse.quote(new_id)}/json")
+    if st_chk != 200:
+        break
+    st_obj = (json.loads(raw_chk.decode("utf-8", "replace")).get("State") or {})
+    if st_obj.get("Running") and not st_obj.get("Restarting"):
+        stable_ok += 1
+        if stable_ok >= 3:
+            break
+    else:
+        stable_ok = 0
+        if st_obj.get("Status") in ("exited", "dead"):
+            break
+
+if stable_ok < 3:
+    api("DELETE", f"/containers/{urllib.parse.quote(new_id)}?force=1")
+    api("POST", f"/containers/{urllib.parse.quote(rollback_name)}/rename?name={urllib.parse.quote(name)}")
+    api("POST", f"/containers/{urllib.parse.quote(name)}/start")
+    sys.exit("new container crashed on startup, rolled back")
+
 api("DELETE", f"/containers/{urllib.parse.quote(rollback_name)}?force=1")
 """.strip()
 
@@ -589,6 +612,9 @@ def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: floa
 
 def _run_self_update_worker(target_version: str) -> None:
     tag = (target_version or "latest").strip().lstrip("vV") or "latest"
+    if not re.fullmatch(r"(latest|[0-9A-Za-z][0-9A-Za-z._-]{0,63})", tag):
+        _set_job("error", "无效的目标版本号格式", f"非法版本标签: {tag[:64]}", stage="参数校验失败", progress=0)
+        return
     image_ref = f"{IMAGE_REPO}:{tag}"
     try:
         with _LOCK:
@@ -631,6 +657,10 @@ def _run_self_update_worker(target_version: str) -> None:
         hid = json.loads(raw_c.decode("utf-8", "replace")).get("Id")
         st_s, raw_s = _docker_api("POST", f"/containers/{urllib.parse.quote(hid)}/start", timeout=30.0)
         if st_s not in (200, 204):
+            try:
+                _docker_api("DELETE", f"/containers/{urllib.parse.quote(hid)}?force=1", timeout=15.0)
+            except Exception:  # noqa: BLE001
+                pass
             raise RuntimeError(f"启动更新辅助容器失败（HTTP {st_s}）：{raw_s.decode('utf-8', 'replace')[:200]}")
         _set_job(
             "done",

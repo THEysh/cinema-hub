@@ -298,15 +298,19 @@ export function SearchPage() {
     [pickedSources, stopStream],
   )
 
+  const lastSearchSigRef = useRef('')
+
   useEffect(() => {
     const q = searchParams.get('q') || ''
     const tid = searchParams.get('tmdb_id') || searchParams.get('tmdb') || ''
     const kd = searchParams.get('kind') || ''
-    if (q && q !== activeQ) {
+    const sig = `${q}|${tid}|${kd}`
+    if (q && sig !== lastSearchSigRef.current) {
+      lastSearchSigRef.current = sig
       setInputQ(q)
       runSearch(q, tid ? { id: tid, kind: kd || undefined } : undefined)
     }
-  }, [searchParams, activeQ, runSearch])
+  }, [searchParams, runSearch])
 
   useEffect(
     () => () => {
@@ -384,7 +388,7 @@ export function SearchPage() {
       }
       return (b.score || 0) - (a.score || 0) || (b.seeders || 0) - (a.seeders || 0)
     })
-  }, [rows, fCat, fSrc, fEp, onlyFree, onlySub, only4k, onlyUnowned, refine, sortBy, matchTorrent, metaMap])
+  }, [rows, fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
 
   // Original-style hybrid grouping: >=2 same show+season collapse into a ShowGroup;
   // movies & singletons stay flat in natural relevance order!

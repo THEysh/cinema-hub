@@ -149,9 +149,9 @@ class TestBrushFreeGuard(unittest.TestCase):
 
         self.assertEqual(acted, 1)
         self.assertNotIn(h, brush._state["items"])
-        # 验证顺序：先 pause 止血，再 reannounce 结算，再 delete
+        # 验证顺序：先在活动态 reannounce 结算免费流量，再 pause 止血，最后 delete
         op_names = [op[0] for op in fake_qb.ops if op[0] in ("pause", "delete") or (op[0] == "call" and "reannounce" in op[1])]
-        self.assertEqual(op_names, ["pause", "call", "delete"])
+        self.assertEqual(op_names, ["call", "pause", "delete"])
 
     def test_clean_pauses_even_when_frozen_and_keeps_bypass(self):
         """冻结态（enabled=False）下未保留种距免费结束不足 5 分钟仍须强停；已手动保留（_keeps）不受影响。"""

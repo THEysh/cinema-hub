@@ -6,7 +6,7 @@
 
 services:
   finder:
-    image: ghcr.io/theysh/cinema-hub:latest
+    image: ghcr.io/theysh/cinema-hub:${FINDER_VERSION:-latest}
     container_name: cinema-hub
     ports:
       - "${BIND_PUBLIC:-0.0.0.0}:${FINDER_PORT:-44881}:8899"
@@ -29,7 +29,7 @@ services:
       - FINDER_PASS=${FINDER_PASS:-}
       - HOST_PORT_JELLYFIN=${JELLYFIN_PORT:-8096}
       - HOST_PORT_QB=${QB_WEBUI_PORT:-8080}
-      - HOST_PORT_STREAMER=${STREAMER_PORT:-8900}
+      - HOST_PORT_STREAMER=${STREAMER_PORT:-41092}
       - STREAM_VIA_FINDER=${STREAM_VIA_FINDER:-1}
       - STREAM_INTERNAL=http://streamer:8900
       - STATE_DIR=/state
@@ -48,7 +48,7 @@ services:
         max-file: "3"
 
   streamer:
-    image: ghcr.io/theysh/cinema-hub-streamer:latest
+    image: ghcr.io/theysh/cinema-hub-streamer:${FINDER_VERSION:-latest}
     container_name: cinema-hub-streamer
     ports:
       - "${BIND_STREAM:-127.0.0.1}:${STREAMER_PORT:-41092}:8900"

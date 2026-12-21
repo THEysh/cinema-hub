@@ -534,12 +534,55 @@ def revert_pending(
         return _save_locked(new_cfg, state_dir)
 
 
-def _path_belongs_to_mount(path: str, mount: str) -> bool:
+def _path_belongs_to_mount(path: str, mount: str, other_mounts: Optional[List[str]] = None) -> bool:
     p = str(path or "").replace("\\", "/").rstrip("/")
     m = str(mount or "").replace("\\", "/").rstrip("/")
     if not p or not m:
         return False
-    return p == m or p.startswith(m + "/")
+    if not (p == m or p.startswith(m + "/")):
+        return False
+    # 若存在更深层的子挂载点（如 /data 与 /data/d2），归属更深层挂载点
+    for om in (other_mounts or []):
+        om_n = str(om or "").replace("\\", "/").rstrip("/")
+        if om_n and len(om_n) > len(m) and (om_n.startswith(m + "/")) and (p == om_n or p.startswith(om_n + "/")):
+            return False
+    return True
+
+
+def _all_other_mounts(disk_id: str, organizer_mod: Any, state_dir: Optional[str] = None) -> List[str]:
+    did = str(disk_id or "").strip().lower()
+    mounts: List[str] = []
+    if organizer_mod:
+        for d in (getattr(organizer_mod, "DISKS", None) or []):
+            if str(d.get("id") or "").strip().lower() != did and d.get("root"):
+                mounts.append(str(d["root"]))
+    try:
+        cfg = load_config(state_dir=state_dir, auto_init=False)
+        for x in cfg.get("disks") or []:
+            if str(x.get("id") or "").strip().lower() != did and x.get("mount"):
+                mounts.append(str(x["mount"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return mounts
+
+
+def _ledger_all_items(ledger: Any) -> List[Dict[str, Any]]:
+    if hasattr(ledger, "list_resources"):
+        try:
+            res = ledger.list_resources(status="all", include_ignored=True)
+        except TypeError:
+            res = ledger.list_resources(status="all")
+        return list(res.get("items") if isinstance(res, dict) else (res or []))
+    if hasattr(ledger, "all_rows"):
+        return list(ledger.all_rows() or [])
+    return []
+
+
+def _ledger_row_on_mount(row: Dict[str, Any], mount: str, other_mounts: List[str]) -> bool:
+    for col in ("save_path", "vault_path", "dl_path", "media_path"):
+        if _path_belongs_to_mount(row.get(col) or "", mount, other_mounts):
+            return True
+    return False
 
 
 def inspect_disk_impact(
@@ -559,6 +602,7 @@ def inspect_disk_impact(
             if x["id"] == did:
                 mount = x["mount"]
                 break
+    other_mounts = _all_other_mounts(did, organizer_mod, state_dir=state_dir)
 
     media_records = 0
     if organizer_mod and mount:
@@ -567,11 +611,15 @@ def inspect_disk_impact(
             for key, rec in list(org_map.items()):
                 if not isinstance(rec, dict):
                     continue
-                hit = _path_belongs_to_mount(key, mount) or _path_belongs_to_mount(rec.get("dest") or "", mount)
+                hit = (_path_belongs_to_mount(key, mount, other_mounts)
+                       or _path_belongs_to_mount(rec.get("dest") or "", mount, other_mounts))
                 if not hit:
                     for f in (rec.get("files") or []):
-                        if isinstance(f, dict) and (_path_belongs_to_mount(f.get("to") or "", mount)
-                                                    or _path_belongs_to_mount(f.get("src") or "", mount)):
+                        if isinstance(f, dict) and (
+                            _path_belongs_to_mount(f.get("to") or "", mount, other_mounts)
+                            or _path_belongs_to_mount(f.get("from") or "", mount, other_mounts)
+                            or _path_belongs_to_mount(f.get("src") or "", mount, other_mounts)
+                        ):
                             hit = True
                             break
                 if hit:
@@ -588,7 +636,7 @@ def inspect_disk_impact(
                 if not isinstance(t, dict):
                     continue
                 sp = str(t.get("save_path") or t.get("content_path") or "")
-                if _path_belongs_to_mount(sp, mount):
+                if _path_belongs_to_mount(sp, mount, other_mounts):
                     h = str(t.get("hash") or "").strip().lower()
                     if h:
                         qb_hashes.append(h)
@@ -598,11 +646,8 @@ def inspect_disk_impact(
     ledger_rows = 0
     if ledger and mount:
         try:
-            res = ledger.list_resources(status="all", limit=5000)
-            items = res.get("items") if isinstance(res, dict) else (res or [])
-            for row in items:
-                if (_path_belongs_to_mount(row.get("dl_path") or "", mount)
-                        or _path_belongs_to_mount(row.get("media_path") or "", mount)):
+            for row in _ledger_all_items(ledger):
+                if isinstance(row, dict) and _ledger_row_on_mount(row, mount, other_mounts):
                     ledger_rows += 1
         except Exception:  # noqa: BLE001
             pass
@@ -646,6 +691,7 @@ def purge_disk_records(
     stats = {"qb_deleted": 0, "media_removed": 0, "ledger_removed": 0}
     if not mount:
         return stats
+    other_mounts = _all_other_mounts(did, organizer_mod, state_dir=state_dir)
 
     if delete_qb and qb_client:
         try:
@@ -656,7 +702,7 @@ def purge_disk_records(
                 if not isinstance(t, dict):
                     continue
                 sp = str(t.get("save_path") or t.get("content_path") or "")
-                if _path_belongs_to_mount(sp, mount):
+                if _path_belongs_to_mount(sp, mount, other_mounts):
                     h = str(t.get("hash") or "").strip().lower()
                     if h:
                         hashes.append(h)
@@ -674,16 +720,20 @@ def purge_disk_records(
             st = getattr(organizer_mod, "_state", None)
             org_map = (st or {}).get("organized") if isinstance(st, dict) else None
             if isinstance(org_map, dict):
-                lock = getattr(organizer_mod, "_state_lock", None)
+                lock = getattr(organizer_mod, "_lock", None) or getattr(organizer_mod, "_state_lock", None)
                 to_del = []
                 for key, rec in list(org_map.items()):
                     if not isinstance(rec, dict):
                         continue
-                    hit = _path_belongs_to_mount(key, mount) or _path_belongs_to_mount(rec.get("dest") or "", mount)
+                    hit = (_path_belongs_to_mount(key, mount, other_mounts)
+                           or _path_belongs_to_mount(rec.get("dest") or "", mount, other_mounts))
                     if not hit:
                         for f in (rec.get("files") or []):
-                            if isinstance(f, dict) and (_path_belongs_to_mount(f.get("to") or "", mount)
-                                                        or _path_belongs_to_mount(f.get("src") or "", mount)):
+                            if isinstance(f, dict) and (
+                                _path_belongs_to_mount(f.get("to") or "", mount, other_mounts)
+                                or _path_belongs_to_mount(f.get("from") or "", mount, other_mounts)
+                                or _path_belongs_to_mount(f.get("src") or "", mount, other_mounts)
+                            ):
                                 hit = True
                                 break
                     if hit:
@@ -705,13 +755,11 @@ def purge_disk_records(
 
     if ledger:
         try:
-            res = ledger.list_resources(status="all", limit=5000)
-            items = res.get("items") if isinstance(res, dict) else (res or [])
-            for row in items:
-                if (_path_belongs_to_mount(row.get("dl_path") or "", mount)
-                        or _path_belongs_to_mount(row.get("media_path") or "", mount)):
-                    if hasattr(ledger, "delete_resource"):
-                        ledger.delete_resource(row["id"])
+            for row in _ledger_all_items(ledger):
+                if isinstance(row, dict) and _ledger_row_on_mount(row, mount, other_mounts):
+                    rid = row.get("resource_id") or row.get("id")
+                    if rid and hasattr(ledger, "delete_resource"):
+                        ledger.delete_resource(rid)
                         stats["ledger_removed"] += 1
         except Exception:  # noqa: BLE001
             pass

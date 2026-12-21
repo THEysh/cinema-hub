@@ -168,7 +168,7 @@ def _safe_join_rel(base_dir: str, rel: str) -> str:
 
 
 def _hardlink_or_same(src: str, dst: str) -> bool:
-    """同卷零空间硬链接：dst 若已是同一 inode 直接返回 True；否则原子建立硬链接。"""
+    """同卷零空间硬链接：dst 若已是同一 inode 直接返回 True；否则先建临时硬链再原子替换，绝不先删后链。"""
     if not src or not dst or not os.path.isfile(src):
         return False
     try:
@@ -182,17 +182,26 @@ def _hardlink_or_same(src: str, dst: str) -> bool:
                 return True
         except OSError:
             pass
-        try:
-            os.remove(dst)
-        except OSError:
-            return False
     parent = os.path.dirname(dst)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    if not os.path.exists(dst):
+        try:
+            os.link(src, dst)
+            return True
+        except OSError:
+            return False
+    tmp_dst = f"{dst}.linktmp.{os.getpid()}.{time.time_ns()}"
     try:
-        os.link(src, dst)
+        os.link(src, tmp_dst)
+        os.replace(tmp_dst, dst)
         return True
     except OSError:
+        try:
+            if os.path.exists(tmp_dst):
+                os.unlink(tmp_dst)
+        except OSError:
+            pass
         return False
 
 
@@ -758,6 +767,7 @@ def reconcile_all(
         ignored_cnt = 0
         need_recheck = False
         prio_zero_indices: List[int] = []
+        pending_trash: List[Tuple[int, str, str, str, str]] = []
         org_map = org_media_by_hash.get(ih) or {}
 
         for f in qfiles:
@@ -917,14 +927,11 @@ def reconcile_all(
                     state = "deleted_media"
                     deleted_cnt += 1
                     if apply_mode_a and prev.get("state") != "deleted_media":
-                        # Mode A：qB 跳过该文件（其余文件继续做种），做种仓副本移入 .trash 保留 7 天
+                        # Mode A：先记下待降优先级和待移入 .trash 的文件，循环结束后先通知 qB filePrio=0 再移文件，防做种占用/missingFiles
                         if fidx >= 0 and fprio > 0:
                             prio_zero_indices.append(fidx)
                         if seed_exists and dr:
-                            tp = _move_to_vault_trash(seed_p, dr, ih, rel)
-                            if tp:
-                                new_trash = tp
-                                seed_exists = False
+                            pending_trash.append((len(updated_tracks), seed_p, dr, ih, rel))
                         stats["mode_a_deleted"] += 1
                         note = "片库已主动删除：已设为跳过（其余文件继续做种），做种副本已暂存回收站"
                     else:
@@ -974,6 +981,10 @@ def reconcile_all(
 
         if prio_zero_indices:
             _qb_set_file_prio(qb_client, ih, prio_zero_indices, 0)
+        for _t_idx, _seed_p, _dr, _ih, _rel in pending_trash:
+            _tp = _move_to_vault_trash(_seed_p, _dr, _ih, _rel)
+            if _tp and 0 <= _t_idx < len(updated_tracks):
+                updated_tracks[_t_idx]["trash_path"] = _tp
         if need_recheck:
             if seedguard_mod is not None and hasattr(seedguard_mod, "request_recheck"):
                 seedguard_mod.request_recheck(qb_client, ih, item.get("name") or ih[:8])

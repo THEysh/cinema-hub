@@ -46,6 +46,8 @@ def _is_chunked_complete(body: bytes) -> bool:
             size = int(size_token, 16)
         except ValueError:
             return False
+        if size < 0:
+            return False
         if size == 0:
             # 结束块后面紧跟 \r\n（无 trailer）或 trailer + \r\n\r\n
             tail = body[crlf + 2:]

@@ -5831,6 +5831,12 @@ def _adult_hls_kill(sid):
             proc.wait(timeout=3)
         except Exception:
             pass
+        for _pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            try:
+                if _pipe:
+                    _pipe.close()
+            except Exception:
+                pass
     d = sess.get("dir")
     if d and os.path.isdir(d):
         try:
@@ -5901,6 +5907,30 @@ def _adult_hls_start(rel, start_sec=0.0):
         shutil.rmtree(sdir, ignore_errors=True)
         return {"ok": False, "error": f"启动转码失败：{exc}"}
 
+    # 持续排空 stderr（保留前 4KB 供启动失败诊断），防止长片转码写满管道缓冲死锁
+    _hls_err = []
+    _hls_err_len = [0]
+
+    def _drain_adult_err(pipe):
+        try:
+            while True:
+                chunk = pipe.read(2048)
+                if not chunk:
+                    break
+                if _hls_err_len[0] < 4096:
+                    _hls_err.append(chunk)
+                    _hls_err_len[0] += len(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    _err_t = threading.Thread(target=_drain_adult_err, args=(proc.stderr,), daemon=True)
+    _err_t.start()
+
     with _ADULT_HLS_LOCK:
         _ADULT_HLS_SESSIONS[sid] = {"proc": proc, "dir": sdir, "ts": time.time()}
 
@@ -5918,9 +5948,10 @@ def _adult_hls_start(rel, start_sec=0.0):
         time.sleep(0.2)
 
     err_msg = ""
-    if proc.poll() is not None and proc.stderr:
+    if proc.poll() is not None:
         try:
-            err_msg = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
+            _err_t.join(timeout=0.5)
+            err_msg = b"".join(_hls_err).decode("utf-8", "replace").strip()[:200]
         except Exception:
             pass
     _adult_hls_kill(sid)
@@ -10207,6 +10238,7 @@ class Handler(BaseHTTPRequestHandler):
         # 没记过的路径不删（只可能少删、不可能多删）。账本坏了一点都不影响删除。
         _guard = {}
         try:
+            ledger = resource_ledger.get_default_ledger()
             for _s in srcs:
                 _k = organizer.find_key(_s)
                 if not _k:

@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useCallback, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, type JobItem, type MetaItem, type SearchRow } from '@/lib/api'
 
@@ -303,7 +303,7 @@ export function useOwnedStatus() {
     return { qbByHash, qbByExactSize, qbByTitle, qbByJav, qbList, torrentMap, adultByJav, libByTmdb }
   }, [jobsQ.data, mapQ.data, libQ.data, adultQ.data])
 
-  const matchTorrent = (
+  const matchTorrent = useCallback((
     rowOrTitle: string | Partial<SearchRow>,
     meta?: Partial<MetaItem> | null,
   ): OwnedBadgeInfo | null => {
@@ -477,9 +477,9 @@ export function useOwnedStatus() {
     }
 
     return best || null
-  }
+  }, [index])
 
-  const matchGroup = (
+  const matchGroup = useCallback((
     rows: SearchRow[],
     repMeta?: Partial<MetaItem> | null,
     season?: number | null,
@@ -535,9 +535,9 @@ export function useOwnedStatus() {
     }
 
     return out
-  }
+  }, [index, matchTorrent])
 
-  const matchMedia = (
+  const matchMedia = useCallback((
     tmdbId?: number | string | null,
     kind?: string | null,
     inLibFlag?: boolean,
@@ -550,7 +550,7 @@ export function useOwnedStatus() {
       }
     }
     return null
-  }
+  }, [index])
 
   return { matchTorrent, matchGroup, matchMedia }
 }

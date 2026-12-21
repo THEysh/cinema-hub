@@ -173,13 +173,30 @@ def configure(hosts=None):
 
 # ---------------------------------------------------------------- 持久化
 def _atomic_json(path, obj):
-    tmp = path + ".tmp"
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=1)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(obj, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
     except Exception as exc:      # noqa: BLE001
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
         print(f"[mteam-login] 写状态失败：{type(exc).__name__}: {exc}", flush=True)
 
 
@@ -384,6 +401,9 @@ def _host_error(host, exc):
     return (str(exc), False)
 
 
+_NO_PERSIST = threading.local()
+
+
 def _post(path, payload=None, token="", timeout=None, extra=None):
     """POST 到一个 /api 路径，返回 (响应头, JSON dict)。
 
@@ -396,6 +416,12 @@ def _post(path, payload=None, token="", timeout=None, extra=None):
       同时正常。写死一个入口时，每日登录会连续 403 失败到自动暂停。
       成功一次就把这个入口记进状态，下次直接用它（正常时只打一个请求）。
     """
+    ctx = None
+    try:
+        from pt_sites.http_client import create_tls_context
+        ctx = create_tls_context()
+    except Exception:          # noqa: BLE001
+        ctx = None
     body, ctype = _multipart(_signed(payload, path).items())
     tried = []
     for host in _host_list():
@@ -405,7 +431,7 @@ def _post(path, payload=None, token="", timeout=None, extra=None):
             hdrs.update(extra)
         req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or TIMEOUT, context=ctx) as resp:
                 raw = resp.read(65536)
                 head = resp.headers
                 try:
@@ -417,12 +443,13 @@ def _post(path, payload=None, token="", timeout=None, extra=None):
                     tried.append("%s 回的格式看不懂（%s）"
                                  % (host, type(data).__name__))
                     continue
-                did = _hget(head, "did")
-                if did:
-                    _state["did"] = did
-                if _state.get("host") != host:
-                    _state["host"] = host
-                    _save()
+                if not getattr(_NO_PERSIST, "active", False):
+                    did = _hget(head, "did")
+                    if did:
+                        _state["did"] = did
+                    if _state.get("host") != host:
+                        _state["host"] = host
+                        _save()
                 return head, data
         except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
             why, again = _host_error(host, exc)
@@ -558,6 +585,31 @@ def _imap_code(since_ts=0.0, scan=12):
                 continue
             raw = msg[0][1] if isinstance(msg[0], tuple) else b""
             parsed = _emailmod.message_from_bytes(raw)
+            # 过滤发件人/主题与时间，防止抓到银行/快递等无关邮件或旧验证码
+            from_hdr = str(parsed.get("From") or "").lower()
+            subj_hdr = ""
+            try:
+                from email.header import decode_header
+                parts = []
+                for seg, enc in decode_header(parsed.get("Subject") or ""):
+                    if isinstance(seg, bytes):
+                        parts.append(seg.decode(enc or "utf-8", "replace"))
+                    else:
+                        parts.append(str(seg))
+                subj_hdr = "".join(parts).lower()
+            except Exception:      # noqa: BLE001
+                subj_hdr = str(parsed.get("Subject") or "").lower()
+            hdr_comb = f"{from_hdr} {subj_hdr}"
+            if not any(k in hdr_comb for k in ("m-team", "mteam", "饅頭", "馒头", "kp.m-team")):
+                continue
+            if since_ts and parsed.get("Date"):
+                try:
+                    from email.utils import parsedate_to_datetime
+                    dt_mail = parsedate_to_datetime(parsed.get("Date"))
+                    if dt_mail is not None and dt_mail.timestamp() < float(since_ts) - 120.0:
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
             body = []
             if parsed.is_multipart():
                 for part in parsed.walk():
@@ -819,6 +871,7 @@ def test_login(username, password, totp="", hosts=None):
         return {"ok": False, "error": "上一次保活登录正在进行中，请稍等几秒再测"}
     t0 = time.time()
     old_hosts = list(_HOSTS)
+    _NO_PERSIST.active = True
     try:
         if hosts:
             configure(hosts)
@@ -915,6 +968,7 @@ def test_login(username, password, totp="", hosts=None):
     except Exception as exc:      # noqa: BLE001
         return {"ok": False, "error": f"登录测试异常：{type(exc).__name__}: {exc}", "latency_ms": int((time.time() - t0) * 1000)}
     finally:
+        _NO_PERSIST.active = False
         _HOSTS[:] = old_hosts
         _busy.release()
 

@@ -1,0 +1,181 @@
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+TOOLS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+import brush
+import disk_manager
+import file_vault
+import resource_ledger
+import settings_store
+import subscribe
+import updater
+from pt_sites.http_client import _is_chunked_complete
+from streamerlib import hls
+
+
+class TestStabilityFixes(unittest.TestCase):
+    def test_brush_parse_dt_and_fail_closed_free_info(self):
+        # Fractional seconds & negative offset should parse cleanly
+        dt1 = brush._parse_dt("2026-12-22 12:30:00.500")
+        self.assertIsNotNone(dt1)
+        dt2 = brush._parse_dt("2026-12-22T12:30:00-05:00")
+        self.assertIsNotNone(dt2)
+        # Non-empty unparseable end time must NOT be treated as permanent free (Fail-Closed)
+        fi = brush._extract_free_info(
+            {"status": {"discount": "FREE", "discountEndTime": "invalid-date-format"}},
+            now_ts=1700000000.0,
+        )
+        self.assertFalse(fi["is_free"])
+
+    def test_brush_add_fails_closed_when_detail_fails(self):
+        old_deps = (brush._qb, brush._search, brush._torrent, brush._throttle, brush._detail)
+        try:
+            brush._LAST_CAND["rows"] = []
+            brush._LAST_CAND_ALL["rows"] = []
+            brush.configure(
+                qb=object(),
+                search=lambda *a, **kw: [],
+                torrent=lambda tid: b"d8:announce0:e",
+                throttle=lambda: {},
+                detail=lambda tid: (_ for _ in ()).throw(RuntimeError("network down")),
+            )
+            ok, msg = brush.add("999999", by="manual")
+            self.assertFalse(ok)
+            self.assertIn("拦截", msg)
+        finally:
+            brush.configure(*old_deps)
+
+    def test_subscribe_episode_regex_and_short_title_and_zero_free(self):
+        # DTS5.1 must not match as S05
+        ep = subscribe._episode_info("Movie.Name.2026.1080p.BluRay.DTS5.1.x264")
+        self.assertIsNone(ep["season"])
+        self.assertFalse(ep["is_pack"])
+
+        # Short ASCII title "It" must not match "Edition"
+        sub = {"target": {"type": "movie", "title": "It", "year": ""}}
+        matched, _ = subscribe.match_candidate_to_sub(
+            {"title": "Some.Other.Movie.Special.Edition.2026.1080p"}, sub
+        )
+        self.assertFalse(matched)
+        matched_ok, _ = subscribe.match_candidate_to_sub(
+            {"title": "It.2017.1080p.BluRay.x264"}, sub
+        )
+        self.assertTrue(matched_ok)
+
+        # free == 0 must fail disk space check
+        old_dc = subscribe._DEPS.get("disk_choices")
+        try:
+            subscribe._DEPS["disk_choices"] = lambda: {
+                "disks": [{"id": "d1", "label": "D1", "online": True, "writable": True, "free": 0}]
+            }
+            ok, msg = subscribe._check_disk_space("d1", 1024)
+            self.assertFalse(ok)
+            self.assertIn("剩余空间不足", msg)
+        finally:
+            subscribe._DEPS["disk_choices"] = old_dc
+
+    def test_file_vault_hardlink_preserves_dst_on_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src.bin")
+            dst = os.path.join(td, "dst.bin")
+            with open(src, "wb") as f:
+                f.write(b"new-data")
+            with open(dst, "wb") as f:
+                f.write(b"original-data")
+            with patch("os.link", side_effect=OSError("EXDEV simulated")):
+                ok = file_vault._hardlink_or_same(src, dst)
+            self.assertFalse(ok)
+            self.assertTrue(os.path.isfile(dst))
+            with open(dst, "rb") as f:
+                self.assertEqual(f.read(), b"original-data")
+
+    def test_disk_manager_ledger_impact_and_purge(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, "resources.db")
+            ledger = resource_ledger.ResourceLedger(db)
+            ledger.upsert_resource({
+                "resource_id": "r1",
+                "info_hash": "a" * 40,
+                "name": "Movie1",
+                "save_path": "/data/d2/downloads/Movie1",
+                "vault_path": "/data/d2/.seed_vault/" + "a" * 40,
+            })
+            ledger.upsert_resource({
+                "resource_id": "r2",
+                "info_hash": "b" * 40,
+                "name": "Movie2",
+                "save_path": "/data/downloads/Movie2",
+            })
+
+            class FakeOrg:
+                DISKS = [{"id": "d1", "root": "/data"}, {"id": "d2", "root": "/data/d2"}]
+                _state = {"organized": {}}
+
+                @staticmethod
+                def disk_by_id(did):
+                    for d in FakeOrg.DISKS:
+                        if d["id"] == did:
+                            return d
+                    return None
+
+            imp_d1 = disk_manager.inspect_disk_impact("d1", FakeOrg, ledger=ledger, state_dir=td)
+            imp_d2 = disk_manager.inspect_disk_impact("d2", FakeOrg, ledger=ledger, state_dir=td)
+            self.assertEqual(imp_d1["ledger_rows"], 1)
+            self.assertEqual(imp_d2["ledger_rows"], 1)
+
+            stats = disk_manager.purge_disk_records("d2", FakeOrg, ledger=ledger, delete_qb=False, state_dir=td)
+            self.assertEqual(stats["ledger_removed"], 1)
+            self.assertIsNone(ledger.get_resource("r1"))
+            self.assertIsNotNone(ledger.get_resource("r2"))
+
+    def test_settings_test_connection_blocks_secret_exfil_on_changed_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            settings_store.update_settings(
+                {"values": {"jellyfin_url": "http://127.0.0.1:8096", "jellyfin_api_key": "SUPER_SECRET_KEY"}},
+                override_state_dir=td,
+            )
+            res = settings_store.test_connection(
+                "jellyfin",
+                {"jellyfin_url": "http://evil.example.com:8096"},
+                override_state_dir=td,
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn("重新输入密钥", res["error"])
+
+    def test_updater_rejects_invalid_target_version(self):
+        updater._run_self_update_worker("2.6.0; rm -rf /")
+        st = updater.get_update_status()
+        self.assertEqual(st["state"], "error")
+        self.assertIn("无效的目标版本号", st["message"])
+
+    def test_hls_latest_session_and_sid_reset_quality(self):
+        with hls.HLS_LOCK:
+            hls.HLS_SESS.clear()
+            hls.HLS_SESS["abcdef123456_0_0_0"] = {"dir": "/tmp/old", "at": 100.0}
+            hls.HLS_SESS["abcdef123456_0_600_0"] = {"dir": "/tmp/new", "at": 200.0}
+        got = hls._hls_sess("abcdef1234567890", 0)
+        self.assertEqual(got["dir"], "/tmp/new")
+        with hls.HLS_LOCK:
+            hls.HLS_SESS.clear()
+
+        with hls.SID_LOCK:
+            hls.SIDS.clear()
+        s1 = hls.sid_create("abcdef1234567890", 0, quality=720)
+        self.assertEqual(s1["q"], 720)
+        s2 = hls.sid_create("abcdef1234567890", 0, quality=0)
+        self.assertEqual(s2["sid"], s1["sid"])
+        self.assertEqual(s2["q"], 0)
+
+    def test_http_client_negative_chunk_size_no_hang(self):
+        self.assertFalse(_is_chunked_complete(b"-5\r\nhello\r\n0\r\n\r\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

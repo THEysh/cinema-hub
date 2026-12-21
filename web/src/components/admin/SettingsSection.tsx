@@ -60,12 +60,12 @@ export function SettingsSection() {
   const [showMteamGuide, setShowMteamGuide] = useState(false)
 
   useEffect(() => {
-    if (!settingsQ.data?.values) return
+    if (!settingsQ.data?.values || dirty) return
     setForm({ ...settingsQ.data.values })
     setTouched({})
     setClearSecrets([])
     setDirty(false)
-  }, [settingsQ.data])
+  }, [settingsQ.data, dirty])
 
   const setVal = (key: string, val: string) => {
     setForm((prev) => ({ ...prev, [key]: val }))
@@ -676,6 +676,36 @@ export function SettingsSection() {
 
       {/* qBittorrent Download Speed, Queue & PT Settings (synced with Brush Center) */}
       <QbSettingsCard />
+
+      {dirty && (
+        <div className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-blue-500/35 bg-[#111520]/95 px-4 py-3 shadow-2xl backdrop-blur-md">
+          <div className="flex items-center gap-2 text-xs text-slate-200">
+            <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+            <span>
+              有 {Object.keys(touched).length + clearSecrets.length} 项未保存修改，保存后立即生效（无需重启容器）
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={saving}
+              onClick={() => {
+                if (settingsQ.data?.values) setForm({ ...settingsQ.data.values })
+                setTouched({})
+                setClearSecrets([])
+                setDirty(false)
+              }}
+            >
+              放弃修改
+            </Button>
+            <Button size="sm" disabled={saving} onClick={() => void saveAll()}>
+              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              保存并立即生效
+            </Button>
+          </div>
+        </div>
+      )}
 
       <DirPickerModal
         open={Boolean(pickerField)}

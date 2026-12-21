@@ -1350,11 +1350,10 @@ def resource_act(
     if op == "delete":
         delete_qb = bool(payload.get("delete_qb", False))
         delete_files = bool(payload.get("delete_files", False))
-        if delete_qb and delete_files and h:
+        if delete_files and h:
             # ★ 同一个 info_hash 常常被好几条资源共用（合集包按文件夹分组入库），
-            #   qB 的 deleteFiles 删的是整个 content_path → 会把其他记录的下载文件
-            #   一起删掉，接着那些记录被判失联、连种子带媒体文件一起清（第 9 轮评审）。
-            #   /api/delete 有 _split_purge_hashes 专门挡这个，这里必须用同一套判断。
+            #   无论是否同时删 qB，只要 delete_files=True 就会删库内/做种仓文件，
+            #   必须阻止连带误删其他记录的数据。
             try:
                 _rows = ledger.list_resources(status="all", include_ignored=True).get("items") or []
             except Exception:      # noqa: BLE001
@@ -1439,12 +1438,29 @@ def resource_act(
                     vault_cleaned = True
                 except OSError:
                     pass
-            # 无 qB 种子且无 organized.json 记录的本地资源：安全删除其 save_path（禁止删除盘根/一级目录）
+            # 无 qB 种子且无 organized.json 记录的本地资源：安全删除其 save_path（禁止删除盘根/分类根目录）
             sp_local = str(plan.get("save_path") or "").strip()
             if sp_local and not h and not matched_keys and os.path.exists(sp_local):
                 norm_sp = sp_local.replace("\\", "/").rstrip("/")
                 segs = [s for s in norm_sp.split("/") if s]
-                if len(segs) >= 3:
+                _protected_names = {
+                    "data", "media", "downloads", "movies", "tv", "adult",
+                    "other", "brush", ".seed_vault", ".trash",
+                }
+                _struct_roots = set()
+                if organizer_mod is not None and hasattr(organizer_mod, "structural_roots"):
+                    try:
+                        _struct_roots = {
+                            str(r).replace("\\", "/").rstrip("/")
+                            for r in (organizer_mod.structural_roots() or [])
+                        }
+                    except Exception:
+                        _struct_roots = set()
+                if (
+                    len(segs) >= 4
+                    and segs[-1].lower() not in _protected_names
+                    and norm_sp not in _struct_roots
+                ):
                     try:
                         if os.path.isdir(sp_local):
                             _sh.rmtree(sp_local, ignore_errors=True)

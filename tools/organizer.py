@@ -9080,9 +9080,9 @@ def delete_entries(srcs, drop_files=True, guard=None):
                 failed.append({"src": src, "error": "非法条目路径，已拒绝删除"})
                 continue
             rec = _state["organized"].get(key) if key else None
-            # 删媒体库硬链接
+            # 删媒体库硬链接（drop_files=False 时仅摘入库记录，不碰盘上文件）
             removed_paths = []
-            if rec:
+            if rec and drop_files:
                 # ★ state=conflict 的文件不是我们的：目标路径上原本是**别的
                 #   条目**的文件，我们一个字节都没建。老版本的记录可能还残留
                 #   这类条目，照删就是删别人的片子（再连带触发对方的种子清理）。
@@ -9193,21 +9193,23 @@ def delete_entries(srcs, drop_files=True, guard=None):
                         break
                     folder = os.path.dirname(folder)
 
-            if rec:
+            if rec and drop_files:
                 _recycle_folder(os.path.dirname(rec.get("target") or ""))
             # 兄弟链接所在的目录（整理前的 other/<下载名>、adult/里番/<合集>/）
             # 同样回收，否则删完只剩 nfo/海报的空壳挂在库里
-            for d0 in {os.path.dirname(t) for t in (twins if rec else [])}:
-                _recycle_folder(d0)
-            # 清下载源残留（qB 已删的话这里是 no-op）
+            if rec and drop_files:
+                for d0 in {os.path.dirname(t) for t in twins}:
+                    _recycle_folder(d0)
+            # 清下载源残留（qB 已删的话这里是 no-op；drop_files=False 时保留磁盘文件）
             src_err = ""
-            try:
-                if key and os.path.isdir(key):
-                    shutil.rmtree(key)
-                elif key and os.path.isfile(key):
-                    os.remove(key)
-            except OSError as exc:
-                src_err = f"下载区残留没删掉（{exc}）"
+            if drop_files:
+                try:
+                    if key and os.path.isdir(key):
+                        shutil.rmtree(key)
+                    elif key and os.path.isfile(key):
+                        os.remove(key)
+                except OSError as exc:
+                    src_err = f"下载区残留没删掉（{exc}）"
             if key:
                 # ★ 摘记录之前先存档：记录是媒体库路径的唯一来源，摘了就再没人认得
                 #   那堆文件（还原 / 手动接回都靠这本账）。
@@ -9656,6 +9658,9 @@ def trash_batches():
             continue
         _remembered = False
         for name in sorted(os.listdir(root), reverse=True):
+            # vault_deleted 由 file_vault Mode A 独立管理（无 manifest.json），绝不纳入通用批次清理
+            if name == "vault_deleted":
+                continue
             bd = os.path.join(root, name)
             if not os.path.isdir(bd):
                 continue
@@ -9738,52 +9743,58 @@ def trash_restore(batch=None, root=None, names=None):
         print(f"[organizer] 同名批次有 {len(cands)} 个，只还原最新的那个（{newest['root']}）")
         cands = [newest]
     per_batch = {}                     # 批次目录 -> 已还原的原路径（用于修剪清单）
-    for b in cands:
-        hit_batch = True
-        _TRASH_BUSY.add(b["dir"])
-        _TRASH_TOUCH[b["dir"]] = time.time()
-        items = _trash_manifest_read(b["dir"])
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            # ★ 2026-11-19 测试：清单有两套字段名 —— `reclaim()` 写的是
-            #   `{dl, trashed, root}`，「找漏」的 `trash_paths()` 写的是
-            #   `{from, to, size}`。原来这里只认前者，于是**「找漏」删掉的文件
-            #   永远还原不了**（点了还原回「已还原 0 个文件」）。两套都认。
-            dl = str(it.get("dl") or it.get("from") or "")
-            trashed = str(it.get("trashed") or it.get("to") or "")
-            # ★ 2026-11-19 测试：原来只认完整原路径，而界面上写的是文件名；
-            #   传文件名进来会「还原 0 个」却回 ok:true，看起来像成功了。
-            #   现在四种写法都认：原路径 / 原文件名 / 回收站里的路径 / 回收站里的名字。
-            if names:
-                cand = {dl, os.path.basename(dl), trashed, os.path.basename(trashed)}
-                if not (cand & set(names)):
+    my_busy = []
+    try:
+        for b in cands:
+            hit_batch = True
+            with _TRASH_LOCK:
+                _TRASH_BUSY.add(b["dir"])
+                my_busy.append(b["dir"])
+                _TRASH_TOUCH[b["dir"]] = time.time()
+            items = _trash_manifest_read(b["dir"])
+            for it in items:
+                if not isinstance(it, dict):
                     continue
-            if not dl or not trashed:
-                continue
-            _own = str(it.get("src") or "")
-            if _own:
-                owners.add(_own)
-            if os.path.exists(dl):
-                skipped.append({"dl": dl, "why": "原位置已经有文件了"})
-                continue
-            if not os.path.exists(trashed):
-                skipped.append({"dl": dl, "why": "回收站里这一份已经不在了"})
-                continue
-            try:
-                with _TRASH_LOCK:       # 与 trash_sweep 互斥：不让 rmtree 抢走文件
-                    if not os.path.exists(trashed):
-                        skipped.append({"dl": dl, "why": "回收站里这一份已经不在了"})
+                # ★ 2026-11-19 测试：清单有两套字段名 —— `reclaim()` 写的是
+                #   `{dl, trashed, root}`，「找漏」的 `trash_paths()` 写的是
+                #   `{from, to, size}`。原来这里只认前者，于是**「找漏」删掉的文件
+                #   永远还原不了**（点了还原回「已还原 0 个文件」）。两套都认。
+                dl = str(it.get("dl") or it.get("from") or "")
+                trashed = str(it.get("trashed") or it.get("to") or "")
+                # ★ 2026-11-19 测试：原来只认完整原路径，而界面上写的是文件名；
+                #   传文件名进来会「还原 0 个」却回 ok:true，看起来像成功了。
+                #   现在四种写法都认：原路径 / 原文件名 / 回收站里的路径 / 回收站里的名字。
+                if names:
+                    cand = {dl, os.path.basename(dl), trashed, os.path.basename(trashed)}
+                    if not (cand & set(names)):
                         continue
-                    os.makedirs(os.path.dirname(dl), exist_ok=True)
-                    os.replace(trashed, dl)
-                done += 1
-                rows.append(dl)
-                per_batch.setdefault(b["dir"], []).append(dl)
-            except OSError as exc:
-                errs.append("%s: %s" % (dl, exc))
-    for _bd in list(_TRASH_BUSY):
-        _TRASH_BUSY.discard(_bd)
+                if not dl or not trashed:
+                    continue
+                _own = str(it.get("src") or "")
+                if _own:
+                    owners.add(_own)
+                if os.path.exists(dl):
+                    skipped.append({"dl": dl, "why": "原位置已经有文件了"})
+                    continue
+                if not os.path.exists(trashed):
+                    skipped.append({"dl": dl, "why": "回收站里这一份已经不在了"})
+                    continue
+                try:
+                    with _TRASH_LOCK:       # 与 trash_sweep 互斥：不让 rmtree 抢走文件
+                        if not os.path.exists(trashed):
+                            skipped.append({"dl": dl, "why": "回收站里这一份已经不在了"})
+                            continue
+                        os.makedirs(os.path.dirname(dl), exist_ok=True)
+                        os.replace(trashed, dl)
+                    done += 1
+                    rows.append(dl)
+                    per_batch.setdefault(b["dir"], []).append(dl)
+                except OSError as exc:
+                    errs.append("%s: %s" % (dl, exc))
+    finally:
+        with _TRASH_LOCK:
+            for _bd in my_busy:
+                _TRASH_BUSY.discard(_bd)
     # 已还原的行从清单里摘掉（整批还原完就删掉空批次），别让回收站列表虚高
     for _bd, _paths in per_batch.items():
         try:
@@ -9897,22 +9908,23 @@ def trash_sweep(force=False):
         #   _TRASH_BUSY —— 正在还原（rmtree 会把还原到一半的文件删掉）→ 任何情况都不许清；
         #   刚还原过（TRASH_TOUCH_SEC 冷却）—— 只是防抖，force=True（人点「清空过期批次」/
         #   维护脚本）必须能压过去，否则「刚点过还原的那批」会在 10 分钟内谁也清不掉。
-        if b["dir"] in _TRASH_BUSY:
-            print(f"[organizer] 这批正在被还原，这一轮先不清：{b['dir']}", flush=True)
-            continue
-        if not force and (now - _TRASH_TOUCH.get(b["dir"], 0.0)) < TRASH_TOUCH_SEC:
-            print(f"[organizer] 这批刚还原过（防抖窗口内），这一轮先不清：{b['dir']}",
-                  flush=True)
+        if b.get("batch") == "vault_deleted":
             continue
         try:
-            with _TRASH_LOCK:           # 与 trash_restore 互斥（见 _TRASH_LOCK 注释）
-                if not os.path.isdir(b["dir"]):
-                    continue
             # ★ 日志必须报「真的删掉了什么」：没有清单的批次（挪到一半被杀）
             #   b["files"]/b["bytes"] 是 0，可 rmtree 照样把盘上的文件抹掉 ——
             #   照清单报数等于在审计日志里写「什么都没删」。所以这里一律现数。
             disk_files, disk_bytes = 0, 0
-            with _TRASH_LOCK:
+            with _TRASH_LOCK:           # 与 trash_restore 互斥（见 _TRASH_LOCK 注释）
+                if b["dir"] in _TRASH_BUSY:
+                    print(f"[organizer] 这批正在被还原，这一轮先不清：{b['dir']}", flush=True)
+                    continue
+                if not force and (now - _TRASH_TOUCH.get(b["dir"], 0.0)) < TRASH_TOUCH_SEC:
+                    print(f"[organizer] 这批刚还原过（防抖窗口内），这一轮先不清：{b['dir']}",
+                          flush=True)
+                    continue
+                if not os.path.isdir(b["dir"]):
+                    continue
                 for dirpath, _dirnames, filenames in os.walk(b["dir"]):
                     for fn in filenames:
                         if fn in ("manifest.json", "manifest.jsonl"):
@@ -11589,7 +11601,7 @@ def relayout_by_source(src, subdir=""):
             base = old if os.path.exists(old) else ""
             if not base:
                 # f["from"] 可能是相对路径（合集包），也可能是裸 basename
-                fr = _norm_se(str(f.get("from") or ""))
+                fr = _norm_sep(str(f.get("from") or ""))
                 cand = os.path.join(key, *fr.split("/")) if (key and fr) else ""
                 if cand and os.path.exists(cand):
                     base = cand

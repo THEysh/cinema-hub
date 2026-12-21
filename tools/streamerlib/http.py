@@ -835,6 +835,29 @@ class H(BaseHTTPRequestHandler):
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, bufsize=0)
+            # 后台持续排空 stderr（上限 32KB），防止长流 ffmpeg 告警写满 64KB 管道缓冲导致永久死锁
+            _err_buf = []
+            _err_len = [0]
+
+            def _drain_stderr(pipe):
+                try:
+                    while True:
+                        chunk = pipe.read(4096)
+                        if not chunk:
+                            break
+                        if _err_len[0] < 32768:
+                            _err_buf.append(chunk)
+                            _err_len[0] += len(chunk)
+                except Exception:                          # noqa: BLE001
+                    pass
+                finally:
+                    try:
+                        pipe.close()
+                    except Exception:                      # noqa: BLE001
+                        pass
+
+            _err_t = threading.Thread(target=_drain_stderr, args=(p.stderr,), daemon=True)
+            _err_t.start()
             try:
                 # ★ 先等第一块数据再发响应头。以前是先 200 再读，ffmpeg 起不来时
                 #   浏览器收到的是「200 OK + 0 字节」，页面只会说「播放失败」，
@@ -859,9 +882,11 @@ class H(BaseHTTPRequestHandler):
                     try:
                         if p.poll() is None:
                             p.kill()
-                        err = p.stderr.read() or b""
+                        p.wait(timeout=3)
+                        _err_t.join(timeout=1.0)
+                        err = b"".join(_err_buf)
                     except Exception:                          # noqa: BLE001
-                        err = b""
+                        err = b"".join(_err_buf)
                     low = err.decode("utf-8", "replace").lower()
                     try:
                         prog = float((files[idx] or {}).get("progress") or 0) * 100
@@ -912,6 +937,12 @@ class H(BaseHTTPRequestHandler):
                     p.wait(timeout=5)
                 except Exception:                          # noqa: BLE001
                     pass
+                for _pipe in (p.stdout, p.stderr):
+                    try:
+                        if _pipe:
+                            _pipe.close()
+                    except Exception:                      # noqa: BLE001
+                        pass
         finally:
             with B_LOCK:
                 B_LIVE["n"] = max(0, B_LIVE["n"] - 1)
@@ -1080,7 +1111,9 @@ class H(BaseHTTPRequestHandler):
             #   （HLS 规范里 503 是可重试，404 是永久失败）。
             rec = hls_pos_get(h, idx) or {}
             pos = max(0.0, float(rec.get("pos") or 0.0) - 2.0)
-            hls_start(h, idx, pos, bool(rec.get("tc")), orig=rec.get("orig"))
+            restarted = hls_start(h, idx, pos, bool(rec.get("tc")), orig=rec.get("orig"))
+            if not restarted:
+                return self._send(503, "同时转码的流已达上限，请关闭其他播放后重试", extra={"Retry-After": "5"})
             return self._send(
                 503, "这条播放空闲太久，正在从 %.0f 分 %.0f 秒接着转…"
                      % (pos // 60, pos % 60), extra={"Retry-After": "3"})

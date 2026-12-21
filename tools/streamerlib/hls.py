@@ -557,13 +557,17 @@ def seg_verdict(playlist, name):
 
 
 def _hls_sess(h, idx):
-    """当前这一集活着的会话（dict），没有则 None。"""
+    """当前这一集最新活着的会话（dict），没有则 None（拖动进度条新开会话时优先命中最新会话）。"""
     pre = _hls_pref(h, idx)
     with HLS_LOCK:
+        best = None
         for k, s in HLS_SESS.items():
             if k.startswith(pre):
-                s["at"] = time.time()
-                return s
+                if best is None or float(s.get("at") or 0.0) >= float(best.get("at") or 0.0):
+                    best = s
+        if best is not None:
+            best["at"] = time.time()
+            return best
     return None
 
 
@@ -590,7 +594,7 @@ def new_sid():
 
 
 def sid_create(h, idx, mode="hls", start=0.0, tc=False, client="", ua="",
-               aai=None, quality=0):
+               aai=None, quality=None):
     """开一条会话。同一个 (h, idx, mode) 复用同一条 —— 刷新页面不该多出一条。
 
     `aai` / `quality` 记在会话上：换音轨、换清晰度是在**同一条会话**里换轨重起，
@@ -605,8 +609,8 @@ def sid_create(h, idx, mode="hls", start=0.0, tc=False, client="", ua="",
                 s["client"] = client or s["client"]
                 if aai is not None:
                     s["aai"] = int(aai)          # 换轨就更新会话，不换 sid
-                if quality:
-                    s["q"] = int(quality)
+                if quality is not None:
+                    s["q"] = int(quality)        # 支持从 720p 切回原画(0)
                 return dict(s)
         # 先清过期的，再防上限
         for k in [k for k, v in SIDS.items() if now - v["touched"] > SID_TTL]:
