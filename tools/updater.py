@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_VERSION = "2.5.2"
+DEFAULT_VERSION = "2.5.3"
 GITHUB_REPO = (os.environ.get("FINDER_GITHUB_REPO") or "THEysh/cinema-hub").strip()
 IMAGE_REPO = (os.environ.get("FINDER_IMAGE") or f"ghcr.io/{GITHUB_REPO.lower()}").strip()
 GHCR_MIRRORS: Tuple[str, ...] = tuple(

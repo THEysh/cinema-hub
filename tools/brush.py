@@ -47,12 +47,18 @@ import socket
 import ssl
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import organizer            # 只读用：DISKS / STATE_DIR
 
 BRUSH_DIRNAME = "brush"
 STATE_FILE = os.path.join(organizer.STATE_DIR, "brush.json")
+
+# 馒头站方时间统一按东八区（UTC+8）解析，避免容器未配 TZ 时产生 8 小时偏差
+_CN_TZ = timezone(timedelta(hours=8))
+# 免费期提前止损缓冲（秒）：距免费结束不足 5 分钟仍未下完即立刻暂停止血 + 汇报结算 + 删除，
+# 避开 60s 轮询滞后、时钟偏差与 Tracker 汇报窗口，确保刷流期间 0 计费下载量
+FREE_STOP_BUFFER_SEC = 300.0
 
 # 默认策略。改值走前端 POST /api/brush/config，落 brush.json，重启不丢。
 DEFAULTS = {
@@ -171,16 +177,18 @@ _qb = None           # QB 客户端（需要 .call / .add_brush_file / .delete_h
 _search = None       # (mode, page, size) -> rows
 _torrent = None      # (tid) -> {raw, info_hash, name}
 _throttle = None     # () -> (剩余秒数, 连续命中档位)；馒头限速状态
+_detail = None       # (tid) -> torrent detail dict（手动加种不在候选池时实查免费状态与截止时间）
 
 
-def configure(qb, search, torrent, throttle=None):
+def configure(qb, search, torrent, throttle=None, detail=None):
     """注入外部依赖。server.py 在 main() 里调一次。
 
     `throttle` 让刷流页能把「馒头在限流」和「真的出错」分开显示 ——
     限流是等一会儿就好的事，不该吓成红字错误。
+    `detail` 用于手动加种不在候选池缓存时，实查馒头详情获取真实免费状态与截止时间。
     """
-    global _qb, _search, _torrent, _throttle
-    _qb, _search, _torrent, _throttle = qb, search, torrent, throttle
+    global _qb, _search, _torrent, _throttle, _detail
+    _qb, _search, _torrent, _throttle, _detail = qb, search, torrent, throttle, detail
 
 
 # ---------------------------------------------------------------- 持久化
@@ -468,14 +476,101 @@ def _pick_disk(size):
 
 
 # ---------------------------------------------------------------- 候选与打分
+def _now_cn():
+    """当前东八区（UTC+8）时间，彻底隔离宿主机/容器 TZ 差异。"""
+    return datetime.now(_CN_TZ)
+
+
 def _parse_dt(s):
+    """把馒头时间字符串（东八区）解析为带 UTC+8 时区的 datetime。"""
     s = (s or "").replace("/", "-").strip()
+    if not s:
+        return None
+    # 兼容 ISO 8601 带 Z 或 +08:00 后缀
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        if "T" in iso or "+" in iso[10:]:
+            dt = datetime.fromisoformat(iso)
+            return dt.astimezone(_CN_TZ) if dt.tzinfo else dt.replace(tzinfo=_CN_TZ)
+    except ValueError:
+        pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
-            return datetime.strptime(s, fmt)
+            return datetime.strptime(s, fmt).replace(tzinfo=_CN_TZ)
         except ValueError:
             continue
     return None
+
+
+def _extract_free_info(row, now_ts=None):
+    """统一提取馒头种子的真实免费状态与精确截止时间戳（Unix 秒）。
+
+    同时检查三个官方免费来源，避免漏读魔力商城单种免费（mallSingleFree）或
+    促销规则（promotionRule）的截止时间导致 free_end=None 永不刹停：
+      1. status.discount / status.discountEndTime
+      2. status.promotionRule.discount / endDate / endTime
+      3. status.mallSingleFree（status == ONGOING / endDate）
+    """
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    st = (row.get("status") if isinstance(row, dict) else None) or {}
+    if not isinstance(st, dict):
+        st = {}
+    promo = st.get("promotionRule") if isinstance(st.get("promotionRule"), dict) else {}
+    msf = st.get("mallSingleFree") if isinstance(st.get("mallSingleFree"), dict) else {}
+
+    base_disc = str(st.get("discount") or "").strip().upper()
+    promo_disc = str(promo.get("discount") or "").strip().upper()
+    discount = promo_disc or base_disc
+
+    end_candidates = []
+    has_permanent_free = False
+
+    def _collect(disc_str, raw_end):
+        nonlocal has_permanent_free
+        if "FREE" not in disc_str:
+            return False
+        dt = _parse_dt(raw_end)
+        if dt is not None:
+            ts = dt.timestamp()
+            if ts > now_ts:
+                end_candidates.append(ts)
+                return True
+            return False
+        # 明确无截止时间（全站永久/官方永久免费）
+        has_permanent_free = True
+        return True
+
+    free_hit = False
+    if _collect(base_disc, st.get("discountEndTime")):
+        free_hit = True
+    if promo_disc and _collect(promo_disc, promo.get("endDate") or promo.get("endTime")):
+        free_hit = True
+
+    if str(msf.get("status") or "").strip().upper() == "ONGOING":
+        msf_dt = _parse_dt(msf.get("endDate") or msf.get("endTime"))
+        if msf_dt is not None:
+            msf_ts = msf_dt.timestamp()
+            if msf_ts > now_ts:
+                end_candidates.append(msf_ts)
+                free_hit = True
+                if "FREE" not in discount:
+                    discount = "FREE"
+        else:
+            # 魔力商城标注 ONGOING 但无有效时间：保守给 1 小时兜底，绝不当永久免费
+            end_candidates.append(now_ts + 3600.0)
+            free_hit = True
+            if "FREE" not in discount:
+                discount = "FREE"
+
+    if not free_hit:
+        return {"is_free": False, "discount": discount or "NORMAL", "free_end": None}
+    if has_permanent_free and not end_candidates:
+        return {"is_free": True, "discount": discount or "FREE", "free_end": None}
+    return {
+        "is_free": True,
+        "discount": discount or "FREE",
+        "free_end": max(end_candidates) if end_candidates else None,
+    }
 
 
 def _est_speed_mbps():
@@ -628,23 +723,29 @@ def _score(row, now):
         return None
     if leechers < int(_cfg["min_leech"]):
         return None
+    now_cn = now.astimezone(_CN_TZ) if getattr(now, "tzinfo", None) else now.replace(tzinfo=_CN_TZ)
+    now_ts = now_cn.timestamp()
     created = _parse_dt(row.get("createdDate") or st.get("createdDate"))
     if not created:
         return None
-    age_h = (now - created).total_seconds() / 3600.0
+    age_h = (now_cn - created).total_seconds() / 3600.0
     if age_h < 0 or age_h > float(_cfg["max_age_h"]):
         return None
-    end = _parse_dt(st.get("discountEndTime"))
+    fi = _extract_free_info(row, now_ts=now_ts)
+    if not fi["is_free"]:
+        return None
+    free_end_ts = fi["free_end"]
     # 没有结束时间 = 全站活动/永久免费，按「很久」算（不会因此被排除）
-    left_h = (end - now).total_seconds() / 3600.0 if end else 999.0
+    left_h = (free_end_ts - now_ts) / 3600.0 if free_end_ts is not None else 999.0
     if left_h < float(_cfg["min_free_left_h"]):
         return None
-    # 免费期内下得完吗？留 1.6 倍余量（速度会抖，免费结束那一刻还在下就全额计流量）
+    # 免费期内下得完吗？扣除 5 分钟提前止损缓冲再留 1.6 倍余量（速度会抖，免费结束前必须下完）
     speed = _est_speed_mbps()
     est_h = size_gb * 1024.0 / max(0.2, speed) / 3600.0
-    if left_h < 900 and est_h * 1.6 > left_h:
+    usable_left_h = max(0.0, left_h - FREE_STOP_BUFFER_SEC / 3600.0)
+    if left_h < 900 and est_h * 1.6 > usable_left_h:
         return None
-    discount = str(st.get("discount") or "FREE")
+    discount = fi["discount"]
     fresh = math.exp(-max(0.0, age_h) / 12.0)
     supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
     if 15 <= size_gb <= 80:
@@ -676,6 +777,7 @@ def _score(row, now):
         "leechers": leechers,
         "age_h": round(age_h, 1),
         "free_left_h": round(left_h, 1) if left_h < 900 else None,
+        "free_end": free_end_ts,
         "discount": discount,
         "mode": row.get("_mode") or "normal",
         "score": round(fresh * supply * vf * multi * crowd, 2),
@@ -705,13 +807,18 @@ def _score_relaxed(row, now):
     leechers = int(st.get("leechers") or 0)
     if seeders <= 0:
         return None
+    now_cn = now.astimezone(_CN_TZ) if getattr(now, "tzinfo", None) else now.replace(tzinfo=_CN_TZ)
+    now_ts = now_cn.timestamp()
     created = _parse_dt(row.get("createdDate") or st.get("createdDate"))
-    age_h = max(0.0, (now - created).total_seconds() / 3600.0) if created else 0.0
-    end = _parse_dt(st.get("discountEndTime"))
-    left_h = (end - now).total_seconds() / 3600.0 if end else 999.0
+    age_h = max(0.0, (now_cn - created).total_seconds() / 3600.0) if created else 0.0
+    fi = _extract_free_info(row, now_ts=now_ts)
+    if not fi["is_free"]:
+        return None
+    free_end_ts = fi["free_end"]
+    left_h = (free_end_ts - now_ts) / 3600.0 if free_end_ts is not None else 999.0
     if left_h < 0.5:
         return None
-    discount = str(st.get("discount") or "FREE")
+    discount = fi["discount"]
     fresh = math.exp(-age_h / 24.0)
     supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
     multi = 1.5 if "2X" in discount else 1.0
@@ -725,6 +832,7 @@ def _score_relaxed(row, now):
         "leechers": leechers,
         "age_h": round(age_h, 1),
         "free_left_h": round(left_h, 1) if left_h < 900 else None,
+        "free_end": free_end_ts,
         "discount": discount,
         "mode": row.get("_mode") or "normal",
         "score": round(fresh * supply * multi, 2),
@@ -967,7 +1075,7 @@ def candidates(force=False, include_all=False):
                 r = dict(r)
                 r["_mode"] = mode
                 rows.append(r)
-    ts = datetime.now()
+    ts = _now_cn()
     seen_strict, strict_out = set(), []
     seen_all, all_out = set(), []
     for r in rows:
@@ -1033,9 +1141,44 @@ def add(tid, by="manual", disk=None, subdir=""):
             meta = c
             break
     if not meta:
-        # 不在候选池里（手动指定/刚发布）→ 现查一次详情，拿不到就按保守值算
+        # 不在候选池里（手动指定/刚发布）→ 现查一次馒头详情，核实免费状态与精确截止时间，
+        # 绝不盲目放行非免费种或漏记 free_end 导致刷流偷跑计费下载量
         meta = {"tid": tid, "name": tid, "size": 0, "size_gb": 0,
-                "free_left_h": None, "mode": "normal", "score": 0}
+                "free_left_h": None, "free_end": None, "mode": "normal", "score": 0}
+        if _detail:
+            try:
+                det = _detail(tid)
+            except Exception as exc:      # noqa: BLE001
+                det = None
+                _log(f"手动加种详情校验失败（tid={tid}）：{type(exc).__name__}: {exc}")
+            if isinstance(det, dict):
+                fi = _extract_free_info(det)
+                if not fi["is_free"]:
+                    return False, "该种子当前不是免费种，已拦截（防止刷流计入下载量；如需下载请走正常搜片）"
+                if fi["free_end"] is not None and fi["free_end"] - time.time() <= FREE_STOP_BUFFER_SEC:
+                    return False, "该种子免费期已不足 5 分钟，已拦截（防止刷流计入下载量）"
+                try:
+                    det_size = int(det.get("size") or 0)
+                except (TypeError, ValueError):
+                    det_size = 0
+                meta.update({
+                    "name": str(det.get("name") or tid).strip() or tid,
+                    "size": det_size,
+                    "size_gb": round(det_size / 1024.0 ** 3, 1) if det_size else 0,
+                    "free_end": fi["free_end"],
+                    "discount": fi["discount"],
+                })
+    # 无论来自候选池缓存还是详情实查，加种前再核一遍精确免费截止时间
+    end = None
+    if meta.get("free_end") is not None:
+        try:
+            end = float(meta["free_end"])
+        except (TypeError, ValueError):
+            end = None
+    elif meta.get("free_left_h"):
+        end = time.time() + float(meta["free_left_h"]) * 3600
+    if end is not None and end - time.time() <= FREE_STOP_BUFFER_SEC:
+        return False, "该种子免费期已不足 5 分钟，已拦截（防止刷流计入下载量）"
     size = int(meta.get("size") or 0)
     # 体积未知时先按 40GB 估：真实值等 qB 报回来再修正（clean() 每轮同步）
     ds, target_dir, err = _choose_target(size or 40 * 1024 ** 3, disk)
@@ -1072,9 +1215,6 @@ def add(tid, by="manual", disk=None, subdir=""):
         return False, f"qB 加种失败：{type(exc).__name__}: {exc}"
     if not ok:
         return False, "qB 拒绝了这个种子"
-    end = None
-    if meta.get("free_left_h"):
-        end = time.time() + float(meta["free_left_h"]) * 3600
     with _lock:
         _state["items"][info_hash] = {
             "tid": tid, "name": t.get("name") or meta["name"],
@@ -2167,8 +2307,8 @@ def _apply_engine_switch(alive=None):
                 continue
             it = _state["items"].get(h) or {}
             fe = it.get("free_end")
-            if prog < 0.999 and fe and now > float(fe):
-                # 免费期在暂停期间过掉了：恢复下载就是全额计费。保持暂停，
+            if prog < 0.999 and fe and now >= float(fe) - FREE_STOP_BUFFER_SEC:
+                # 免费期已过或不足 5 分钟：恢复下载就是全额计费。保持暂停，
                 # 让用户自己决定（页面上标「免费已过」，可删可去 qB 手动放开）。
                 held.append(h)
                 continue
@@ -2423,6 +2563,46 @@ def _reannounce_tick(alive, now=None):
     return fired
 
 
+def _stop_free_expired(h, it, reason, drop_item=True):
+    """免费期不足 5 分钟仍未下完时的三段式防计费止损：
+      1. 立即 pause 止血（哪怕后续删种因 qB 瞬时超时失败，也不会多下 1 字节）；
+      2. 趁仍在 5 分钟免费缓冲期内，尽力触发一次 reannounce 把已下流量结清给 Tracker；
+      3. drop_item=True 时执行删种删文件；若删种失败或冻结模式仅暂停，则标记 hold='free_over'。
+    """
+    global _hold_tag_ok
+    if _qb:
+        try:
+            _qb.pause(h)
+        except Exception:      # noqa: BLE001
+            pass
+        try:
+            _qb.call("/api/v2/torrents/reannounce", {"hashes": h})
+        except Exception:      # noqa: BLE001
+            pass
+    if drop_item:
+        if _drop(h, reason):
+            return 1
+        # 删种瞬时失败时已处于 paused 止血态，打标防止被误恢复，下一轮继续删
+        if _hold_tag_ok is None:
+            _hold_tag_ok = _qb_add_tags(h, HOLD_TAG)
+        elif _hold_tag_ok:
+            _qb_add_tags(h, HOLD_TAG)
+        if isinstance(it, dict) and it.get("hold") != "free_over":
+            it["hold"] = "free_over"
+            _save()
+        _log(f"免费止损已先暂停止血（删种将在下轮重试）：{str((it or {}).get('name') or h)[:40]}")
+        return 1
+    if _hold_tag_ok is None:
+        _hold_tag_ok = _qb_add_tags(h, HOLD_TAG)
+    elif _hold_tag_ok:
+        _qb_add_tags(h, HOLD_TAG)
+    if isinstance(it, dict) and it.get("hold") != "free_over":
+        it["hold"] = "free_over"
+        _save()
+    _log(f"免费止损强制暂停（{reason}）：{str((it or {}).get('name') or h)[:40]}")
+    return 1
+
+
 def clean():
     """一轮清理。返回动作条数。
 
@@ -2478,9 +2658,6 @@ def clean():
             it["dl_peak"] = max(float(it.get("dl_peak") or 0), cur)
         except (TypeError, ValueError):
             pass
-        if frozen:
-            # 停机：展示数据照更新（体积/速度），删除规则一条都不跑
-            continue
         progress = float(info.get("progress") or 0)
         seeding = float(info.get("seeding_time") or 0)
         free_end = it.get("free_end")
@@ -2489,13 +2666,22 @@ def clean():
         #   转正成功时会摘掉 brush 标签并移出记录，之后这里根本不认识它。
         if h in _keeps:
             continue
+        if frozen:
+            # 停机/代理冻结期间不删文件；但若未保留且距免费结束不足 5 分钟仍在下载，
+            # 必须立即强制 pause 止血，杜绝任何情况下偷跑计费下载量！
+            st_cur = str(info.get("state") or "")
+            if (progress < 0.999 and free_end and now >= float(free_end) - FREE_STOP_BUFFER_SEC
+                    and st_cur not in _PAUSED_STATES):
+                acted += _stop_free_expired(h, it, "免费期不足5分钟（冻结保护强停）", drop_item=False)
+            continue
         if progress >= 0.999 and archive_mode:
             # ★ 刷流并入库模式：下载完成后立即自动按分区同盘转正入库，绝不按保种到期/低产换血删除
             acted += _auto_archive_item(h, it, info)
             continue
-        if progress < 0.999 and free_end and now > free_end:
-            # 免费期结束还没下完 → 之后的流量全额计下载，立刻停手
-            acted += _drop(h, "免费已结束仍未下完")
+        if progress < 0.999 and free_end and now >= float(free_end) - FREE_STOP_BUFFER_SEC:
+            # 距免费结束不足 5 分钟仍未下完（循环模式 & 刷流并入库模式通用）→
+            # 先立刻 pause 止血 + 趁仍在免费期触发一次 reannounce 结清流量 → 再删除种子和文件
+            acted += _stop_free_expired(h, it, "免费期不足5分钟仍未下完（防计费止损）", drop_item=True)
             continue
         if progress >= 0.999 and seeding >= keep_sec:
             # 高产保护：满 keep_hours 时如果仍在高速飙上传（>= 200 KB/s），自动延期继续赚上传

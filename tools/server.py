@@ -2412,6 +2412,15 @@ def torrent_meta(raw):
 # ---------------------------------------------------------------- 刷流支撑
 # brush.py 只认「原始行」，字段解析/打分都在它那儿做，这里负责两件事：
 # 把「最新免费种」拿回来、把账号总账拿回来。
+def mteam_torrent_detail(tid, timeout=10):
+    """查询单颗馒头种子详情（含 status.discount / discountEndTime / mallSingleFree / promotionRule）。"""
+    tid_s = str(tid or "").strip()
+    if not tid_s.isdigit() or not MTEAM_API_KEY:
+        return None
+    data = _mteam_call("/api/torrent/detail", {"id": tid_s}, timeout=timeout, tries=2, budget=20)
+    return data if isinstance(data, dict) else None
+
+
 def mteam_brush_search(mode="normal", page=1, size=100):
     """按发布时间倒序取一页免费种。mode=normal/adult 两个分区各算一页。
 
@@ -16373,7 +16382,7 @@ def main():
     # ★ 默认 enabled=False：第一次部署不该自己往磁盘里拉种子，必须在页面上手动开。
     if MTEAM_API_KEY:
         brush.configure(QB_CLIENT, mteam_brush_search, mteam_torrent,
-                        mteam_throttle_state)
+                        mteam_throttle_state, detail=mteam_torrent_detail)
         if brush.start():
             _dirs = "、".join(brush.disk_brush_root(d) for d in organizer.DISKS)
             print(f"[find-helper] 馒头刷流引擎已启动：落点 {_dirs}"
