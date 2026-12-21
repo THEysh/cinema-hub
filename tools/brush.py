@@ -72,6 +72,10 @@ DEFAULTS = {
     #   "balanced" = 均衡双修（上传 + 时魔，保留高时魔冷门种，淘汰双低种）
     #   "bonus"    = 专刷时魔（专捞冷门免费老种，0 上传也长期保种，满盘仅淘汰单 GB 时魔最低种）
     "recycle_goal": "balanced",
+    # ★ 刷时魔满盘后策略（v2.7.2）：
+    #   "optimize" = 满盘自动优化（仅当新种单 GB 时魔 >= 淘汰种 1.5 倍时才低换高，只升不降）
+    #   "stop"     = 满盘停手养老（填满配额后彻底停拉新，一颗不删）
+    "bonus_full_action": "optimize",
     "bonus_max_seeders": 15,   # 刷时魔目标：最大做种人数上限（冷门少人做种才高时魔）
     "bonus_min_age_days": 7,   # 刷时魔目标：最小存活天数（老种时魔系数更高）
     "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
@@ -748,6 +752,15 @@ def _calc_bonus_metrics(size_gb, age_days, seeders):
     bonus_a = age_factor * sg * seeder_factor
     bonus_per_gb = bonus_a / max(0.5, sg)
     return round(bonus_a, 2), round(bonus_per_gb, 3)
+
+
+def _est_hourly_bonus(total_a):
+    """按 M-Team / NexusPHP 官方曲线将全机总 A 值换算为预计每小时魔力值。"""
+    a = max(0.0, float(total_a or 0.0))
+    if a <= 0:
+        return 0.0
+    # 经典 NexusPHP 公式 B = B0 * (2/pi) * arctan(A / L)，M-Team 常见口径 B0≈120, L≈300
+    return round(120.0 * (2.0 / math.pi) * math.atan(a / 300.0), 1)
 
 
 def _item_bonus_metrics(it, info, now):
@@ -1622,6 +1635,9 @@ def _qb_allstats(max_age=4.0):
     seeding = seeding_brush = 0
     downloading = downloading_brush = 0
     paused = 0
+    all_bonus_a = 0.0
+    all_cold_seeding = 0
+    b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
     for t in torrents.values():
         try:
             up = int(t.get("upspeed") or 0)
@@ -1639,6 +1655,18 @@ def _qb_allstats(max_age=4.0):
             seeding += 1
             if is_brush:
                 seeding_brush += 1
+            try:
+                sz_gb = max(0.1, float(t.get("size") or 0) / (1024.0 ** 3))
+                sd_s = float(t.get("seeding_time") or 0)
+                add_on = float(t.get("added_on") or 0)
+                age_d = max(sd_s / 86400.0, (now - add_on) / 86400.0 if add_on > 0 else 0.0)
+                ns = max(1, int(t.get("num_complete") or t.get("num_seeds") or 1))
+                ba, _ = _calc_bonus_metrics(sz_gb, age_d, ns)
+                all_bonus_a += ba
+                if ns <= b_max_s:
+                    all_cold_seeding += 1
+            except (TypeError, ValueError):
+                pass
         elif state in _DOWNLOADING_STATES:
             downloading += 1
             if is_brush:
@@ -1658,11 +1686,16 @@ def _qb_allstats(max_age=4.0):
     # 刷流部分按逐种算，剩下归「其他」（用户自己下的影视做种），钳到 0
     brush_up = min(brush_up, up_speed)
     brush_dl = min(brush_dl, dl_speed)
+    all_hourly = _est_hourly_bonus(all_bonus_a)
     out = {
         "ok": True,
         "alltime_ul": int(ss.get("alltime_ul") or 0),
         "alltime_dl": int(ss.get("alltime_dl") or 0),
         "session_ul": int(ss.get("up_info_data") or 0),
+        "bonus_a": round(all_bonus_a, 1),
+        "bonus_per_h": all_hourly,
+        "bonus_per_day": int(round(all_hourly * 24.0)),
+        "cold_seeding": all_cold_seeding,
         "session_dl": int(ss.get("dl_info_data") or 0),
         "seeding": seeding,
         "seeding_brush": seeding_brush,
@@ -2888,6 +2921,9 @@ def clean():
         # 停机或「刷流并入库」模式下绝不执行配额淘汰删除，保护已完成资源不被删
         return acted
     goal = _recycle_goal()
+    if goal == "bonus" and str(_cfg.get("bonus_full_action") or "optimize").strip().lower() == "stop":
+        # 刷时魔「满盘停手养老」模式：绝不按配额删除已完成种子
+        return acted
     # 配额：某块盘超了就淘汰已完成种（bonus 模式优先淘汰单 GB 时魔最低种；upload/balanced 优先淘汰低上传且低时魔老种）
     for ds in _disk_state():
         over = ds["used"] - ds["quota"]
@@ -3103,13 +3139,18 @@ def _downloading_count():
     return cnt
 
 
-def _preempt_for_candidate(need_bytes):
-    """配额不足时，为高分新热种执行「抢占式换血」：
-    仅淘汰已完成且低速（< 100 KB/s、至少已做种 30 分钟、非保留）的老种，
-    绝不动正在下载或高速上传（>= 100 KB/s）的种；且先算总可腾空间够用才动手。
+def _preempt_for_candidate(need_bytes, cand_bpg=0.0):
+    """配额不足时，为高分新种执行「抢占式换血」：
+    - 刷上传模式：仅淘汰已完成且低速（< 100 KB/s、至少已做种 30 分钟、非保留）的老种；
+    - 刷时魔模式：
+      · bonus_full_action == 'stop'：满盘停手养老，绝不淘汰；
+      · bonus_full_action == 'optimize'：只升不降，仅淘汰单 GB 时魔明显低于新种（cand_bpg >= bpg * 1.5）的贬值种；
     「刷流并入库」模式下绝不淘汰已完成种子。
     """
     if _is_archive_mode() or not _qb or need_bytes <= 0:
+        return False
+    goal = _recycle_goal()
+    if goal == "bonus" and str(_cfg.get("bonus_full_action") or "optimize").strip().lower() == "stop":
         return False
     alive, ok = _qb_brush_map()
     if not ok:
@@ -3145,8 +3186,10 @@ def _preempt_for_candidate(need_bytes):
             sz = int(info.get("size") or it.get("size") or 0)
             if sz > 0:
                 _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, time.time())
-                goal = _recycle_goal()
                 if goal == "bonus":
+                    # 只升不降：新种单 GB 时魔必须达到现有种 1.5 倍以上才允许置换
+                    if cand_bpg > 0 and cand_bpg < _bpg * 1.5:
+                        continue
                     evictable.append((_bpg, -seeding, sz, h))
                 elif goal == "balanced":
                     evictable.append((up + _bpg * 200 * 1024, -seeding, sz, h))
@@ -3223,8 +3266,9 @@ def _auto_fill():
                                      float(cands[0].get("score") or 0)))
             break          # 已按得分倒序，后面只会更低
         if _pick_disk(int(c["size"])) is None:
-            # 配额放不下时尝试「抢占式换血」：仅淘汰低速老种给高分新种腾空间，不动高产种
-            if not (_preempt_for_candidate(int(c["size"])) and _pick_disk(int(c["size"])) is not None):
+            # 配额放不下时尝试「抢占式换血」：刷上传淘汰低速老种；刷时魔按满盘策略（只升不降优化 / 停手养老）
+            cand_bpg = float(c.get("bonus_per_gb") or 0.0)
+            if not (_preempt_for_candidate(int(c["size"]), cand_bpg=cand_bpg) and _pick_disk(int(c["size"])) is not None):
                 room = _room_bytes()
                 smallest = min(int(x["size"]) for x in cands if x.get("size")) if cands else 0
                 if _is_archive_mode():
@@ -4289,6 +4333,10 @@ def set_config(patch):
                 v = str(v or "balanced").strip().lower()
                 if v not in ("upload", "balanced", "bonus"):
                     continue
+            if k == "bonus_full_action":
+                v = str(v or "optimize").strip().lower()
+                if v not in ("optimize", "stop"):
+                    continue
             if k == "bonus_max_seeders":
                 v = max(1, min(100, int(v)))
             if k == "bonus_min_age_days":
@@ -4474,11 +4522,29 @@ def status():
     net_info = _net_view(qb_conn=(qb_ov or {}).get("conn_status") or "")
     seeding_items = [x for x in items if float(x.get("progress") or 0) >= 99.9]
     b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
+    brush_a = round(sum(float(x.get("bonus_a") or 0) for x in seeding_items), 1)
+    # 优先使用全机 qB 做种总时魔（包含媒体库长期保种 + 刷流保种），qB 不可达时回退刷流区估算
+    if qb_ov and qb_ov.get("ok"):
+        total_a = float(qb_ov.get("bonus_a") or 0.0)
+        hourly_b = float(qb_ov.get("bonus_per_h") or 0.0)
+        daily_b = int(qb_ov.get("bonus_per_day") or 0)
+        seeding_cnt = int(qb_ov.get("seeding") or len(seeding_items))
+        cold_cnt = int(qb_ov.get("cold_seeding") or 0)
+    else:
+        total_a = brush_a
+        hourly_b = _est_hourly_bonus(total_a)
+        daily_b = int(round(hourly_b * 24.0))
+        seeding_cnt = len(seeding_items)
+        cold_cnt = sum(1 for x in seeding_items if int(x.get("seeders") or 0) <= b_max_s)
     bonus_summary = {
         "goal": _recycle_goal(),
-        "total_a": round(sum(float(x.get("bonus_a") or 0) for x in seeding_items), 1),
-        "seeding_count": len(seeding_items),
-        "cold_count": sum(1 for x in seeding_items if int(x.get("seeders") or 0) <= b_max_s),
+        "full_action": str(_cfg.get("bonus_full_action") or "optimize"),
+        "total_a": round(total_a, 1),
+        "brush_a": brush_a,
+        "hourly": hourly_b,
+        "daily": daily_b,
+        "seeding_count": seeding_cnt,
+        "cold_count": cold_cnt,
     }
     return {
         "enabled": bool(_cfg["enabled"]),

@@ -825,7 +825,11 @@ export interface BrushStatusResp {
   net?: BrushNetCheck
   bonus_summary?: {
     goal?: 'upload' | 'balanced' | 'bonus' | string
+    full_action?: 'optimize' | 'stop' | string
     total_a?: number
+    brush_a?: number
+    hourly?: number
+    daily?: number
     seeding_count?: number
     cold_count?: number
   }
@@ -881,6 +885,7 @@ export interface BrushStatusResp {
     enabled?: boolean
     brush_mode?: 'recycle' | 'archive' | string
     recycle_goal?: 'upload' | 'balanced' | 'bonus' | string
+    bonus_full_action?: 'optimize' | 'stop' | string
     bonus_max_seeders?: number
     bonus_min_age_days?: number
     modes?: string[]
