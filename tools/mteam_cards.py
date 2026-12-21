@@ -473,6 +473,130 @@ def get_my_orders(page: int = 1, size: int = 50, force: bool = False) -> Dict[st
     return out
 
 
+# ---------------------------------------------------------------- 智能定价（同稀有度近 5 笔均价 / 本卡最近成交最低价）
+
+_DEFAULT_RARITIES: Tuple[str, ...] = ("N", "R", "SR", "SSR", "UR")
+
+
+def get_rarity_recent_avg(
+    rarities: Optional[List[str]] = None,
+    limit: int = 5,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """查询各稀有度在市场中最近 N 笔（默认 5 笔）真实成交的平均价格。"""
+    limit = max(1, min(20, int(limit or 5)))
+    want = [str(r or "").strip().upper() for r in (rarities or list(_DEFAULT_RARITIES)) if str(r or "").strip()]
+    if not want:
+        want = list(_DEFAULT_RARITIES)
+    ck = f"ravg:{','.join(want)}:{limit}"
+    if not force:
+        hit = _cache_get(ck, 30.0)
+        if hit is not None:
+            return hit
+
+    out_map: Dict[str, Any] = {}
+    for rar in want:
+        try:
+            resp = _post_card_api("/pt-card/market/tradeHistory", {
+                "rarity": rar,
+                "pageNumber": 1,
+                "pageSize": limit,
+            })
+            rows = (resp.get("data") or {}).get("data") or []
+            prices = [_to_int(r.get("price"), 0) for r in rows if isinstance(r, dict) and _to_int(r.get("price"), 0) > 0]
+            trades = [
+                {
+                    "price": _to_int(r.get("price"), 0),
+                    "filmName": str(r.get("filmName") or ""),
+                    "tradedAt": str(r.get("tradedAt") or r.get("createdDate") or ""),
+                }
+                for r in rows[:limit]
+                if isinstance(r, dict)
+            ]
+            out_map[rar] = {
+                "rarity": rar,
+                "hasTrades": bool(prices),
+                "count": len(prices),
+                "avg": int(round(sum(prices) / len(prices))) if prices else None,
+                "min": min(prices) if prices else None,
+                "max": max(prices) if prices else None,
+                "prices": prices,
+                "trades": trades,
+            }
+        except Exception as exc:  # noqa: BLE001
+            out_map[rar] = {
+                "rarity": rar,
+                "hasTrades": False,
+                "count": 0,
+                "avg": None,
+                "min": None,
+                "max": None,
+                "prices": [],
+                "trades": [],
+                "error": str(exc),
+            }
+
+    out = {"ok": True, "limit": limit, "rarities": out_map}
+    _cache_set(ck, out)
+    return out
+
+
+def get_card_trade_quote(
+    film_id: str,
+    rarity: str,
+    provenance: str = "real",
+    limit: int = 10,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """查询单张卡片的最近真实成交记录，计算最低成交价与均价。"""
+    fid = str(film_id or "").strip()
+    rar = str(rarity or "").strip().upper()
+    prov = str(provenance or "real").strip() or "real"
+    limit = max(1, min(30, int(limit or 10)))
+    if not fid or not rar:
+        raise ValueError("缺少 filmId 或 rarity 参数")
+
+    ck = f"quote:{fid}:{rar}:{prov}:{limit}"
+    if not force:
+        hit = _cache_get(ck, 15.0)
+        if hit is not None:
+            return hit
+
+    resp = _post_card_api("/pt-card/market/tradeHistory", {
+        "filmId": fid,
+        "rarity": rar,
+        "provenance": prov,
+        "pageNumber": 1,
+        "pageSize": limit,
+    })
+    rows = (resp.get("data") or {}).get("data") or []
+    prices = [_to_int(r.get("price"), 0) for r in rows if isinstance(r, dict) and _to_int(r.get("price"), 0) > 0]
+    trades = [
+        {
+            "price": _to_int(r.get("price"), 0),
+            "fee": _to_int(r.get("fee"), 0),
+            "tradedAt": str(r.get("tradedAt") or r.get("createdDate") or ""),
+        }
+        for r in rows[:limit]
+        if isinstance(r, dict)
+    ]
+    out = {
+        "ok": True,
+        "filmId": fid,
+        "rarity": rar,
+        "provenance": prov,
+        "hasTrades": bool(prices),
+        "count": len(prices),
+        "minPrice": min(prices) if prices else None,
+        "maxPrice": max(prices) if prices else None,
+        "avgPrice": int(round(sum(prices) / len(prices))) if prices else None,
+        "lastPrice": prices[0] if prices else None,
+        "trades": trades,
+    }
+    _cache_set(ck, out)
+    return out
+
+
 # ---------------------------------------------------------------- 快捷买卖与撤单（写操作）
 
 def _guard_write_rate() -> None:
@@ -564,6 +688,7 @@ def stop_batch_sell() -> Dict[str, Any]:
 
 
 def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
+    rarity_avg_cache: Dict[str, Optional[int]] = {}
     for idx, it in enumerate(items):
         with _LOCK:
             if _BATCH_JOB["stop_requested"]:
@@ -573,12 +698,35 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
                 return
             _BATCH_JOB["current"] = str(it.get("name") or f"卡片 #{it['cardId']}")
             _BATCH_JOB["updated_at"] = int(time.time())
+        price = _to_int(it.get("netPrice"), 0)
+        mode = str(it.get("pricingMode") or "fixed").strip().lower()
         try:
-            sell_card(it["cardId"], it["netPrice"], bypass_cooldown=True)
+            if price < 1:
+                if mode == "rarity_avg5":
+                    rar = str(it.get("rarity") or "").upper()
+                    if rar not in rarity_avg_cache:
+                        r_res = get_rarity_recent_avg([rar], limit=5, force=False)
+                        rarity_avg_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("avg")
+                    price = _to_int(rarity_avg_cache.get(rar), 0)
+                    if price < 1:
+                        raise ValueError(f"{rar} 卡暂无最近成交记录，无法计算近 5 笔均价，已跳过")
+                elif mode == "card_min_trade":
+                    q = get_card_trade_quote(
+                        str(it.get("filmId") or ""),
+                        str(it.get("rarity") or ""),
+                        str(it.get("provenance") or "real"),
+                    )
+                    price = _to_int(q.get("minPrice"), 0)
+                    if price < 1:
+                        raise ValueError("该卡暂无最近成交记录，已跳过")
+                else:
+                    raise ValueError("未指定有效售价")
+
+            sell_card(it["cardId"], price, bypass_cooldown=True)
             entry = {
                 "cardId": it["cardId"],
                 "name": str(it.get("name") or ""),
-                "netPrice": it["netPrice"],
+                "netPrice": price,
                 "ok": True,
                 "error": "",
             }
@@ -592,7 +740,7 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
             entry = {
                 "cardId": it["cardId"],
                 "name": str(it.get("name") or ""),
-                "netPrice": it["netPrice"],
+                "netPrice": price,
                 "ok": False,
                 "error": err_s,
             }
@@ -617,7 +765,7 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
 
 
 def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """启动安全串行批量挂卖（每笔间隔 2s，最多单批 60 张，遇限流自动熔断）。"""
+    """启动安全串行批量挂卖（每笔间隔 2s，最多单批 60 张，支持固定价/同稀有度近5笔均价/本卡最近成交最低价）。"""
     clean: List[Dict[str, Any]] = []
     seen = set()
     for it in (items or []):
@@ -625,16 +773,27 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
             continue
         cid = _to_int(it.get("cardId"), 0)
         price = _to_int(it.get("netPrice"), 0)
-        if cid <= 0 or price < 1 or cid in seen:
+        mode = str(it.get("pricingMode") or "fixed").strip().lower()
+        if cid <= 0 or cid in seen:
             continue
+        if mode == "fixed" and price < 1:
+            continue
+        if mode not in ("fixed", "rarity_avg5", "card_min_trade"):
+            mode = "fixed"
+            if price < 1:
+                continue
         seen.add(cid)
         clean.append({
             "cardId": cid,
             "netPrice": price,
+            "pricingMode": mode,
+            "filmId": str(it.get("filmId") or ""),
+            "rarity": str(it.get("rarity") or "").upper(),
+            "provenance": str(it.get("provenance") or "real") or "real",
             "name": str(it.get("name") or "")[:60],
         })
     if not clean:
-        raise ValueError("请至少选择 1 张有效卡片并填写正整数售价")
+        raise ValueError("请至少选择 1 张有效卡片")
     if len(clean) > _BATCH_MAX_ITEMS:
         raise ValueError(f"单批最多挂卖 {_BATCH_MAX_ITEMS} 张卡片，请分批操作以防触发站方频控")
 

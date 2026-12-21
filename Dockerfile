@@ -9,7 +9,7 @@ RUN npm run build
 FROM python:3.13-alpine
 WORKDIR /app
 
-ARG APP_VERSION=2.5.0
+ARG APP_VERSION=2.5.1
 ENV APP_VERSION=${APP_VERSION}
 
 # ffprobe/ffmpeg：用于内嵌字幕轨探测与成人 8x8 缩略图生成

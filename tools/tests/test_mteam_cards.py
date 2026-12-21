@@ -116,6 +116,51 @@ class TestMteamCards(unittest.TestCase):
         finally:
             mc._BATCH_DELAY_SEC = old_delay
 
+    def test_rarity_recent_avg_and_card_min_trade_quote(self):
+        def fake_post(path, payload=None, timeout=12.0):
+            p = payload or {}
+            if p.get("filmId") == "douban:empty":
+                return {"code": "0", "data": {"data": []}}
+            if p.get("filmId") == "douban:1453238":
+                return {
+                    "code": "0",
+                    "data": {
+                        "data": [
+                            {"price": "4082", "fee": "194", "tradedAt": "2026-12-14 12:03:20"},
+                            {"price": "3800", "fee": "180", "tradedAt": "2026-12-11 14:16:22"},
+                        ]
+                    },
+                }
+            if p.get("rarity") == "N":
+                return {
+                    "code": "0",
+                    "data": {
+                        "data": [
+                            {"price": "1500", "filmName": "A", "tradedAt": "2026-12-21 12:05:00"},
+                            {"price": "1600", "filmName": "B", "tradedAt": "2026-12-21 12:04:00"},
+                            {"price": "1700", "filmName": "C", "tradedAt": "2026-12-21 12:03:00"},
+                            {"price": "1500", "filmName": "D", "tradedAt": "2026-12-21 12:02:00"},
+                            {"price": "1700", "filmName": "E", "tradedAt": "2026-12-21 12:01:00"},
+                        ]
+                    },
+                }
+            return {"code": "0", "data": {"data": []}}
+
+        with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
+            ra = mc.get_rarity_recent_avg(["N", "UR"], limit=5, force=True)
+            self.assertEqual(ra["rarities"]["N"]["avg"], 1600)
+            self.assertEqual(ra["rarities"]["N"]["count"], 5)
+            self.assertFalse(ra["rarities"]["UR"]["hasTrades"])
+            self.assertIsNone(ra["rarities"]["UR"]["avg"])
+
+            q_hit = mc.get_card_trade_quote("douban:1453238", "N", "real", force=True)
+            self.assertTrue(q_hit["hasTrades"])
+            self.assertEqual(q_hit["minPrice"], 3800)
+
+            q_miss = mc.get_card_trade_quote("douban:empty", "N", "real", force=True)
+            self.assertFalse(q_miss["hasTrades"])
+            self.assertIsNone(q_miss["minPrice"])
+
 
 if __name__ == "__main__":
     unittest.main()

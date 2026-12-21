@@ -11731,6 +11731,32 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "batch": mteam_cards.get_batch_status()})
             return
 
+        if path == "/api/mteam/cards/rarity-avg":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                raw_r = (qs.get("rarities") or [""])[0]
+                rars = [x.strip().upper() for x in raw_r.split(",") if x.strip()] if raw_r else None
+                lim = int((qs.get("limit") or ["5"])[0] or 5)
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_rarity_recent_avg(rarities=rars, limit=lim, force=force))
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        if path == "/api/mteam/cards/quote":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                fid = (qs.get("filmId") or [""])[0]
+                rar = (qs.get("rarity") or [""])[0]
+                prov = (qs.get("provenance") or ["real"])[0] or "real"
+                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+                self._json(mteam_cards.get_card_trade_quote(fid, rar, prov, force=force))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 502)
+            return
+
         if path == "/api/hot":
             # 热门页的单个榜单。前端每个板块一次请求、滚到才拉（见 loadHotBoard），
             # 所以这里只做「一榜 20 条」，不做多榜聚合。

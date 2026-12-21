@@ -1060,6 +1060,40 @@ export interface MteamCardMyOrdersResp {
   error?: string
 }
 
+export interface MteamCardRarityAvgItem {
+  rarity: string
+  hasTrades: boolean
+  count: number
+  avg: number | null
+  min: number | null
+  max: number | null
+  prices: number[]
+  trades: Array<{ price: number; filmName: string; tradedAt: string }>
+  error?: string
+}
+
+export interface MteamCardRarityAvgResp {
+  ok: boolean
+  limit: number
+  rarities: Record<string, MteamCardRarityAvgItem>
+  error?: string
+}
+
+export interface MteamCardQuoteResp {
+  ok: boolean
+  filmId: string
+  rarity: string
+  provenance: string
+  hasTrades: boolean
+  count: number
+  minPrice: number | null
+  maxPrice: number | null
+  avgPrice: number | null
+  lastPrice: number | null
+  trades: Array<{ price: number; fee: number; tradedAt: string }>
+  error?: string
+}
+
 export interface MteamCardBatchJob {
   state: 'idle' | 'running' | 'done' | 'stopped' | 'error' | string
   total: number
@@ -1370,10 +1404,27 @@ export const api = {
   },
   mteamCardsSell: (cardId: number, netPrice: number) =>
     apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/cards/sell', { cardId, netPrice }),
-  mteamCardsSellBatch: (items: Array<{ cardId: number; netPrice: number; name?: string }>) =>
+  mteamCardsSellBatch: (
+    items: Array<{
+      cardId: number
+      netPrice?: number
+      pricingMode?: 'fixed' | 'rarity_avg5' | 'card_min_trade'
+      filmId?: string
+      rarity?: string
+      provenance?: string
+      name?: string
+    }>,
+  ) =>
     apiPost<{ ok: boolean; msg?: string; error?: string; batch?: MteamCardBatchJob }>('/api/mteam/cards/sell-batch', {
       items,
     }),
+  mteamCardsRarityAvg: (force = false) =>
+    apiFetch<MteamCardRarityAvgResp>(`/api/mteam/cards/rarity-avg?limit=5${force ? '&force=1' : ''}`),
+  mteamCardsQuote: (filmId: string, rarity: string, provenance = 'real', force = false) => {
+    const q = new URLSearchParams({ filmId, rarity, provenance })
+    if (force) q.set('force', '1')
+    return apiFetch<MteamCardQuoteResp>(`/api/mteam/cards/quote?${q.toString()}`)
+  },
   mteamCardsBatchStatus: () => apiFetch<{ ok: boolean; batch: MteamCardBatchJob }>('/api/mteam/cards/batch-status'),
   mteamCardsBatchStop: () => apiPost<{ ok: boolean; msg?: string }>('/api/mteam/cards/batch-stop', {}),
   mteamCardsBuy: (body: { filmId: string; rarity: string; provenance?: string; price: number; orderId?: number }) =>
