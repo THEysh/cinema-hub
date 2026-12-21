@@ -37,7 +37,7 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.6.3")
+        self.assertEqual(updater.current_version(), "2.6.4")
         os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
@@ -65,7 +65,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.6.3")
+        self.assertEqual(res["current_version"], "2.6.4")
         self.assertEqual(res["latest_version"], "9.9.9")
         self.assertTrue(res["has_update"])
         self.assertIn("9.9.9", res["update_cmd"])

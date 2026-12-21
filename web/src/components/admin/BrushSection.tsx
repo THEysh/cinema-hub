@@ -184,6 +184,7 @@ export function BrushSection() {
   const [showQbTune, setShowQbTune] = useState(false)
   const [showLog, setShowLog] = useState(false)
   const [showSplitGuide, setShowSplitGuide] = useState(false)
+  const [showAdvCfg, setShowAdvCfg] = useState(false)
 
   // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
   const [cfgDirty, setCfgDirty] = useState(false)
@@ -1743,162 +1744,191 @@ export function BrushSection() {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-slate-300">单种限速 (MB/s)</span>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={brushDlLim}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setBrushDlLim(e.target.value)
-                    }}
-                    placeholder="0=不限"
-                    className="tnum h-8 text-xs"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-slate-300">刷流存盘</span>
-                  <select
-                    value={defaultDisk}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setDefaultDisk(e.target.value)
-                    }}
-                    className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-xs text-slate-100 outline-none focus:border-blue-500/60"
+              <label className="space-y-1">
+                <span className="text-slate-300">刷流存盘</span>
+                <select
+                  value={defaultDisk}
+                  onChange={(e) => {
+                    setCfgDirty(true)
+                    setDefaultDisk(e.target.value)
+                  }}
+                  className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-xs text-slate-100 outline-none focus:border-blue-500/60"
+                >
+                  <option value="auto">自动挑盘</option>
+                  {diskList.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Collapsible Advanced Engine Guardrails (clean by default, full control on expand) */}
+            {(() => {
+              const smartOnCount = [
+                proxyGuard,
+                uploadPrioEnabled,
+                autoReannounce,
+                upProtectDl,
+                fastEvictStale,
+              ].filter(Boolean).length
+              return (
+                <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 overflow-hidden text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvCfg((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
                   >
-                    <option value="auto">自动挑盘</option>
-                    {diskList.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Settings2 className="h-3.5 w-3.5 text-slate-400" />
+                      <span className="font-medium text-slate-200">高级参数与智能护栏</span>
+                      <Badge variant={smartOnCount >= 4 ? 'ok' : 'muted'}>
+                        已启用 {smartOnCount}/5 项智能优化
+                      </Badge>
+                      {Number(brushDlLim) > 0 && (
+                        <Badge variant="warn">单种限速 {brushDlLim} MB/s</Badge>
+                      )}
+                      {st?.up_protect_dl?.mode === 'protecting' && (
+                        <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
+                      )}
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 shrink-0">
+                      {showAdvCfg ? '收起' : '展开微调'}
+                      {showAdvCfg ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                    </span>
+                  </button>
 
-            <label className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs cursor-pointer">
-              <div>
-                <div className="font-medium text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>
-                <div className="mt-0.5 text-[11px] text-slate-400">
-                  检测到馒头 Tracker 走了非国内代理 IP 时自动暂停刷流防白刷/防共享 IP 风控，恢复直连后自动继续（海外主机可关闭）
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={proxyGuard}
-                onChange={(e) => {
-                  setCfgDirty(true)
-                  setProxyGuard(e.target.checked)
-                }}
-                className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-              />
-            </label>
+                  {showAdvCfg && (
+                    <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="space-y-1">
+                          <span className="text-slate-300">单种下载限速 (MB/s，0 = 不限)</span>
+                          <Input
+                            type="number"
+                            min={0}
+                            value={brushDlLim}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setBrushDlLim(e.target.value)
+                            }}
+                            placeholder="0=不限"
+                            className="tnum h-8 text-xs"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-slate-300">家宽上行参考值 (Mbps，0 = 自动估算)</span>
+                          <Input
+                            type="number"
+                            min={0}
+                            max={10000}
+                            value={uploadCapMbps}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setUploadCapMbps(e.target.value)
+                            }}
+                            className="tnum h-8 text-xs"
+                            placeholder="0 = 自动"
+                          />
+                        </label>
+                      </div>
 
-            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs space-y-2">
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <div>
-                  <div className="font-medium text-slate-200">刷流上传优先调度（推荐开启）</div>
-                  <div className="mt-0.5 text-[11px] text-slate-400">
-                    自动将刷流种与高需求做种置顶队列；上行带宽紧张（≥75%）时临时让普通红海种软让路，空闲时自动恢复全员不限速
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={uploadPrioEnabled}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setUploadPrioEnabled(e.target.checked)
-                  }}
-                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                />
-              </label>
-              {uploadPrioEnabled && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-                  <span className="text-[11px] text-slate-400">
-                    家宽上行参考值（Mbps，填 0 按历史实测峰值自动估算）
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={10000}
-                      value={uploadCapMbps}
-                      onChange={(e) => {
-                        setCfgDirty(true)
-                        setUploadCapMbps(e.target.value)
-                      }}
-                      className="h-7 w-24 text-xs tnum"
-                      placeholder="0 = 自动"
-                    />
-                    <span className="text-[11px] text-slate-500">Mbps</span>
-                  </div>
-                </div>
-              )}
-            </div>
+                      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+                        <label className="flex items-center justify-between gap-3 cursor-pointer">
+                          <div>
+                            <div className="text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>
+                            <div className="text-[11px] text-slate-400">
+                              检测到馒头 Tracker 走了非国内代理 IP 时自动暂停防风控，恢复直连后自动继续
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={proxyGuard}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setProxyGuard(e.target.checked)
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                          />
+                        </label>
 
-            {/* Upload Stability Optimizations (Modules A / B / C) */}
-            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/70 px-3 py-2.5 text-xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-slate-200">上传稳态优化（减少速度时快时慢）</span>
-                {st?.up_protect_dl?.mode === 'protecting' && (
-                  <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
-                )}
-              </div>
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <div>
-                  <div className="text-slate-200">新种 90 秒安全补汇报（Reannounce）</div>
-                  <div className="text-[11px] text-slate-400">
-                    新刷流种加入 90 秒后若连入 Peer 偏少，自动补汇报 1 次抢首发连接（每颗种终身最多 1 次，安全不踩频控）
-                  </div>
+                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
+                          <div>
+                            <div className="text-slate-200">刷流上传优先调度</div>
+                            <div className="text-[11px] text-slate-400">
+                              上行带宽紧张（≥75%）时优先保障刷流与高需求种，空闲时自动恢复全员不限速
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={uploadPrioEnabled}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setUploadPrioEnabled(e.target.checked)
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                          />
+                        </label>
+
+                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
+                          <div>
+                            <div className="text-slate-200">首发 90s 与低速下载安全补汇报（Reannounce）</div>
+                            <div className="text-[11px] text-slate-400">
+                              新种首发连入 Peer 偏少或下载持续低速（每 20 分钟最多 1 次）时自动刷新 Peer 列表
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={autoReannounce}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setAutoReannounce(e.target.checked)
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                          />
+                        </label>
+
+                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
+                          <div>
+                            <div className="text-slate-200">保上传下行自适应让路</div>
+                            <div className="text-[11px] text-slate-400">
+                              总上传高负载（≥65%）时给在途新种温和软限速，防机械盘卡顿与上行 ACK 拥塞
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={upProtectDl}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setUpProtectDl(e.target.checked)
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                          />
+                        </label>
+
+                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
+                          <div>
+                            <div className="text-slate-200">无 Peer 提前换血与下载期红海/龟速止损（仅循环模式）</div>
+                            <div className="text-[11px] text-slate-400">
+                              做种无下载者持续 10 分钟，或下载中沦为红海 / 长期龟速（&lt;500 KB/s）持续 15 分钟自动腾槽拉新
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={fastEvictStale}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setFastEvictStale(e.target.checked)
+                            }}
+                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <input
-                  type="checkbox"
-                  checked={autoReannounce}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setAutoReannounce(e.target.checked)
-                  }}
-                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2 cursor-pointer">
-                <div>
-                  <div className="text-slate-200">保上传下行自适应让路</div>
-                  <div className="text-[11px] text-slate-400">
-                    总上传高负载（≥65%）时给正在下载的新刷流种温和软限速，避免机械盘 I/O 争抢与上行 ACK 拥塞把上传拉垮
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={upProtectDl}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setUpProtectDl(e.target.checked)
-                  }}
-                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2 cursor-pointer">
-                <div>
-                  <div className="text-slate-200">无 Peer 提前换血与下载期红海止损（仅循环模式）</div>
-                  <div className="text-[11px] text-slate-400">
-                    做种几乎无下载者持续 10 分钟或下载中彻底变红海持续 15 分钟时提前腾槽；刷流并入库模式下绝不触发
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={fastEvictStale}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setFastEvictStale(e.target.checked)
-                  }}
-                  className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                />
-              </label>
-            </div>
+              )
+            })()}
 
             <div className="flex justify-end gap-2 pt-1">
               <Button

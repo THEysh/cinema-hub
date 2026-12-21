@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.6.3`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.6.4`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -96,6 +96,7 @@
 | `v2.6.1`            | 统一全站暗色弹窗体系：替换馒头卡市全部 6 处浏览器原生 `window.confirm` 为暗色 `ConfirmDialog`，单卡实时盘口弹窗统一迁移至 `ModalShell` |
 | `v2.6.2`            | 镜像更新提速：修复 `Dockerfile` `APP_VERSION` 位置避免破坏 `ffmpeg`/`pip` 层缓存（日常更新从 62MB 降至 ~1~2MB）；`updater.py` 新增并发网络测速自动选源、龟速（<150 KB/s）自动熔断切源与实时速度显示 |
 | `v2.6.3`            | Web 一键更新新增「取消更新」能力（`POST /api/system/update/cancel`）：拉取阶段可秒级中断并释放锁直接切换新版，容器切换阶段防误取消；修复刷新页面后更新按钮未禁用的体验缺陷 |
+| `v2.6.4`            | 刷流策略极简化（5 项底层技术开关与限速收拢进默认折叠的「高级参数与智能护栏」）；新增下载期龟速占槽止损（<500 KB/s 持续 15 分钟自动腾槽）、低速安全补汇报、qB 体检新增 TCP+uTP 与 UPnP 一键修复；修复开启管理员密码时 `Dockerfile` 健康检查误报 `unhealthy` |
 
 ---
 

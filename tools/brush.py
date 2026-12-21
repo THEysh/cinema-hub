@@ -2486,6 +2486,7 @@ def _is_low_yield_stale(it, info, now):
     try:
         progress = float(info.get("progress") or 0)
         seeding = float(info.get("seeding_time") or 0)
+        dlspeed = float(info.get("dlspeed") or 0)
         upspeed = float(info.get("upspeed") or 0)
         seeds = int(info.get("num_complete") or 0)
         leech = int(info.get("num_incomplete") or 0)
@@ -2495,12 +2496,14 @@ def _is_low_yield_stale(it, info, now):
     if progress < 0.999:
         it.pop("low_up_since", None)
         it.pop("no_peer_since", None)
-        # 下载期红海止损（仅 fast_evict_stale 开启且非并入库模式，且进度在 5%~85% 之间）
+        # 下载期红海/龟速占槽止损（仅 fast_evict_stale 开启且非并入库模式，且进度在 5%~85% 之间）
         if fast and 0.05 <= progress < 0.85:
             added = float(it.get("added") or 0)
             age_s = (now - added) if added > 0 else 0.0
-            is_red_sea = (seeds >= 25 and seeds > max(1, leech) * 2 and upspeed < 30 * 1024)
-            if age_s >= 45 * 60 and is_red_sea:
+            is_red_sea = (age_s >= 45 * 60 and seeds >= 25 and seeds > max(1, leech) * 2 and upspeed < 30 * 1024)
+            # 龟速占槽止损：加入 >= 30 分钟、进度 < 80%、下载 < 500 KB/s 且上传 < 50 KB/s 持续 15 分钟 → 腾槽拉新热种
+            is_slow_stall = (age_s >= 30 * 60 and progress < 0.80 and dlspeed < 500 * 1024 and upspeed < 50 * 1024)
+            if is_red_sea or is_slow_stall:
                 since = float(it.get("dl_red_since") or 0)
                 if since <= 0:
                     it["dl_red_since"] = now
@@ -2543,7 +2546,7 @@ def _is_low_yield_stale(it, info, now):
 
 
 def _reannounce_tick(alive, now=None):
-    """模块 A：新刷流种加入 90s 后若连入 Peer 偏少或未起速，执行单次安全补汇报（每颗种终身最多 1 次）。"""
+    """模块 A：新刷流种加入 90s 后首发补汇报 + 下载期持续低速安全补汇报（每 20 分钟最多 1 次，单种额外上限 2 次）。"""
     if not _cfg.get("auto_reannounce", True) or not _qb or not alive:
         return 0
     now = time.time() if now is None else now
@@ -2552,25 +2555,10 @@ def _reannounce_tick(alive, now=None):
     with _lock:
         snap = list(_state["items"].items())
     for h, it in snap:
-        if not isinstance(it, dict) or it.get("reannounced"):
-            continue
-        added = float(it.get("added") or 0)
-        if added <= 0:
-            it["reannounced"] = True
-            dirty = True
-            continue
-        age_s = now - added
-        if age_s < 90:
-            continue
-        if age_s > 600:
-            # 超过 10 分钟的老种（如重启后）不再补汇报
-            it["reannounced"] = True
-            dirty = True
+        if not isinstance(it, dict):
             continue
         info = alive.get(h)
-        if not info:
-            continue
-        if str(info.get("state") or "") in _PAUSED_STATES:
+        if not info or str(info.get("state") or "") in _PAUSED_STATES:
             continue
         try:
             prog = float(info.get("progress") or 0)
@@ -2581,20 +2569,48 @@ def _reannounce_tick(alive, now=None):
         except (TypeError, ValueError):
             continue
         if prog >= 0.999:
-            it["reannounced"] = True
-            dirty = True
+            if not it.get("reannounced"):
+                it["reannounced"] = True
+                dirty = True
             continue
+
+        added = float(it.get("added") or 0)
+        age_s = (now - added) if added > 0 else 0.0
         peers_conn = n_seeds + n_leechs
-        if peers_conn <= 2 or (dl_spd < 200 * 1024 and up_spd < 100 * 1024):
+
+        # 1) 首发 90s 安全补汇报
+        if not it.get("reannounced"):
+            if added <= 0 or age_s > 600:
+                it["reannounced"] = True
+                dirty = True
+            elif age_s >= 90:
+                if peers_conn <= 2 or (dl_spd < 200 * 1024 and up_spd < 100 * 1024):
+                    try:
+                        _qb.call("/api/v2/torrents/reannounce", {"hashes": h})
+                        fired += 1
+                        it["last_reannounce_at"] = now
+                        _log("首发补汇报：%s（加入 %ds，当前连入 %d Peer）"
+                             % (str(it.get("name") or h)[:36], int(age_s), peers_conn))
+                    except Exception:      # noqa: BLE001
+                        pass
+                it["reannounced"] = True
+                dirty = True
+            continue
+
+        # 2) 下载期低速自动补汇报（每 20 分钟最多 1 次，单种额外最多 2 次，帮 NAT/firewalled 刷新可连 Peer）
+        slow_cnt = int(it.get("slow_reannounce_cnt") or 0)
+        last_ra = float(it.get("last_reannounce_at") or added or 0)
+        if slow_cnt < 2 and age_s >= 1200 and (now - last_ra) >= 1200 and dl_spd < 500 * 1024:
             try:
                 _qb.call("/api/v2/torrents/reannounce", {"hashes": h})
                 fired += 1
-                _log("首发补汇报：%s（加入 %ds，当前连入 %d Peer）"
-                     % (str(it.get("name") or h)[:36], int(age_s), peers_conn))
+                it["slow_reannounce_cnt"] = slow_cnt + 1
+                it["last_reannounce_at"] = now
+                dirty = True
+                _log("低速下载补汇报（%d/2）：%s（当前 %.2f MB/s，连入 %d Peer）"
+                     % (slow_cnt + 1, str(it.get("name") or h)[:34], dl_spd / 1048576.0, peers_conn))
             except Exception:      # noqa: BLE001
                 pass
-        it["reannounced"] = True
-        dirty = True
     if dirty:
         _save()
     return fired
@@ -3743,6 +3759,22 @@ def _qb_tune_specs():
             "check": lambda v: 4 <= int(v) <= 16,
             "fmt": lambda v: f"{int(v)} 线程",
             "reason": "提升机械盘/多盘并发读写与哈希校验能力，减少刷流期间卡盘掉速",
+        },
+        {
+            "key": "bittorrent_protocol",
+            "label": "对等连接协议（TCP/uTP）",
+            "recommended": 0,
+            "check": lambda v: int(v) == 0,
+            "fmt": lambda v: {0: "TCP 和 uTP", 1: "仅 TCP", 2: "仅 uTP"}.get(int(v), str(v)),
+            "reason": "家宽 NAT/防火墙受限时开启 TCP + uTP 可明显提升连入做种节点数与下载速度",
+        },
+        {
+            "key": "upnp",
+            "label": "UPnP / NAT-PMP 自动端口映射",
+            "recommended": True,
+            "check": lambda v: bool(v),
+            "fmt": lambda v: "已开启" if bool(v) else "已关闭",
+            "reason": "自动向路由器申请公网监听端口映射，改善 firewalled 状态下的下载与上传速度",
         },
     ]
 

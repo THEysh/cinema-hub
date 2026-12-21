@@ -22,10 +22,12 @@ COPY tools/static /app/static
 COPY --from=web-builder /tools/web-dist /app/web-dist
 
 # APP_VERSION 放在所有 COPY 之后，避免每次发版破坏前面 60MB+ 依赖层缓存
-ARG APP_VERSION=2.6.3
+ARG APP_VERSION=2.6.4
 ENV APP_VERSION=${APP_VERSION}
 
 EXPOSE 8899
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/api/ping', timeout=3)" || exit 1
+  CMD python -c "import urllib.request, urllib.error; \
+try: urllib.request.urlopen('http://127.0.0.1:8899/api/ping', timeout=3); \
+except urllib.error.HTTPError as e: exit(0 if e.code in (200, 401) else 1)" || exit 1
 CMD ["python", "-u", "server.py"]
