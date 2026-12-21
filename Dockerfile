@@ -9,10 +9,7 @@ RUN npm run build
 FROM python:3.13-alpine
 WORKDIR /app
 
-ARG APP_VERSION=2.6.1
-ENV APP_VERSION=${APP_VERSION}
-
-# ffprobe/ffmpeg：用于内嵌字幕轨探测与成人 8x8 缩略图生成
+# ffprobe/ffmpeg 与 Python 依赖放在最前，确保跨版本更新 100% 复用本地镜像层（仅拉 ~1~2MB 增量代码层）
 RUN apk add --no-cache ffmpeg
 
 COPY tools/requirements.txt /app/requirements.txt
@@ -23,6 +20,10 @@ COPY tools/pt_sites /app/pt_sites
 COPY tools/streamerlib /app/streamerlib
 COPY tools/static /app/static
 COPY --from=web-builder /tools/web-dist /app/web-dist
+
+# APP_VERSION 放在所有 COPY 之后，避免每次发版破坏前面 60MB+ 依赖层缓存
+ARG APP_VERSION=2.6.2
+ENV APP_VERSION=${APP_VERSION}
 
 EXPOSE 8899
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

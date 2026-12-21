@@ -36,7 +36,7 @@ class TestUpdater(unittest.TestCase):
             os.environ.pop("APP_VERSION", None)
 
     def test_current_version_reads_version_file_and_env(self):
-        self.assertEqual(updater.current_version(), "2.6.1")
+        self.assertEqual(updater.current_version(), "2.6.2")
         os.environ["APP_VERSION"] = "v2.4.1"
         os.environ["APP_VERSION_OVERRIDE"] = "1"
         try:
@@ -64,7 +64,7 @@ class TestUpdater(unittest.TestCase):
         with mock.patch.object(updater, "_fetch_latest_from_github", return_value=fake_release):
             res = updater.check_update(force=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["current_version"], "2.6.1")
+        self.assertEqual(res["current_version"], "2.6.2")
         self.assertEqual(res["latest_version"], "9.9.9")
         self.assertTrue(res["has_update"])
         self.assertIn("9.9.9", res["update_cmd"])
@@ -79,12 +79,13 @@ class TestUpdater(unittest.TestCase):
     def test_pull_with_retry_recovers_from_transient_eof(self):
         calls = {"n": 0}
 
-        def fake_pull(repo, tag, timeout=600.0):
+        def fake_pull(repo, tag, timeout=600.0, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError('failed to copy: httpReadSeeker: failed open: Get "https://pkg-containers.githubusercontent.com/blob?sig=secret": EOF')
 
-        with mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
+        with mock.patch.object(updater, "_rank_pull_candidates", side_effect=updater._candidate_pull_repos), \
+             mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
              mock.patch.object(updater.time, "sleep"):
             ref = updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.9", attempts=3)
         self.assertEqual(calls["n"], 2)
@@ -93,12 +94,13 @@ class TestUpdater(unittest.TestCase):
     def test_pull_with_retry_falls_back_to_ghcr_mirror_and_retags(self):
         pulled_repos = []
 
-        def fake_pull(repo, tag, timeout=600.0):
+        def fake_pull(repo, tag, timeout=600.0, **kwargs):
             pulled_repos.append(repo)
             if repo.startswith("ghcr.io/"):
                 raise RuntimeError('failed to copy: httpReadSeeker: failed open: Get "https://pkg-containers.githubusercontent.com/blob?sig=x": EOF')
 
-        with mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
+        with mock.patch.object(updater, "_rank_pull_candidates", side_effect=updater._candidate_pull_repos), \
+             mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
              mock.patch.object(updater, "_retag_image", return_value=True) as mock_retag, \
              mock.patch.object(updater.time, "sleep"):
             ref = updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.3.9", attempts=1)
@@ -106,6 +108,36 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(pulled_repos[1].startswith("ghcr.nju.edu.cn/"))
         mock_retag.assert_called_once_with("ghcr.nju.edu.cn/theysh/cinema-hub:2.3.9", "ghcr.io/theysh/cinema-hub", "2.3.9")
         self.assertEqual(ref, "ghcr.io/theysh/cinema-hub:2.3.9")
+
+    def test_rank_pull_candidates_prefers_fastest_source_by_rtt(self):
+        fake_rtts = {
+            "ghcr.io": 1.2,
+            "ghcr.nju.edu.cn": 0.08,
+            "ghcr.m.daocloud.io": 0.25,
+        }
+        with mock.patch.object(updater, "_probe_registry_rtt", side_effect=lambda h, timeout=2.5: fake_rtts.get(h)):
+            ranked = updater._rank_pull_candidates("ghcr.io/theysh/cinema-hub")
+        self.assertEqual(ranked[0][0], "ghcr.nju.edu.cn/theysh/cinema-hub")
+        self.assertEqual(ranked[1][0], "ghcr.m.daocloud.io/theysh/cinema-hub")
+        self.assertEqual(ranked[2][0], "ghcr.io/theysh/cinema-hub")
+
+    def test_pull_with_retry_switches_immediately_on_slow_pull(self):
+        pulled = []
+
+        def fake_pull(repo, tag, timeout=600.0, **kwargs):
+            pulled.append((repo, kwargs.get("allow_slow_abort")))
+            if repo.startswith("ghcr.io/"):
+                raise updater._SlowPullError("too slow")
+
+        with mock.patch.object(updater, "_rank_pull_candidates", side_effect=updater._candidate_pull_repos), \
+             mock.patch.object(updater, "_docker_pull_with_progress", side_effect=fake_pull), \
+             mock.patch.object(updater, "_retag_image", return_value=True):
+            ref = updater._pull_with_retry("ghcr.io/theysh/cinema-hub", "2.6.2", attempts=2)
+        # SlowPullError should immediately switch without retrying the same slow source
+        self.assertEqual(len(pulled), 2)
+        self.assertEqual(pulled[0], ("ghcr.io/theysh/cinema-hub", True))
+        self.assertEqual(pulled[1][0], "ghcr.nju.edu.cn/theysh/cinema-hub")
+        self.assertEqual(ref, "ghcr.io/theysh/cinema-hub:2.6.2")
 
 
 if __name__ == "__main__":

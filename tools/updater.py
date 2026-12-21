@@ -424,13 +424,43 @@ def _fmt_mb(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def _docker_pull_with_progress(image_repo: str, tag: str, timeout: float = 600.0) -> None:
+def _fmt_speed(bps: float) -> str:
+    if bps <= 0:
+        return ""
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    return f"{bps / 1024:.0f} KB/s"
+
+
+class _SlowPullError(RuntimeError):
+    """镜像拉取持续龟速，主动中断以切换更快的备用镜像源。"""
+
+
+# 龟速熔断阈值：持续下载满 15 秒且窗口均速 < 150 KB/s 且剩余 > 3 MB 时触发切源
+_SLOW_PULL_MIN_SEC = 15.0
+_SLOW_PULL_MIN_BPS = 150 * 1024
+_SLOW_PULL_MIN_REMAIN = 3 * 1024 * 1024
+
+
+def _docker_pull_with_progress(
+    image_repo: str,
+    tag: str,
+    timeout: float = 600.0,
+    source_label: str = "",
+    allow_slow_abort: bool = False,
+) -> None:
     """流式调用 Docker Engine POST /images/create 并实时更新 _UPDATE_JOB 进度条。"""
     q_from = urllib.parse.quote(image_repo, safe="")
     q_tag = urllib.parse.quote(tag, safe="")
     conn = _UnixHTTPConnection(DOCKER_SOCK, timeout=timeout)
     layers: Dict[str, Dict[str, Any]] = {}
     last_emit = 0.0
+    dl_start_ts = 0.0
+    dl_start_bytes = 0
+    prev_ts = 0.0
+    prev_bytes = 0
+    smooth_bps = 0.0
+    src_tag = f"[{source_label}] " if source_label else ""
     try:
         conn.request("POST", f"/images/create?fromImage={q_from}&tag={q_tag}", headers={"Host": "docker"})
         resp = conn.getresponse()
@@ -482,6 +512,28 @@ def _docker_pull_with_progress(image_repo: str, tag: str, timeout: float = 600.0
                 dl_tot = sum(int(x["dl_tot"]) for x in layers.values())
                 extracting = any("extract" in str(x["status"]).lower() for x in layers.values() if not x["done"])
                 stage = "解压镜像" if extracting else "拉取镜像"
+
+                # 计算实时速度与龟速检测
+                if dl_tot > 0 and not extracting:
+                    if dl_start_ts <= 0:
+                        dl_start_ts = now
+                        dl_start_bytes = dl_cur
+                        prev_ts = now
+                        prev_bytes = dl_cur
+                    elif now - prev_ts >= 0.8:
+                        inst_bps = max(0.0, (dl_cur - prev_bytes) / max(0.001, now - prev_ts))
+                        smooth_bps = inst_bps if smooth_bps <= 0 else (smooth_bps * 0.5 + inst_bps * 0.5)
+                        prev_ts = now
+                        prev_bytes = dl_cur
+
+                    if allow_slow_abort and (now - dl_start_ts) >= _SLOW_PULL_MIN_SEC:
+                        avg_bps = max(0.0, (dl_cur - dl_start_bytes) / max(1.0, now - dl_start_ts))
+                        remain = max(0, dl_tot - dl_cur)
+                        if avg_bps < _SLOW_PULL_MIN_BPS and remain > _SLOW_PULL_MIN_REMAIN:
+                            raise _SlowPullError(
+                                f"{source_label or image_repo} 下载过慢（{_fmt_speed(avg_bps)}），切换更快镜像源"
+                            )
+
                 if dl_tot > 0:
                     ratio = min(1.0, dl_cur / dl_tot)
                     pct = 5 + int(ratio * 70) + (int((done_layers / max(1, total_layers)) * 10))
@@ -489,10 +541,11 @@ def _docker_pull_with_progress(image_repo: str, tag: str, timeout: float = 600.0
                     pct = 10 + int((done_layers / total_layers) * 75)
                 else:
                     pct = 8
+                spd_txt = f" · {_fmt_speed(smooth_bps)}" if (smooth_bps > 0 and not extracting) else ""
                 msg = (
-                    f"{stage} {_fmt_mb(dl_cur)} / {_fmt_mb(dl_tot)}（{done_layers}/{total_layers} 层）"
+                    f"{stage} {src_tag}{_fmt_mb(dl_cur)} / {_fmt_mb(dl_tot)}{spd_txt}（{done_layers}/{total_layers} 层）"
                     if dl_tot > 0
-                    else f"{stage}（{done_layers}/{total_layers} 层）"
+                    else f"{stage} {src_tag}（{done_layers}/{total_layers} 层）"
                 )
                 _set_job(
                     "pulling",
@@ -528,15 +581,72 @@ def _is_transient_pull_error(err: str) -> bool:
     return any(h in low for h in _TRANSIENT_PULL_HINTS)
 
 
+def _probe_registry_rtt(host: str, timeout: float = 2.5) -> Optional[float]:
+    """轻量探测容器镜像源 /v2/ 握手与响应延迟（秒）；200/401 均视为可达，不可达返回 None。"""
+    url = f"https://{host}/v2/"
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "CinemaHub-Updater/2.6"})
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return time.monotonic() - t0
+    except urllib.error.HTTPError as he:
+        # Docker Registry v2 标准对未认证 /v2/ 返回 401 Unauthorized，代表服务完全可达
+        if he.code in (200, 401, 403):
+            return time.monotonic() - t0
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _candidate_pull_repos(image_repo: str) -> List[Tuple[str, str]]:
     """生成镜像拉取候选列表：[(repo, 展示名), ...]，ghcr.io 自动追加国内加速镜像。"""
-    cands: List[Tuple[str, str]] = [(image_repo, "官方源")]
+    cands: List[Tuple[str, str]] = [(image_repo, "ghcr.io 官方源")]
     if image_repo.startswith("ghcr.io/"):
         suffix = image_repo[len("ghcr.io/"):]
         for mirror in GHCR_MIRRORS:
             if mirror and mirror != "ghcr.io":
                 cands.append((f"{mirror}/{suffix}", mirror))
     return cands
+
+
+def _rank_pull_candidates(image_repo: str) -> List[Tuple[str, str]]:
+    """根据当前网络实时并发测速排序镜像源：
+    - GHCR_MIRROR_MODE=official：官方源优先
+    - GHCR_MIRROR_MODE=mirror：国内加速源优先
+    - 默认 auto：并发探测各源 /v2/ RTT（2.5s 超时），自动选择当前网络最快的源，其余源按延迟做备用
+    """
+    cands = _candidate_pull_repos(image_repo)
+    if len(cands) <= 1:
+        return cands
+    mode = (os.environ.get("GHCR_MIRROR_MODE") or "auto").strip().lower()
+    if mode == "official":
+        return cands
+    if mode == "mirror":
+        return cands[1:] + cands[:1]
+
+    # auto：并发测速
+    rtts: Dict[str, Optional[float]] = {}
+    threads: List[threading.Thread] = []
+
+    def _probe_one(repo_str: str) -> None:
+        host = repo_str.split("/", 1)[0]
+        rtts[repo_str] = _probe_registry_rtt(host, timeout=2.5)
+
+    for repo_str, _ in cands:
+        t = threading.Thread(target=_probe_one, args=(repo_str,), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=2.8)
+
+    # 可达源按 RTT 升序；国内环境下若官方源 RTT 仅略低于镜像或不可达，天然按实测排序；
+    # 不可达源放最后保底（避免误杀走 Docker Desktop 宿主机代理的官方源）
+    reachable = [(rtts[r], idx, r, lbl) for idx, (r, lbl) in enumerate(cands) if rtts.get(r) is not None]
+    unreachable = [(idx, r, lbl) for idx, (r, lbl) in enumerate(cands) if rtts.get(r) is None]
+    reachable.sort(key=lambda x: (x[0], x[1]))
+    ranked: List[Tuple[str, str]] = [(r, f"{lbl} ({int(rtt * 1000)}ms)") for rtt, _, r, lbl in reachable]
+    ranked.extend((r, lbl) for _, r, lbl in unreachable)
+    return ranked
 
 
 def _retag_image(src_ref: str, dest_repo: str, dest_tag: str) -> bool:
@@ -552,37 +662,53 @@ def _retag_image(src_ref: str, dest_repo: str, dest_tag: str) -> bool:
 
 
 def _pull_with_retry(image_repo: str, tag: str, attempts: int = 2, timeout: float = 600.0) -> str:
-    """拉取镜像：遇 GHCR 瞬时断流自动重试，仍失败则自动切换国内镜像源并 retag 回官方名。"""
-    cands = _candidate_pull_repos(image_repo)
+    """智能测速选源拉取镜像：优先使用当前网络最快的源，遇断流或持续龟速自动切换备用源并 retag 回官方名。"""
+    _set_job("pulling", "正在测速选择最快的镜像源...", "", stage="测速选源", progress=4)
+    cands = _rank_pull_candidates(image_repo)
     canonical_ref = f"{image_repo}:{tag}"
     last_exc: Optional[Exception] = None
 
     for idx, (cand_repo, label) in enumerate(cands):
-        # 官方源最多尝试 attempts 次；切换镜像源时各尝试最多 2 次
+        has_fallback = idx + 1 < len(cands)
         tries = max(1, attempts) if idx == 0 else 2
         for i in range(1, tries + 1):
             try:
-                if idx > 0 and i == 1:
+                if i == 1:
                     _set_job(
                         "pulling",
-                        f"官方源拉取中断，自动切换加速源 {label} 拉取 {tag} ...",
+                        f"已选择镜像源 {label}，开始拉取 {tag} ..."
+                        if idx == 0
+                        else f"自动切换备用镜像源 {label} 拉取 {tag} ...",
                         "",
-                        stage=f"镜像源 {label}",
-                        progress=8,
+                        stage="拉取镜像",
+                        progress=6,
                     )
-                _docker_pull_with_progress(cand_repo, tag, timeout=timeout)
+                _docker_pull_with_progress(
+                    cand_repo,
+                    tag,
+                    timeout=timeout,
+                    source_label=label,
+                    allow_slow_abort=has_fallback,
+                )
                 if cand_repo != image_repo:
                     mirror_ref = f"{cand_repo}:{tag}"
                     if _retag_image(mirror_ref, image_repo, tag):
                         return canonical_ref
                     return mirror_ref
                 return canonical_ref
+            except _SlowPullError as exc:
+                last_exc = exc
+                # 当前源过慢，直接跳到下一个更快的镜像源，不再原地重试
+                break
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 msg = str(exc)
                 low = msg.lower()
-                # 404 / manifest unknown 说明该版本镜像尚未发布，不必尝试镜像源
+                # 404 / manifest unknown：若是加速镜像尚未同步新 tag，继续尝试下一源（含官方源）；
+                # 只有所有源都 404 才报尚未就绪
                 if "not found" in low or "manifest unknown" in low:
+                    if cand_repo != image_repo and has_fallback:
+                        break
                     raise RuntimeError(
                         f"镜像 {canonical_ref} 尚未就绪（GitHub Actions 可能仍在构建中，请 1~2 分钟后再试）"
                     ) from exc
