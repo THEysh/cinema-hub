@@ -791,6 +791,9 @@ export interface MteamAccountResp {
   downloaded?: number
   ratio?: number
   bonus?: number
+  /** 站方实时每小时魔力产出（/api/tracker/mybonus → formulaParams.finalBs） */
+  bonus_per_hour?: number | null
+  bonus_a?: number | null
   created?: string
   status?: string
   warned?: boolean

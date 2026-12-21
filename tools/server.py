@@ -432,7 +432,7 @@ _AUTH_LOCK = threading.Lock()
 
 _LOGIN_HTML = """<!doctype html><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>登录 · 找片助手</title>
+<title>登录 · cinema-hub</title>
 <style>
 :root{color-scheme:dark}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -451,7 +451,7 @@ code{background:#0d1117;border:1px solid #30363d;border-radius:5px;padding:0 4px
   font-size:11.5px;color:#e6edf3}
 </style>
 <form method=post action=/login>
-  <h1>找片助手</h1>
+  <h1>cinema-hub</h1>
   <p>%%HINT%%</p>
   %%FIELDS%%
   <button type=submit>进入</button>
@@ -467,7 +467,7 @@ _FIELDS_ACCOUNT = (
     'placeholder="密码">')
 _BROKEN_HTML = """<!doctype html><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>配置错误 · 找片助手</title>
+<title>配置错误 · cinema-hub</title>
 <style>
 :root{color-scheme:dark}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -3013,12 +3013,55 @@ def mteam_account(max_age=120):
 
     up = int(_num(cnt.get("uploaded")))
     down = int(_num(cnt.get("downloaded")))
+
+    # 拉取站方真实时魔（/api/tracker/mybonus → formulaParams.finalBs）；失败不影响账号主数据
+    bonus_per_hour = None
+    bonus_a = None
+    try:
+        mb = _mteam_call("/api/tracker/mybonus", {}, timeout=12, tries=1, budget=15)
+    except Exception:            # noqa: BLE001
+        mb = None
+    if not isinstance(mb, dict) or not (mb.get("formulaParams") or mb.get("finalBs") is not None):
+        # API Key 若无 mybonus 权限，静默回退网页保活 JWT
+        try:
+            import mteam_login as _ml
+            _tok = _ml.current_token()
+            if _tok:
+                _h, _resp = _ml._post("/api/tracker/mybonus", {}, token=_tok, timeout=12)
+                if isinstance(_resp, dict) and int(_resp.get("code") or 0) == 0 and isinstance(_resp.get("data"), dict):
+                    mb = _resp["data"]
+        except Exception:        # noqa: BLE001
+            pass
+    if isinstance(mb, dict):
+        fp = mb.get("formulaParams")
+        if isinstance(fp, str):
+            try:
+                fp = json.loads(fp)
+            except ValueError:
+                fp = {}
+        fp = fp if isinstance(fp, dict) else {}
+        for _cand in (fp.get("finalBs"), fp.get("b"), mb.get("finalBs"),
+                      mb.get("bonusPerHour"), mb.get("per_hour")):
+            if _cand is not None and str(_cand).strip() != "":
+                _v = _num(_cand)
+                if _v >= 0:
+                    bonus_per_hour = round(_v, 2)
+                    break
+        for _cand in (fp.get("a"), mb.get("a")):
+            if _cand is not None and str(_cand).strip() != "":
+                _v = _num(_cand)
+                if _v >= 0:
+                    bonus_a = round(_v, 2)
+                    break
+
     out = {
         "username": d.get("username") or "",
         "uploaded": up,
         "downloaded": down,
         "ratio": _num(cnt.get("shareRate")),
         "bonus": _num(cnt.get("bonus")),
+        "bonus_per_hour": bonus_per_hour,
+        "bonus_a": bonus_a,
         "created": d.get("createdDate") or "",
         "status": d.get("status") or "",
         "warned": bool(st.get("warned")),
@@ -9135,7 +9178,7 @@ _FAV_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
 #
 # 几何直接照抄 _FAV_SVG 的 64×64 坐标（圆角块 / 放大镜 / 闪电），所以标签页图标、
 # 主屏图标、App 图标是同一个东西，用户不会觉得是两套设计。
-_PWA_NAME = "找片助手"
+_PWA_NAME = "cinema-hub"
 _PWA_BG = (21, 27, 38)        # #151b26（_FAV_SVG 的 rect）
 _PWA_BLUE = (88, 166, 255)    # #58a6ff（放大镜）
 _PWA_YELLOW = (255, 211, 61)  # #ffd33d（闪电）

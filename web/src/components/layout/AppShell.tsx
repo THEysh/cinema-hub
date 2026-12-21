@@ -184,10 +184,7 @@ export function AppShell() {
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="text-[15px] font-semibold tracking-tight text-white">找片助手</span>
-              <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300">
-                v2
-              </span>
+              <span className="text-[15px] font-semibold tracking-tight text-white">cinema-hub</span>
             </div>
             <p className="text-[11px] text-slate-500 truncate group-hover:text-slate-400">
               Cinema Media Hub · 点此刷新
@@ -291,7 +288,7 @@ export function AppShell() {
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 transition-transform duration-300 group-active:rotate-180">
               <Sparkles className="h-3.5 w-3.5 text-white" />
             </div>
-            <span className="text-sm font-semibold text-white">找片助手</span>
+            <span className="text-sm font-semibold text-white">cinema-hub</span>
           </button>
 
           {/* Quick Search Trigger */}

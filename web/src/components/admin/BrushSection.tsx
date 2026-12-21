@@ -1215,9 +1215,9 @@ export function BrushSection() {
       {/* Main Dashboard Card */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-5 shadow-lg shadow-black/25 space-y-5">
         {/* Top Row: Engine Control + Account/Traffic + Keepalive */}
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,3.6fr)_minmax(0,6.4fr)_minmax(0,2fr)]">
           {/* 1. Engine Control Card */}
-          <div className="lg:col-span-4 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
+          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
@@ -1272,7 +1272,7 @@ export function BrushSection() {
           </div>
 
           {/* 2. M-Team Site Account + Local Cumulative Traffic */}
-          <div className="lg:col-span-5 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
+          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
             <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
               <span className="font-medium text-slate-200">
                 {acc ? `M-Team 账号 · ${acc.username || '已连接'}` : '本机 qB 累计流量'}
@@ -1297,44 +1297,59 @@ export function BrushSection() {
               </div>
             </div>
 
-            {acc ? (
-              <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 sm:grid-cols-5">
-                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                  <div className="text-[11px] text-slate-500">站内分享率</div>
-                  <div className="tnum mt-0.5 text-lg font-bold text-emerald-300">
-                    {Number(acc.ratio || 0).toFixed(2)}
+            {acc ? (() => {
+              const realHourly =
+                acc.bonus_per_hour != null && Number.isFinite(Number(acc.bonus_per_hour))
+                  ? Number(acc.bonus_per_hour)
+                  : null
+              const displayHourly = realHourly ?? Number(st?.bonus_summary?.hourly ?? 0)
+              const displayDaily =
+                realHourly != null ? Math.round(realHourly * 24) : Number(st?.bonus_summary?.daily ?? 0)
+              return (
+                <div className="grid grid-cols-2 items-start gap-x-3 gap-y-2.5 sm:grid-cols-5">
+                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                    <div className="text-[11px] text-slate-500">站内分享率</div>
+                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-emerald-300">
+                      {Number(acc.ratio || 0).toFixed(2)}
+                    </div>
+                  </button>
+                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                    <div className="text-[11px] text-slate-500">站内总上传</div>
+                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-white group-hover:text-blue-300">
+                      {fmtTrafficUnit(acc.uploaded, trafficUnit)}
+                    </div>
+                  </button>
+                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
+                    <div className="text-[11px] text-slate-500">站内总下载</div>
+                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-white group-hover:text-sky-300">
+                      {fmtTrafficUnit(acc.downloaded, trafficUnit)}
+                    </div>
+                  </button>
+                  <div>
+                    <div className="text-[11px] text-slate-500">魔力值</div>
+                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-amber-300">
+                      {Math.round(acc.bonus || 0).toLocaleString()}
+                    </div>
                   </div>
-                </button>
-                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                  <div className="text-[11px] text-slate-500">站内总上传</div>
-                  <div className="tnum mt-0.5 text-base font-bold text-white group-hover:text-blue-300">
-                    {fmtTrafficUnit(acc.uploaded, trafficUnit)}
-                  </div>
-                </button>
-                <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                  <div className="text-[11px] text-slate-500">站内总下载</div>
-                  <div className="tnum mt-0.5 text-base font-bold text-white group-hover:text-sky-300">
-                    {fmtTrafficUnit(acc.downloaded, trafficUnit)}
-                  </div>
-                </button>
-                <div>
-                  <div className="text-[11px] text-slate-500">魔力值</div>
-                  <div className="tnum mt-0.5 text-base font-bold text-amber-300">
-                    {Math.round(acc.bonus || 0).toLocaleString()}
+                  <div
+                    title={
+                      realHourly != null
+                        ? `M-Team 站方实时每小时魔力产出（全机 ${st?.bonus_summary?.seeding_count ?? 0} 做种）`
+                        : `按全机 ${st?.bonus_summary?.seeding_count ?? 0} 做种计算（站方接口暂未返回）`
+                    }
+                  >
+                    <div className="text-[11px] text-slate-500">当前时魔</div>
+                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-violet-300">
+                      +{displayHourly.toFixed(1)}
+                      <span className="ml-0.5 text-[11px] font-normal text-violet-300/80">/h</span>
+                    </div>
+                    <div className="tnum mt-0.5 text-[10px] text-slate-400 whitespace-nowrap">
+                      ≈ +{displayDaily.toLocaleString()}/天
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[11px] text-slate-500">预计时魔</div>
-                  <div className="tnum mt-0.5 text-base font-bold text-violet-300">
-                    +{Number(st?.bonus_summary?.hourly ?? 0).toFixed(1)}
-                    <span className="ml-0.5 text-[11px] font-normal text-violet-300/80">/h</span>
-                  </div>
-                  <div className="tnum text-[10px] text-slate-400">
-                    ≈ +{Number(st?.bonus_summary?.daily ?? 0).toLocaleString()}/天 · 全机 {st?.bonus_summary?.seeding_count ?? 0} 做种
-                  </div>
-                </div>
-              </div>
-            ) : (
+              )
+            })() : (
               <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
                 <div className="tnum text-lg font-bold text-white group-hover:text-blue-300">
                   ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)}
@@ -1351,6 +1366,7 @@ export function BrushSection() {
                   本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
                 </span>
                 <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
+                <span>全机做种 {st?.bonus_summary?.seeding_count ?? 0}</span>
                 {acc.ts ? (
                   // 站方计数本身有延迟（不是实时流水），把「这份数字什么时候读到」摊开，
                   // 用户就不用猜是页面没刷新还是站点没更新。
@@ -1363,23 +1379,25 @@ export function BrushSection() {
           </div>
 
           {/* 3. M-Team Keepalive Login Card */}
-          <div className="lg:col-span-3 rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-2.5">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="font-medium text-slate-200">馒头防删号保活</span>
-              <KeyRound className="h-3.5 w-3.5 text-blue-400" />
+          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-3.5 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-1.5 text-xs text-slate-400">
+              <span className="font-medium text-slate-200 truncate">馒头防删号保活</span>
+              <KeyRound className="h-3.5 w-3.5 shrink-0 text-blue-400" />
             </div>
             <div className="space-y-0.5 text-[11px]">
-              <div className="text-slate-300 truncate">
+              <div className="text-slate-300 truncate" title={st?.mteam_login?.user || ''}>
                 {st?.mteam_login?.user ? `账号：${st.mteam_login.user}` : '未配置自动保活账号'}
               </div>
               {st?.mteam_login?.last_ok ? (
-                <div className="text-emerald-400/90">上次成功：{st.mteam_login.last_ok}</div>
+                <div className="text-emerald-400/90 truncate" title={`上次成功：${st.mteam_login.last_ok}`}>
+                  上次：{st.mteam_login.last_ok}
+                </div>
               ) : st?.mteam_login?.last_error ? (
                 <div className="text-amber-300 truncate" title={st.mteam_login.last_error}>
                   {st.mteam_login.last_error}
                 </div>
               ) : (
-                <div className="text-slate-500">每日自动网页登录防 40 天删号</div>
+                <div className="text-slate-500 truncate">每日自动登录防删号</div>
               )}
             </div>
 
