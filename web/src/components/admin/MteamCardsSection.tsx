@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowUpDown,
   BarChart3,
   CheckSquare,
@@ -26,6 +28,8 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { ModalShell } from '@/components/ui/ModalShell'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
 const RARITIES = [
   { id: '', label: '全部' },
@@ -53,6 +57,45 @@ interface OrderbookTarget {
   cardId?: number
 }
 
+type CardConfirmState =
+  | {
+      kind: 'sell'
+      cardId: number
+      rarity: string
+      filmName: string
+      netPrice: number
+      pricingLabel: string
+    }
+  | {
+      kind: 'batch_sell'
+      items: Array<{
+        cardId: number
+        netPrice?: number
+        pricingMode: 'fixed' | 'rarity_floor'
+        filmId: string
+        rarity: string
+        provenance: string
+        name: string
+      }>
+      modeDesc: string
+      highRareCount: number
+      highRareList: string[]
+    }
+  | {
+      kind: 'buy'
+      filmId: string
+      rarity: string
+      provenance: string
+      filmName: string
+      price: number
+    }
+  | {
+      kind: 'cancel'
+      orderId: number
+      filmName: string
+      price: number
+    }
+
 export function MteamCardsSection() {
   const qc = useQueryClient()
   const [view, setView] = useState<'inventory' | 'market' | 'orders'>('inventory')
@@ -71,6 +114,8 @@ export function MteamCardsSection() {
   // Orderbook modal target
   const [obTarget, setObTarget] = useState<OrderbookTarget | null>(null)
   const [obTradePrice, setObTradePrice] = useState('')
+  // Unified dark ConfirmDialog state (replaces all native window.confirm calls)
+  const [confirmAct, setConfirmAct] = useState<CardConfirmState | null>(null)
 
   const overviewQ = useQuery({
     queryKey: ['mteam-cards-overview'],
@@ -282,10 +327,14 @@ export function MteamCardsSection() {
   const handleSmartSingleSell = (row: MteamCardInventoryRow) => {
     const manual = Math.round(Number(sellPrices[row.cardId] || 0))
     if (manual >= 1) {
-      if (!window.confirm(`确认按自定义净价挂卖【${row.rarity} · ${row.filmName}】？\n净价：${manual.toLocaleString()}`)) {
-        return
-      }
-      sellMut.mutate({ cardId: row.cardId, netPrice: manual })
+      setConfirmAct({
+        kind: 'sell',
+        cardId: row.cardId,
+        rarity: row.rarity,
+        filmName: row.filmName,
+        netPrice: manual,
+        pricingLabel: '自定义净价',
+      })
       return
     }
 
@@ -294,15 +343,14 @@ export function MteamCardsSection() {
       toast.warning(`当前市场暂无「${row.rarity} 卡」在售挂单，请手动输入售价或先点「刷新行情」`)
       return
     }
-    const p = rInfo.floorAsk
-    if (
-      !window.confirm(
-        `确认按「${row.rarity} 卡当前在售最低价（地板价）」挂卖？\n卡片：${row.rarity} · ${row.filmName}\n净价：${p.toLocaleString()}`,
-      )
-    ) {
-      return
-    }
-    sellMut.mutate({ cardId: row.cardId, netPrice: p })
+    setConfirmAct({
+      kind: 'sell',
+      cardId: row.cardId,
+      rarity: row.rarity,
+      filmName: row.filmName,
+      netPrice: rInfo.floorAsk,
+      pricingLabel: `${row.rarity} 卡当前在售最低价（地板价）`,
+    })
   }
 
   const handleBatchSell = () => {
@@ -365,19 +413,13 @@ export function MteamCardsSection() {
     const highRareFloor = items.filter(
       (it) => it.pricingMode === 'rarity_floor' && ['SR', 'SSR', 'UR'].includes(it.rarity),
     )
-    const rareWarn =
-      highRareFloor.length > 0
-        ? `\n\n⚠️ 注意：包含 ${highRareFloor.length} 张高稀有度卡（${Array.from(new Set(highRareFloor.map((x) => x.rarity))).join('/')}），将按该稀有度全市场最低地板价挂卖，建议确认无误后再继续！`
-        : ''
-
-    if (
-      !window.confirm(
-        `确认启动安全串行批量挂卖？\n共 ${items.length} 张卡片\n定价方式：${modeDesc}\n（后端以每笔 3.5 秒安全节流执行，遇限流自动熔断）${rareWarn}`,
-      )
-    ) {
-      return
-    }
-    batchSellMut.mutate(items)
+    setConfirmAct({
+      kind: 'batch_sell',
+      items,
+      modeDesc,
+      highRareCount: highRareFloor.length,
+      highRareList: Array.from(new Set(highRareFloor.map((x) => x.rarity))),
+    })
   }
 
   const errMsg =
@@ -913,10 +955,14 @@ export function MteamCardsSection() {
                           size="xs"
                           variant="danger"
                           disabled={cancelMut.isPending}
-                          onClick={() => {
-                            if (!window.confirm(`确认撤销挂单 #${o.orderId}（${o.filmName} · ${o.price}）？`)) return
-                            cancelMut.mutate(o.orderId)
-                          }}
+                          onClick={() =>
+                            setConfirmAct({
+                              kind: 'cancel',
+                              orderId: o.orderId,
+                              filmName: o.filmName,
+                              price: o.price,
+                            })
+                          }
                         >
                           撤单
                         </Button>
@@ -959,86 +1005,104 @@ export function MteamCardsSection() {
         })()}
       </div>
 
-      {/* Single-Card Live Orderbook Modal */}
-      {obTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-2xl border border-white/[0.1] bg-[#111520] p-5 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-2">
-              <div>
+      {/* Single-Card Live Orderbook Modal (unified ModalShell) */}
+      <ModalShell
+        open={Boolean(obTarget)}
+        onOpenChange={(v) => {
+          if (!v) setObTarget(null)
+        }}
+        maxWidthClass="md:max-w-lg"
+      >
+        {obTarget && (
+          <>
+            <DialogPrimitive.Title className="sr-only">
+              {obTarget.rarity} · {obTarget.filmName} 实时盘口
+            </DialogPrimitive.Title>
+            <DialogPrimitive.Description className="sr-only">
+              实时盘口深度（卖单 / 买单 / 快捷交易）
+            </DialogPrimitive.Description>
+
+            <div className="h-1 w-full bg-gradient-to-r from-blue-500/70 via-blue-400/30 to-transparent" />
+
+            <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3">
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <Badge variant={rarityBadgeVariant(obTarget.rarity)}>{obTarget.rarity}</Badge>
-                  <h3 className="text-sm font-semibold text-white">{obTarget.filmName}</h3>
+                  <h3 className="truncate text-base font-semibold text-white">{obTarget.filmName}</h3>
                 </div>
-                <p className="mt-0.5 text-[11px] text-slate-400">
-                  实时盘口深度（卖单 / 买单 / 近期成交）
+                <p className="mt-0.5 text-xs text-slate-400">
+                  实时盘口深度（卖单 / 买单 / 快捷下单）
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setObTarget(null)}
-                className="text-slate-400 hover:text-white cursor-pointer"
+                aria-label="关闭"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/[0.06] text-slate-300 hover:bg-white/[0.12] hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {obQ.isLoading ? (
-              <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在查询实时盘口…
-              </div>
-            ) : !obQ.data?.ok ? (
-              <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
-                {obQ.data?.error || '查询盘口失败'}
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16] p-3 space-y-1.5">
-                  <div className="font-medium text-emerald-300">在售卖单（由低到高）</div>
-                  {obQ.data.asks.length === 0 ? (
-                    <div className="text-slate-500">暂无卖单</div>
-                  ) : (
-                    obQ.data.asks.slice(0, 6).map((a, idx) => (
-                      <div key={idx} className="flex items-center justify-between tnum">
-                        <button
-                          type="button"
-                          onClick={() => setObTradePrice(String(obTarget.cardId ? Math.max(1, a.price - 1) : a.price))}
-                          className="text-emerald-300 hover:underline cursor-pointer"
-                          title="点击填入此价格"
-                        >
-                          {a.price}
-                        </button>
-                        <span className="text-slate-400">× {a.qty}</span>
-                      </div>
-                    ))
-                  )}
+            <div className="flex-1 overflow-y-auto px-5 pb-4">
+              {obQ.isLoading ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  正在查询实时盘口…
                 </div>
+              ) : !obQ.data?.ok ? (
+                <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+                  {obQ.data?.error || '查询盘口失败'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-2xl border border-white/[0.06] bg-[#0B0E16] p-3.5 space-y-1.5">
+                    <div className="font-medium text-emerald-300">在售卖单（由低到高）</div>
+                    {obQ.data.asks.length === 0 ? (
+                      <div className="text-slate-500">暂无卖单</div>
+                    ) : (
+                      obQ.data.asks.slice(0, 6).map((a, idx) => (
+                        <div key={idx} className="flex items-center justify-between tnum">
+                          <button
+                            type="button"
+                            onClick={() => setObTradePrice(String(obTarget.cardId ? Math.max(1, a.price - 1) : a.price))}
+                            className="text-emerald-300 hover:underline cursor-pointer"
+                            title="点击填入此价格"
+                          >
+                            {a.price}
+                          </button>
+                          <span className="text-slate-400">× {a.qty}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
 
-                <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16] p-3 space-y-1.5">
-                  <div className="font-medium text-sky-300">求购买单（由高到低）</div>
-                  {obQ.data.bids.length === 0 ? (
-                    <div className="text-slate-500">暂无买单</div>
-                  ) : (
-                    obQ.data.bids.slice(0, 6).map((b, idx) => (
-                      <div key={idx} className="flex items-center justify-between tnum">
-                        <button
-                          type="button"
-                          onClick={() => setObTradePrice(String(b.price))}
-                          className="text-sky-300 hover:underline cursor-pointer"
-                          title="点击填入此价格"
-                        >
-                          {b.price}
-                        </button>
-                        <span className="text-slate-400">× {b.qty}</span>
-                      </div>
-                    ))
-                  )}
+                  <div className="rounded-2xl border border-white/[0.06] bg-[#0B0E16] p-3.5 space-y-1.5">
+                    <div className="font-medium text-sky-300">求购买单（由高到低）</div>
+                    {obQ.data.bids.length === 0 ? (
+                      <div className="text-slate-500">暂无买单</div>
+                    ) : (
+                      obQ.data.bids.slice(0, 6).map((b, idx) => (
+                        <div key={idx} className="flex items-center justify-between tnum">
+                          <button
+                            type="button"
+                            onClick={() => setObTradePrice(String(b.price))}
+                            className="text-sky-300 hover:underline cursor-pointer"
+                            title="点击填入此价格"
+                          >
+                            {b.price}
+                          </button>
+                          <span className="text-slate-400">× {b.qty}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Quick Trade Footer inside Orderbook */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-black/20 px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <Input
                   type="number"
@@ -1071,8 +1135,14 @@ export function MteamCardsSection() {
                     onClick={() => {
                       const p = Math.round(Number(obTradePrice || 0))
                       if (p < 1) return toast.error('请填写正整数净价')
-                      if (!window.confirm(`确认挂卖【${obTarget.rarity} · ${obTarget.filmName}】，净价 ${p}？`)) return
-                      sellMut.mutate({ cardId: obTarget.cardId!, netPrice: p })
+                      setConfirmAct({
+                        kind: 'sell',
+                        cardId: obTarget.cardId!,
+                        rarity: obTarget.rarity,
+                        filmName: obTarget.filmName,
+                        netPrice: p,
+                        pricingLabel: '盘口自定义净价',
+                      })
                     }}
                   >
                     一键挂卖此卡
@@ -1084,11 +1154,12 @@ export function MteamCardsSection() {
                     onClick={() => {
                       const p = Math.round(Number(obTradePrice || obQ.data?.lowestAsk || 0))
                       if (p < 1) return toast.error('请填写买入价格')
-                      if (!window.confirm(`确认以 ${p} 买入【${obTarget.rarity} · ${obTarget.filmName}】？`)) return
-                      buyMut.mutate({
+                      setConfirmAct({
+                        kind: 'buy',
                         filmId: obTarget.filmId,
                         rarity: obTarget.rarity,
                         provenance: obTarget.provenance,
+                        filmName: obTarget.filmName,
                         price: p,
                       })
                     }}
@@ -1098,9 +1169,160 @@ export function MteamCardsSection() {
                 )}
               </div>
             </div>
+          </>
+        )}
+      </ModalShell>
+
+      {/* Unified Dark Cinema ConfirmDialog (replaces all native browser confirm dialogs) */}
+      <ConfirmDialog
+        open={Boolean(confirmAct)}
+        onOpenChange={(v) => {
+          if (!v) setConfirmAct(null)
+        }}
+        tone={
+          confirmAct?.kind === 'cancel'
+            ? 'danger'
+            : confirmAct?.kind === 'batch_sell' && confirmAct.highRareCount > 0
+              ? 'warn'
+              : 'default'
+        }
+        icon={
+          confirmAct?.kind === 'cancel' ? (
+            <AlertTriangle className="h-5 w-5 text-red-400" />
+          ) : confirmAct?.kind === 'batch_sell' && confirmAct.highRareCount > 0 ? (
+            <AlertTriangle className="h-5 w-5 text-amber-400" />
+          ) : confirmAct?.kind === 'buy' ? (
+            <ShoppingBag className="h-5 w-5 text-blue-400" />
+          ) : (
+            <Tag className="h-5 w-5 text-blue-400" />
+          )
+        }
+        title={
+          confirmAct?.kind === 'sell'
+            ? '确认挂卖卡片'
+            : confirmAct?.kind === 'batch_sell'
+              ? '确认启动批量挂卖'
+              : confirmAct?.kind === 'buy'
+                ? '确认买入卡片'
+                : '确认撤销挂单'
+        }
+        description={
+          confirmAct?.kind === 'sell'
+            ? `将按「${confirmAct.pricingLabel}」提交挂单`
+            : confirmAct?.kind === 'batch_sell'
+              ? '后端将以每笔 3.5 秒安全串行节流执行，遇限流自动熔断'
+              : confirmAct?.kind === 'buy'
+                ? '提交后将按指定价格向市场发起买入'
+                : '撤单后该挂单将立即从市场下架'
+        }
+        confirmLabel={
+          confirmAct?.kind === 'sell'
+            ? '确认挂卖'
+            : confirmAct?.kind === 'batch_sell'
+              ? `开始挂卖 (${confirmAct.items.length} 张)`
+              : confirmAct?.kind === 'buy'
+                ? '确认买入'
+                : '确认撤单'
+        }
+        pending={sellMut.isPending || batchSellMut.isPending || buyMut.isPending || cancelMut.isPending}
+        onConfirm={() => {
+          if (!confirmAct) return
+          if (confirmAct.kind === 'sell') {
+            sellMut.mutate(
+              { cardId: confirmAct.cardId, netPrice: confirmAct.netPrice },
+              { onSettled: () => setConfirmAct(null) },
+            )
+          } else if (confirmAct.kind === 'batch_sell') {
+            batchSellMut.mutate(confirmAct.items, { onSettled: () => setConfirmAct(null) })
+          } else if (confirmAct.kind === 'buy') {
+            buyMut.mutate(
+              {
+                filmId: confirmAct.filmId,
+                rarity: confirmAct.rarity,
+                provenance: confirmAct.provenance,
+                price: confirmAct.price,
+              },
+              { onSettled: () => setConfirmAct(null) },
+            )
+          } else if (confirmAct.kind === 'cancel') {
+            cancelMut.mutate(confirmAct.orderId, { onSettled: () => setConfirmAct(null) })
+          }
+        }}
+      >
+        {confirmAct?.kind === 'sell' && (
+          <div className="rounded-2xl border border-white/[0.08] bg-[#0B0E16] p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">卡片</span>
+              <span className="flex items-center gap-1.5 font-medium text-slate-100">
+                <Badge variant={rarityBadgeVariant(confirmAct.rarity)}>{confirmAct.rarity}</Badge>
+                {confirmAct.filmName}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">挂卖净价</span>
+              <span className="tnum text-sm font-semibold text-amber-300">
+                {confirmAct.netPrice.toLocaleString()}
+              </span>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+        {confirmAct?.kind === 'batch_sell' && (
+          <div className="space-y-2.5 text-xs">
+            <div className="rounded-2xl border border-white/[0.08] bg-[#0B0E16] p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">挂卖数量</span>
+                <span className="tnum font-semibold text-white">{confirmAct.items.length} 张</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">定价方式</span>
+                <span className="text-right font-medium text-amber-300">{confirmAct.modeDesc}</span>
+              </div>
+            </div>
+            {confirmAct.highRareCount > 0 && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-200">
+                注意：本批次包含 <strong>{confirmAct.highRareCount}</strong> 张高稀有度卡（
+                {confirmAct.highRareList.join(' / ')}），将按该稀有度全市场最低地板价挂卖，建议核对无误后再继续。
+              </div>
+            )}
+          </div>
+        )}
+
+        {confirmAct?.kind === 'buy' && (
+          <div className="rounded-2xl border border-white/[0.08] bg-[#0B0E16] p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">卡片</span>
+              <span className="flex items-center gap-1.5 font-medium text-slate-100">
+                <Badge variant={rarityBadgeVariant(confirmAct.rarity)}>{confirmAct.rarity}</Badge>
+                {confirmAct.filmName}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">买入单价</span>
+              <span className="tnum text-sm font-semibold text-emerald-300">
+                {confirmAct.price.toLocaleString()}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {confirmAct?.kind === 'cancel' && (
+          <div className="rounded-2xl border border-white/[0.08] bg-[#0B0E16] p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">挂单编号</span>
+              <span className="tnum font-medium text-slate-200">#{confirmAct.orderId}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">卡片</span>
+              <span className="font-medium text-slate-100">{confirmAct.filmName}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">挂单价</span>
+              <span className="tnum font-semibold text-amber-300">{confirmAct.price.toLocaleString()}</span>
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   )
 }
