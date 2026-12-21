@@ -98,7 +98,7 @@ export function MteamCardsSection() {
     queryKey: ['mteam-cards-rarity-avg'],
     queryFn: () => api.mteamCardsRarityAvg(false),
     enabled: view === 'inventory',
-    staleTime: 30_000,
+    staleTime: 120_000,
     retry: false,
   })
 
@@ -160,12 +160,14 @@ export function MteamCardsSection() {
   const batchJob = batchQ.data?.batch || overviewQ.data?.batch
   const rarityMap = rarityAvgQ.data?.rarities || {}
 
-  const refreshCurrent = () => {
+  const refreshCurrent = (includeRarity = true) => {
     void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
     void qc.invalidateQueries({ queryKey: ['mteam-cards-batch'] })
     if (view === 'inventory') {
       void qc.invalidateQueries({ queryKey: ['mteam-cards-inventory'] })
-      void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-avg'] })
+      if (includeRarity) {
+        void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-avg'] })
+      }
       setCardQuotes({})
     }
     if (view === 'market') void qc.invalidateQueries({ queryKey: ['mteam-cards-market'] })
@@ -182,7 +184,7 @@ export function MteamCardsSection() {
         delete next[vars.cardId]
         return next
       })
-      refreshCurrent()
+      refreshCurrent(false)
       if (obTarget?.cardId === vars.cardId) setObTarget(null)
     },
     onError: (e: Error) => toast.error(e.message || '挂卖失败'),
@@ -499,7 +501,7 @@ export function MteamCardsSection() {
         </div>
         <div className="flex items-center gap-2">
           <Badge variant="ok">复用 M-Team API Key · 免额外配置</Badge>
-          <Button size="sm" variant="secondary" onClick={refreshCurrent}>
+          <Button size="sm" variant="secondary" onClick={() => refreshCurrent(true)}>
             <RefreshCw className="h-3.5 w-3.5" />
             刷新行情
           </Button>

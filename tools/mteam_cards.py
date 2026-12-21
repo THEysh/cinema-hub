@@ -28,10 +28,15 @@ _UA = (
 )
 
 _LOCK = threading.RLock()
+_API_PACE_LOCK = threading.Lock()
 _CACHE: Dict[str, Tuple[float, Any]] = {}
+_LAST_API_TS = 0.0
+_API_MIN_GAP_SEC = 1.1       # 全局卡市请求最小间隔（匀速发出，避免并发突发撞 M-Team 频控）
+_COOLDOWN_UNTIL = 0.0        # 触发限流后的全局冷却截止时间戳
 _LAST_WRITE_TS = 0.0
-_WRITE_MIN_GAP_SEC = 1.5
-_BATCH_DELAY_SEC = 2.0
+_WRITE_MIN_GAP_SEC = 2.0
+_BATCH_DELAY_SEC = 3.5       # 批量挂卖每笔间隔（3.5s 稳态节奏，大幅降低触发写接口限流概率）
+_BATCH_RETRY_DELAYS: Tuple[float, ...] = (10.0, 20.0)  # 批量卖遇偶发限流自动退避等待秒数（最多重试 2 次）
 _BATCH_MAX_ITEMS = 60
 
 _BATCH_JOB: Dict[str, Any] = {
@@ -117,12 +122,34 @@ def _cache_invalidate_prefix(*prefixes: str) -> None:
                 _CACHE.pop(k, None)
 
 
+def _is_rate_limit_err(msg: str) -> bool:
+    s = str(msg or "")
+    return any(k in s for k in ("限流", "频繁", "頻繁", "429", "too many", "rate limit"))
+
+
+def _pace_api_request() -> None:
+    """全局匀速节流：确保发往 M-Team /api/pt-card/* 的所有读写请求串行间隔 >= _API_MIN_GAP_SEC。"""
+    global _LAST_API_TS
+    if _API_MIN_GAP_SEC <= 0:
+        return
+    with _API_PACE_LOCK:
+        now = time.time()
+        wait = max(0.0, _LAST_API_TS + _API_MIN_GAP_SEC - now)
+        if _COOLDOWN_UNTIL > now:
+            wait = max(wait, min(15.0, _COOLDOWN_UNTIL - now))
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_API_TS = time.time()
+
+
 def _post_card_api(path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 12.0) -> Dict[str, Any]:
-    """统一调用 M-Team /api/pt-card/* JSON 接口（三入口自动容错）。"""
+    """统一调用 M-Team /api/pt-card/* JSON 接口（全局匀速节流 + 三入口自动容错）。"""
+    global _COOLDOWN_UNTIL
     api_key = _get_api_key()
     if not api_key:
         raise RuntimeError("尚未配置 M-Team API Key，请先在「系统设置 → M-Team 馒头 PT」填写并保存")
 
+    _pace_api_request()
     raw_body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
     ctx = create_tls_context()
     headers = {
@@ -146,6 +173,9 @@ def _post_card_api(path: str, payload: Optional[Dict[str, Any]] = None, timeout:
                 pass
             if he.code == 401:
                 raise RuntimeError("M-Team API Key 无效或已过期（HTTP 401）") from he
+            if he.code == 429:
+                _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
+                raise RuntimeError("馒头接口触发限流（HTTP 429 请求过于频繁），请稍等片刻再试") from he
             if he.code == 403 and ("<html" in body_txt.lower() or "forbidden" in body_txt.lower()):
                 last_err = f"{host} 返回地区/WAF 403"
                 continue
@@ -159,6 +189,7 @@ def _post_card_api(path: str, payload: Optional[Dict[str, Any]] = None, timeout:
         if code != "0":
             msg = str(data.get("message") or f"code={code}")
             if "頻繁" in msg or "频繁" in msg:
+                _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + 8.0)
                 raise RuntimeError("馒头接口触发限流（请求过于频繁），请稍等片刻再试")
             raise RuntimeError(msg)
         return data
@@ -482,90 +513,104 @@ def get_rarity_recent_avg(
     rarities: Optional[List[str]] = None,
     limit: int = 5,
     force: bool = False,
+    include_floor: bool = True,
+    include_avg: bool = True,
 ) -> Dict[str, Any]:
     """查询各稀有度的：
     1) 当前市场在售最低价（floorAsk，来自 /pt-card/market/list sort=PRICE_ASC）；
     2) 最近 N 笔（默认 5 笔）真实成交均价（avg，来自 /pt-card/market/tradeHistory）。
+
+    ★ 按「单个稀有度」独立缓存 120s：页面刚加载过全量 5 个稀有度后，
+      批量卖卡按单稀有度查询 100% 命中缓存，零额外站方请求。
     """
     limit = max(1, min(20, int(limit or 5)))
     want = [str(r or "").strip().upper() for r in (rarities or list(_DEFAULT_RARITIES)) if str(r or "").strip()]
     if not want:
         want = list(_DEFAULT_RARITIES)
-    ck = f"ravg:{','.join(want)}:{limit}"
-    if not force:
-        hit = _cache_get(ck, 30.0)
-        if hit is not None:
-            return hit
 
     out_map: Dict[str, Any] = {}
     for rar in want:
         floor_ask: Optional[int] = None
         floor_film = ""
-        try:
-            m_resp = _post_card_api("/pt-card/market/list", {
-                "rarity": rar,
-                "pageNumber": 1,
-                "pageSize": 5,
-                "sort": "PRICE_ASC",
-            })
-            m_rows = (m_resp.get("data") or {}).get("data") or []
-            for mr in m_rows:
-                if not isinstance(mr, dict):
-                    continue
-                la = _to_int(mr.get("lowestAsk"), 0)
-                if la > 0 and (floor_ask is None or la < floor_ask):
-                    floor_ask = la
-                    floor_film = str(mr.get("filmName") or "")
-        except Exception:  # noqa: BLE001
-            floor_ask = None
+        if include_floor:
+            f_ck = f"rfloor:{rar}"
+            f_hit = None if force else _cache_get(f_ck, 120.0)
+            if f_hit is not None:
+                floor_ask = f_hit.get("floorAsk")
+                floor_film = str(f_hit.get("floorFilm") or "")
+            else:
+                try:
+                    m_resp = _post_card_api("/pt-card/market/list", {
+                        "rarity": rar,
+                        "pageNumber": 1,
+                        "pageSize": 5,
+                        "sort": "PRICE_ASC",
+                    })
+                    m_rows = (m_resp.get("data") or {}).get("data") or []
+                    for mr in m_rows:
+                        if not isinstance(mr, dict):
+                            continue
+                        la = _to_int(mr.get("lowestAsk"), 0)
+                        if la > 0 and (floor_ask is None or la < floor_ask):
+                            floor_ask = la
+                            floor_film = str(mr.get("filmName") or "")
+                    _cache_set(f_ck, {"floorAsk": floor_ask, "floorFilm": floor_film})
+                except Exception:  # noqa: BLE001
+                    floor_ask = None
 
-        try:
-            resp = _post_card_api("/pt-card/market/tradeHistory", {
-                "rarity": rar,
-                "pageNumber": 1,
-                "pageSize": limit,
-            })
-            rows = (resp.get("data") or {}).get("data") or []
-            prices = [_to_int(r.get("price"), 0) for r in rows if isinstance(r, dict) and _to_int(r.get("price"), 0) > 0]
-            trades = [
-                {
-                    "price": _to_int(r.get("price"), 0),
-                    "filmName": str(r.get("filmName") or ""),
-                    "tradedAt": str(r.get("tradedAt") or r.get("createdDate") or ""),
-                }
-                for r in rows[:limit]
-                if isinstance(r, dict)
-            ]
-            out_map[rar] = {
-                "rarity": rar,
-                "floorAsk": floor_ask,
-                "floorFilm": floor_film,
-                "hasTrades": bool(prices),
-                "count": len(prices),
-                "avg": int(round(sum(prices) / len(prices))) if prices else None,
-                "min": min(prices) if prices else None,
-                "max": max(prices) if prices else None,
-                "prices": prices,
-                "trades": trades,
-            }
-        except Exception as exc:  # noqa: BLE001
-            out_map[rar] = {
-                "rarity": rar,
-                "floorAsk": floor_ask,
-                "floorFilm": floor_film,
-                "hasTrades": False,
-                "count": 0,
-                "avg": None,
-                "min": None,
-                "max": None,
-                "prices": [],
-                "trades": [],
-                "error": str(exc),
-            }
+        avg_data: Dict[str, Any] = {
+            "hasTrades": False,
+            "count": 0,
+            "avg": None,
+            "min": None,
+            "max": None,
+            "prices": [],
+            "trades": [],
+        }
+        if include_avg:
+            a_ck = f"ravg1:{rar}:{limit}"
+            a_hit = None if force else _cache_get(a_ck, 120.0)
+            if a_hit is not None:
+                avg_data = dict(a_hit)
+            else:
+                try:
+                    resp = _post_card_api("/pt-card/market/tradeHistory", {
+                        "rarity": rar,
+                        "pageNumber": 1,
+                        "pageSize": limit,
+                    })
+                    rows = (resp.get("data") or {}).get("data") or []
+                    prices = [_to_int(r.get("price"), 0) for r in rows if isinstance(r, dict) and _to_int(r.get("price"), 0) > 0]
+                    trades = [
+                        {
+                            "price": _to_int(r.get("price"), 0),
+                            "filmName": str(r.get("filmName") or ""),
+                            "tradedAt": str(r.get("tradedAt") or r.get("createdDate") or ""),
+                        }
+                        for r in rows[:limit]
+                        if isinstance(r, dict)
+                    ]
+                    avg_data = {
+                        "hasTrades": bool(prices),
+                        "count": len(prices),
+                        "avg": int(round(sum(prices) / len(prices))) if prices else None,
+                        "min": min(prices) if prices else None,
+                        "max": max(prices) if prices else None,
+                        "prices": prices,
+                        "trades": trades,
+                    }
+                    _cache_set(a_ck, avg_data)
+                except Exception as exc:  # noqa: BLE001
+                    avg_data["error"] = str(exc)
 
-    out = {"ok": True, "limit": limit, "rarities": out_map}
-    _cache_set(ck, out)
-    return out
+        out_map[rar] = {
+            "rarity": rar,
+            "floorAsk": floor_ask,
+            "floorFilm": floor_film,
+            **avg_data,
+        }
+
+    return {"ok": True, "limit": limit, "rarities": out_map}
 
 
 def get_card_trade_quote(
@@ -727,69 +772,98 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
             _BATCH_JOB["updated_at"] = int(time.time())
         price = _to_int(it.get("netPrice"), 0)
         mode = str(it.get("pricingMode") or "fixed").strip().lower()
-        try:
-            if price < 1:
-                if mode == "rarity_floor":
-                    rar = str(it.get("rarity") or "").upper()
-                    if f"floor:{rar}" not in rarity_avg_cache:
-                        r_res = get_rarity_recent_avg([rar], limit=5, force=False)
-                        rarity_avg_cache[f"floor:{rar}"] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
-                    price = _to_int(rarity_avg_cache.get(f"floor:{rar}"), 0)
-                    if price < 1:
-                        raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价，已跳过")
-                elif mode == "rarity_avg5":
-                    rar = str(it.get("rarity") or "").upper()
-                    if rar not in rarity_avg_cache:
-                        r_res = get_rarity_recent_avg([rar], limit=5, force=False)
-                        rarity_avg_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("avg")
-                    price = _to_int(rarity_avg_cache.get(rar), 0)
-                    if price < 1:
-                        raise ValueError(f"{rar} 卡暂无最近成交记录，无法计算近 5 笔均价，已跳过")
-                elif mode == "card_min_trade":
-                    q = get_card_trade_quote(
-                        str(it.get("filmId") or ""),
-                        str(it.get("rarity") or ""),
-                        str(it.get("provenance") or "real"),
-                    )
-                    price = _to_int(q.get("minPrice"), 0)
-                    if price < 1:
-                        raise ValueError("该卡暂无最近成交记录，已跳过")
-                else:
-                    raise ValueError("未指定有效售价")
+        max_attempts = 1 + len(_BATCH_RETRY_DELAYS)
+        for attempt in range(max_attempts):
+            try:
+                if price < 1:
+                    if mode == "rarity_floor":
+                        rar = str(it.get("rarity") or "").upper()
+                        if f"floor:{rar}" not in rarity_avg_cache:
+                            r_res = get_rarity_recent_avg(
+                                [rar], limit=5, force=False, include_floor=True, include_avg=False,
+                            )
+                            rarity_avg_cache[f"floor:{rar}"] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
+                        price = _to_int(rarity_avg_cache.get(f"floor:{rar}"), 0)
+                        if price < 1:
+                            raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价，已跳过")
+                    elif mode == "rarity_avg5":
+                        rar = str(it.get("rarity") or "").upper()
+                        if rar not in rarity_avg_cache:
+                            r_res = get_rarity_recent_avg(
+                                [rar], limit=5, force=False, include_floor=False, include_avg=True,
+                            )
+                            rarity_avg_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("avg")
+                        price = _to_int(rarity_avg_cache.get(rar), 0)
+                        if price < 1:
+                            raise ValueError(f"{rar} 卡暂无最近成交记录，无法计算近 5 笔均价，已跳过")
+                    elif mode == "card_min_trade":
+                        q = get_card_trade_quote(
+                            str(it.get("filmId") or ""),
+                            str(it.get("rarity") or ""),
+                            str(it.get("provenance") or "real"),
+                        )
+                        price = _to_int(q.get("minPrice"), 0)
+                        if price < 1:
+                            raise ValueError("该卡暂无最近成交记录，已跳过")
+                    else:
+                        raise ValueError("未指定有效售价")
 
-            sell_card(it["cardId"], price, bypass_cooldown=True)
-            entry = {
-                "cardId": it["cardId"],
-                "name": str(it.get("name") or ""),
-                "netPrice": price,
-                "ok": True,
-                "error": "",
-            }
-            with _LOCK:
-                _BATCH_JOB["ok_count"] += 1
-                _BATCH_JOB["done"] += 1
-                _BATCH_JOB["results"].append(entry)
-                _BATCH_JOB["updated_at"] = int(time.time())
-        except Exception as exc:  # noqa: BLE001
-            err_s = str(exc)
-            entry = {
-                "cardId": it["cardId"],
-                "name": str(it.get("name") or ""),
-                "netPrice": price,
-                "ok": False,
-                "error": err_s,
-            }
-            with _LOCK:
-                _BATCH_JOB["fail_count"] += 1
-                _BATCH_JOB["done"] += 1
-                _BATCH_JOB["results"].append(entry)
-                _BATCH_JOB["updated_at"] = int(time.time())
-                # 触发限流或鉴权错误时立即熔断，保护账号安全
-                if "限流" in err_s or "频繁" in err_s or "頻繁" in err_s or "401" in err_s:
-                    _BATCH_JOB["state"] = "error"
-                    _BATCH_JOB["error"] = f"已自动熔断停止：{err_s}"
-                    _BATCH_JOB["current"] = ""
-                    return
+                sell_card(it["cardId"], price, bypass_cooldown=True)
+                entry = {
+                    "cardId": it["cardId"],
+                    "name": str(it.get("name") or ""),
+                    "netPrice": price,
+                    "ok": True,
+                    "error": "",
+                }
+                with _LOCK:
+                    _BATCH_JOB["ok_count"] += 1
+                    _BATCH_JOB["done"] += 1
+                    _BATCH_JOB["results"].append(entry)
+                    _BATCH_JOB["updated_at"] = int(time.time())
+                break
+            except Exception as exc:  # noqa: BLE001
+                err_s = str(exc)
+                # 偶发触发站方限流时，自动退避等待后重试（最多 2 次），避免刚卖 1~2 张就整批熔断
+                if _is_rate_limit_err(err_s) and attempt < len(_BATCH_RETRY_DELAYS):
+                    wait_s = _BATCH_RETRY_DELAYS[attempt]
+                    card_label = str(it.get("name") or f"卡片 #{it['cardId']}")
+                    with _LOCK:
+                        _BATCH_JOB["current"] = f"{card_label}（触发限流，{int(wait_s)}s 后自动重试）"
+                        _BATCH_JOB["updated_at"] = int(time.time())
+                    # 分段 sleep 以便用户点击「停止」能及时响应
+                    slept = 0.0
+                    while slept < wait_s:
+                        with _LOCK:
+                            if _BATCH_JOB["stop_requested"]:
+                                _BATCH_JOB["state"] = "stopped"
+                                _BATCH_JOB["current"] = ""
+                                _BATCH_JOB["updated_at"] = int(time.time())
+                                return
+                        step = min(0.5, wait_s - slept)
+                        time.sleep(step)
+                        slept += step
+                    continue
+
+                entry = {
+                    "cardId": it["cardId"],
+                    "name": str(it.get("name") or ""),
+                    "netPrice": price,
+                    "ok": False,
+                    "error": err_s,
+                }
+                with _LOCK:
+                    _BATCH_JOB["fail_count"] += 1
+                    _BATCH_JOB["done"] += 1
+                    _BATCH_JOB["results"].append(entry)
+                    _BATCH_JOB["updated_at"] = int(time.time())
+                    # 连续退避重试仍限流，或遇到鉴权失效时，安全熔断停止
+                    if _is_rate_limit_err(err_s) or "401" in err_s:
+                        _BATCH_JOB["state"] = "error"
+                        _BATCH_JOB["error"] = f"已自动熔断停止：{err_s}"
+                        _BATCH_JOB["current"] = ""
+                        return
+                break
         if idx + 1 < len(items):
             time.sleep(_BATCH_DELAY_SEC)
 

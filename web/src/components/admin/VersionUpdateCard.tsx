@@ -152,7 +152,7 @@ export function VersionUpdateCard() {
     }
   }
 
-  const curVer = data?.current_version || '2.5.3'
+  const curVer = data?.current_version || '2.5.4'
   const latestVer = data?.latest_version || ''
   const hasUpdate = Boolean(data?.has_update)
   const displayCmd = manualCmd || data?.update_cmd || ''

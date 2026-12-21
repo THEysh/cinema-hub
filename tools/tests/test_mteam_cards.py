@@ -88,12 +88,15 @@ class TestMteamCards(unittest.TestCase):
 
         def fake_post(path, payload=None, timeout=12.0):
             calls.append((path, dict(payload or {})))
-            if len(calls) == 2:
+            # 第 2 张卡连续限流（1 次首次 + 2 次退避重试），应在第 2 张重试耗尽后熔断，绝不打第 3 张
+            if payload and payload.get("cardId") == 102:
                 raise RuntimeError("馒头接口触发限流（请求过于频繁），请稍等片刻再试")
             return {"code": "0", "data": {"id": 999}}
 
         old_delay = mc._BATCH_DELAY_SEC
+        old_retries = mc._BATCH_RETRY_DELAYS
         mc._BATCH_DELAY_SEC = 0.01
+        mc._BATCH_RETRY_DELAYS = (0.01, 0.01)
         try:
             with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
                 r = mc.start_batch_sell([
@@ -102,8 +105,7 @@ class TestMteamCards(unittest.TestCase):
                     {"cardId": 103, "netPrice": 3989, "name": "卡3"},
                 ])
                 self.assertTrue(r["ok"])
-                # 等待后台线程跑完（第 2 张限流后应自动熔断，绝不打第 3 张）
-                for _ in range(50):
+                for _ in range(80):
                     st = mc.get_batch_status()
                     if st["state"] != "running":
                         break
@@ -112,9 +114,38 @@ class TestMteamCards(unittest.TestCase):
             self.assertEqual(st["state"], "error")
             self.assertEqual(st["ok_count"], 1)
             self.assertEqual(st["fail_count"], 1)
-            self.assertEqual(len(calls), 2)
+            # 卡1 成功 1 次 + 卡2 首次及 2 次重试共 3 次 = 4 次，绝不触碰卡3
+            self.assertEqual([c[1].get("cardId") for c in calls], [101, 102, 102, 102])
+
+            # 偶发 1 次限流后自动退避重试成功，整批应顺利完成
+            calls.clear()
+            hit_once = {"n": 0}
+
+            def fake_post_transient(path, payload=None, timeout=12.0):
+                calls.append((path, dict(payload or {})))
+                if payload and payload.get("cardId") == 202 and hit_once["n"] == 0:
+                    hit_once["n"] += 1
+                    raise RuntimeError("馒头接口触发限流（请求过于频繁），请稍等片刻再试")
+                return {"code": "0", "data": {"id": 999}}
+
+            with mock.patch.object(mc, "_post_card_api", side_effect=fake_post_transient):
+                r2 = mc.start_batch_sell([
+                    {"cardId": 201, "netPrice": 3989, "name": "卡A"},
+                    {"cardId": 202, "netPrice": 3989, "name": "卡B"},
+                ])
+                self.assertTrue(r2["ok"])
+                for _ in range(80):
+                    st2 = mc.get_batch_status()
+                    if st2["state"] != "running":
+                        break
+                    time.sleep(0.02)
+            st2 = mc.get_batch_status()
+            self.assertEqual(st2["state"], "done")
+            self.assertEqual(st2["ok_count"], 2)
+            self.assertEqual(st2["fail_count"], 0)
         finally:
             mc._BATCH_DELAY_SEC = old_delay
+            mc._BATCH_RETRY_DELAYS = old_retries
 
     def test_rarity_recent_avg_and_card_min_trade_quote(self):
         sell_calls = []
