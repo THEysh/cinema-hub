@@ -57,7 +57,6 @@ import zlib
 from concurrent.futures import (ThreadPoolExecutor, as_completed, wait,
                                 FIRST_COMPLETED, TimeoutError as FuturesTimeout)
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from xml.etree import ElementTree as ET
 
 import adult_poster
 import brush
@@ -7891,7 +7890,6 @@ def btih_of(url):
 # → 前端显示「已加入下载队列」，实际队列里什么都没有（2026-11-18 实测
 # `hello world` / `magnet:?xt=urn:btih:zz` / `ftp://…` 全是假成功）。
 # 所以入口先过一遍协议与 info hash，别让垃圾走到 qB 那一步。
-_MAGNET_BTIH = re.compile(r"(?i)btih:([0-9a-f]{40}|[a-z2-7]{32})")
 
 
 def link_problem(url):
@@ -15268,17 +15266,6 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "not found", "text/plain; charset=utf-8")
 
 
-_sync_skip_log = {"ts": 0.0}
-
-
-def _sync_skip(msg):
-    """qB 不可用要重试，但别每 2 秒刷一行日志。"""
-    now = time.time()
-    if now - _sync_skip_log["ts"] >= 60:
-        _sync_skip_log["ts"] = now
-        print(msg)
-
-
 def _split_purge_hashes(hashes, srcs):
     """把待删的 hash 分成「可以连文件一起删」与「还被别的记录依赖」两批。
 
@@ -15646,12 +15633,6 @@ def _qb_files_cached(h):
     return rows
 
 
-_JF_PATHS = {"at": 0.0, "val": None, "ttl": 30.0}
-
-
-_QB_FMAP = {"at": 0.0, "val": None, "ttl": 30.0}
-
-
 # 第 4 边影子核对的间隔（秒）。默认 3600：Jellyfin 的库不会每分钟变，而核对要
 # 读 Jellyfin 全库 + 走一遍 media（实测 16 秒上下），每小时一次是「够早发现」和
 # 「别自己跟自己抢 I/O」之间的折中。
@@ -15694,11 +15675,6 @@ def _shadow_watch_loop():
         _sleep(SHADOW_SEC)
 
 
-# 「移入下载区」的判重名 + 挪动要原子：os.replace 会静默覆盖，
-# 两个请求同时点会把对方刚挪过去的那份盖掉。
-_MOVE_LOCK = threading.Lock()
-
-
 def _recon_log(rows):
     """审计日志：谁在什么时候动了哪些文件（追加写，永不删改）。"""
     if not rows:
@@ -15730,9 +15706,6 @@ def _resume_loop():
 
 
 _QB_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
-# 剧集落点里一定有 `Season NN` 这一段（单集 / 多文件两条入库分支都会建）。
-# 存量记录补判「是不是平铺进去的」就靠它（第二十八轮）。
-_SEASON_SEG = re.compile(r"(?i)^season\s*\d+$")
 
 
 def _merge_qb_state(files, ih):
@@ -16246,23 +16219,6 @@ def preview_image(task):
     if body is None:
         return 502, None, {"ok": False, "error": "读这张图失败（可能已被清理）"}
     return 200, ctype, body
-
-
-_QB_TOTAL = {"at": 0.0, "val": {}, "ttl": 20.0}
-
-
-CHECK_TTL = 30.0
-_check_lock = threading.Lock()
-
-
-_EFFECT = {
-    "a": "修 = 重新校验重下（会按 qB 现有优先级把整包下回来）；"
-         "删 = 种子 + 盘上残留 + 入库记录一起清（走回收站）",
-    "b": "修 = 把剩下没下的文件设回「下载」并补齐；"
-         "删 = 种子 + 盘上文件 + 入库记录一起清（走回收站）",
-    "c": "删 = 记录摘掉、下载区源文件进回收站，库里已经硬链好的那份不受影响",
-    "g": "修 = 按种子仓库里的原样重加（只下没的，加完再体检补链）",
-}
 
 
 def _config_selfcheck():

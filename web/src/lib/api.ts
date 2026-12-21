@@ -1459,7 +1459,6 @@ export const api = {
     ),
   subs: () => apiFetch<SubsListResp>('/api/subs'),
   subStatus: () => apiFetch<SubStatusResp>('/api/subs/status'),
-  subGet: (id: string) => apiFetch<{ ok: boolean; item?: SubscriptionItem; error?: string }>(`/api/subs/${encodeURIComponent(id)}`),
   subCreate: (payload: SubCreatePayload) =>
     apiPost<{ ok: boolean; item?: SubscriptionItem; error?: string }>('/api/subs', payload),
   subUpdate: (id: string, patch: Partial<SubCreatePayload> & { enabled?: boolean; mark_read?: boolean; reset_done?: boolean }) =>

@@ -5,29 +5,21 @@
 对外契约仍是 streamer 这个模块（薄壳 re-export）。
 """
 
-import collections
-import base64
-import hashlib
-import html
-import http.cookiejar
 import json
 import os
 import re
 import select
 import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import urllib.error
-import uuid
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from streamerlib.core import (
-    CHUNK, CODE_VER, COPY_V, DEAD_STATES, FEATURES, FFMPEG, MEDIA_EXT, RANGE_LOG, SUBDIR,
+    CHUNK, CODE_VER, DEAD_STATES, FEATURES, FFMPEG, MEDIA_EXT, RANGE_LOG, SUBDIR,
     WAIT_MAX, _FAV_SVG, ctype_of, human, log,
 )
 from streamerlib.sources import (
@@ -36,7 +28,7 @@ from streamerlib.sources import (
 )
 from streamerlib.probes import PLAYABLE, PROBES
 from streamerlib.subs import (
-    SEG_FAIL, SUB_LEAD, SUB_SEG, bmp_manifest, is_bitmap_sub, queue_seg, read_part,
+    SUB_LEAD, SUB_SEG, bmp_manifest, is_bitmap_sub, queue_seg, read_part,
     seg_dir, seg_fail_n,
     seg_path, shift_vtt, sub_path,
 )

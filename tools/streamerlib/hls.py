@@ -5,26 +5,16 @@
 对外契约仍是 streamer 这个模块（薄壳 re-export）。
 """
 
-import collections
-import base64
-import hashlib
-import html
-import http.cookiejar
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import uuid
-import urllib.parse
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from streamerlib.core import COPY_V, FFMPEG, PORT, SUBDIR, log
 from streamerlib.sources import QB, SESSIONS, session

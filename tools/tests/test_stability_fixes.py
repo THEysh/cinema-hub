@@ -176,6 +176,77 @@ class TestStabilityFixes(unittest.TestCase):
     def test_http_client_negative_chunk_size_no_hang(self):
         self.assertFalse(_is_chunked_complete(b"-5\r\nhello\r\n0\r\n\r\n"))
 
+    def test_mteam_account_parses_real_hourly_bonus_and_fallback(self):
+        from unittest import mock
+        import server
+
+        profile_resp = {
+            "username": "tester",
+            "memberCount": {"uploaded": "1024", "downloaded": "512", "shareRate": "2.0", "bonus": "12345.6"},
+            "memberStatus": {"warned": False},
+        }
+        mybonus_resp = {
+            "bonus": "12345.6",
+            "formulaParams": {"a": "42.5", "finalBs": "108.75"},
+        }
+
+        def fake_call(path, payload=None, **kw):
+            if path == "/api/member/profile":
+                return profile_resp
+            if path == "/api/tracker/mybonus":
+                return mybonus_resp
+            return {}
+
+        with mock.patch.object(server, "MTEAM_API_KEY", "test-key"), \
+             mock.patch.object(server, "_MT_ACC", {"ts": 0.0, "data": {}}), \
+             mock.patch.object(server, "_mteam_call", side_effect=fake_call):
+            out = server.mteam_account(max_age=0)
+            self.assertEqual(out["username"], "tester")
+            self.assertEqual(out["bonus_per_hour"], 108.75)
+            self.assertEqual(out["bonus_a"], 42.5)
+
+        # Fallback when /api/tracker/mybonus fails: profile data still succeeds cleanly
+        def fake_call_fail(path, payload=None, **kw):
+            if path == "/api/member/profile":
+                return profile_resp
+            raise RuntimeError("mybonus unavailable")
+
+        with mock.patch.object(server, "MTEAM_API_KEY", "test-key"), \
+             mock.patch.object(server, "_MT_ACC", {"ts": 0.0, "data": {}}), \
+             mock.patch.object(server, "_mteam_call", side_effect=fake_call_fail):
+            out2 = server.mteam_account(max_age=0)
+            self.assertEqual(out2["username"], "tester")
+            self.assertIsNone(out2["bonus_per_hour"])
+            self.assertIsNone(out2["bonus_a"])
+
+    def test_all_tools_python_files_parse_cleanly(self):
+        import ast
+        import glob
+
+        tools_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        py_files = glob.glob(os.path.join(tools_dir, "**", "*.py"), recursive=True)
+        self.assertGreater(len(py_files), 20)
+        for p in py_files:
+            with open(p, "r", encoding="utf-8") as fh:
+                ast.parse(fh.read(), filename=p)
+
+    def test_core_modules_import_cleanly_after_cleanup(self):
+        import brush
+        import file_vault
+        import organizer
+        import pt_sites
+        import server
+        import streamer
+        import subscribe
+
+        self.assertTrue(callable(organizer.organized_hash_map))
+        self.assertTrue(callable(server.mteam_account))
+        self.assertTrue(callable(brush.status))
+        self.assertTrue(callable(subscribe.list_subs))
+        self.assertTrue(hasattr(file_vault, "VAULT_DIRNAME"))
+        self.assertTrue(hasattr(pt_sites, "PT_REGISTRY"))
+        self.assertTrue(hasattr(streamer, "H"))
+
 
 if __name__ == "__main__":
     unittest.main()

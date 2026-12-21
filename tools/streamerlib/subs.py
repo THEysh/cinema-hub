@@ -6,24 +6,14 @@
 """
 
 import collections
-import base64
 import hashlib
-import html
-import http.cookiejar
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
-import urllib.error
-import uuid
-import urllib.parse
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from streamerlib.core import FFMPEG, PORT, SUBDIR, log
 from streamerlib.probes import PROBES

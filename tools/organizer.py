@@ -35,7 +35,6 @@ import queue
 import re
 import shutil
 import select
-import socket
 import ssl
 import threading
 import time
@@ -1488,7 +1487,6 @@ def _clean_files(rec):
 # 记录里「下游都当数字/字符串用」的字段。脏一脏就整片崩，所以放进快照前统一收口。
 _REC_NUM = ("ts", "reid_next", "file_count", "size", "bytes")
 _REC_STR = ("src", "target", "dest", "category", "kind", "naming", "hash", "title")
-_REC_LIST = ("dropped", "files")
 
 
 def _clean_rec(rec):
@@ -3898,7 +3896,6 @@ def lib_tmdb_index():
     return out
 
 
-_DISC_MISS_LOCK = threading.Lock()          # 兼容旧引用（已不用于串行化）
 _DISC_MISS_LOCKS = {}                       # ckey → Lock，按 key 单飞
 _DISC_MISS_GUARD = threading.Lock()
 _DISC_MISS_LOCKS_MAX = 256
@@ -8190,76 +8187,6 @@ def snapshot(limit=500, slim=True):
             "shown": len(recent), "records": len(rows), "limit": limit}
 
 
-# ------------------------------------------------------ 对账「就这样」忽略名单
-# 用户在「三边对账」里对一个种子点过「就这样」之后，就不该每天再拿它来烦人。
-# 只按**种子 hash** 记。条目带一个到期时间 `until`（0 = 永久）：
-#   · 默认点一次忽略 30 天 —— 盘上的事会变（换盘、重新下、站方恢复），
-#     永久忽略等于把这条线索永久掐掉，30 天后自己回来再看一眼更稳妥；
-#   · 用户明确点「永久」才写 0（真不想再看到）；
-#   · 到期条目在读取时就被滤掉，不用等谁去清理文件。
-# 想立刻让它回来，点「恢复」把这一条删掉即可（`recon_ignore_drop`）。
-RECON_IGNORE_FILE = os.path.join(STATE_DIR, "reconcile_ignore.json")
-_recon_ign = {"map": None}
-# ★ 两份忽略名单共用一把锁：写盘是「改内存 → 写 tmp → os.replace」，
-#   两个请求同时点（浏览器连点、手机与电脑同时开）会撞在 replace 上
-#   （WinError 32），而且改名失败时老代码照样回「已记下」—— 用户看着成功、
-#   下次刷新它又冒出来。所以改成：锁内完成「读-改-写」，写失败如实返回 False。
-_IGN_LOCK = threading.RLock()
-
-
-def _recon_ign_load():
-    if _recon_ign["map"] is None:
-        data = {}
-        try:
-            with open(RECON_IGNORE_FILE, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except FileNotFoundError:
-            data = {}
-        except Exception as exc:  # noqa: BLE001  坏文件当空名单，不阻断
-            print(f"[organizer] 忽略名单读不出来（{exc}），按空处理")
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        _recon_ign["map"] = {str(k): v for k, v in data.items()
-                             if isinstance(v, dict)}
-    return _recon_ign["map"]
-
-
-def _recon_ign_save():
-    """写盘，成功 True。调用方必须已经在 `_IGN_LOCK` 里。"""
-    data = _recon_ign_load()
-    tmp = RECON_IGNORE_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data, ensure_ascii=False, indent=1))
-        os.replace(tmp, RECON_IGNORE_FILE)
-        return True
-    except OSError as exc:
-        print(f"[organizer] 忽略名单写不进去（{exc}）")
-        return False
-
-
-def _ign_live(v, now=None):
-    """这一条还在不在有效期内（老数据没有 until 字段 = 永久，照旧算在内）。"""
-    until = float((v or {}).get("until") or 0)
-    return until <= 0 or until > (now if now is not None else time.time())
-
-
-IGNORE_DEFAULT_DAYS = 30
-
-
-def recon_ignore_drop(hash_):
-    h = (hash_ or "").strip().lower()
-    with _IGN_LOCK:
-        old = _recon_ign_load().pop(h, None)
-        if old is None:
-            return False
-        if _recon_ign_save():
-            return True
-        _recon_ign_load()[h] = old
-        return False
-
-
 def organized_hash_map():
     """hash → 记录 src。/api/jobs 给它留下的「补集任务」挂一个入口，
     前端点「⧉ 集」就能直接打开这条记录的集管理面板。
@@ -9508,39 +9435,6 @@ def _trash_prune_restored(batch_dir, restored):
         return "error"
 
 
-GAP_IGNORE_FILE = os.path.join(STATE_DIR, "gap_ignore.json")
-_gap_ign = {"map": None}
-
-
-def _gap_ign_load():
-    if _gap_ign["map"] is None:
-        try:
-            with open(GAP_IGNORE_FILE, encoding="utf-8") as fh:
-                raw = json.load(fh)
-            _gap_ign["map"] = raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError):
-            _gap_ign["map"] = {}
-    return _gap_ign["map"]
-
-
-def _gap_ign_save():
-    """写盘，成功 True。调用方必须已经在 `_IGN_LOCK` 里。
-
-    ★ 原来这里完全不捕异常：两个请求同时点「忽略」时，第二个会在
-      `os.replace` 上抛 WinError 32 直接冲出接口层变成 500。
-    """
-    m = _gap_ign_load()
-    tmp = GAP_IGNORE_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(m, ensure_ascii=False, indent=1))
-        os.replace(tmp, GAP_IGNORE_FILE)
-        return True
-    except OSError as exc:
-        print(f"[organizer] 找漏忽略名单写不进去（{exc}）")
-        return False
-
-
 def trash_paths(paths):
     """把一批文件挪进回收站（同卷 rename，秒级），返回 {batch, moved, bytes, failed}。
 
@@ -9944,20 +9838,6 @@ def trash_sweep(force=False):
         except OSError as exc:
             print(f"[organizer] 回收站清理失败 {b['dir']}: {exc}", flush=True)
     return n
-
-
-# ---------------------------------------------------------------- 删除认领
-# 同一个源文件被两个线程同时回收时，`os.path.isfile()` 两次都可能为真，
-# 于是两次 `os.remove()` 都"成功"（Windows 上删 delete-pending 的文件尤其如此），
-# 结果是**统计里删了 2 个、实际只有 1 个**，并发跑 `tests/test_concurrency.py`
-# 会偶发「十次调用总共只删 1 个」变红（长期测试第 51 轮复现：12 轮里 1 次）。
-# 认领表让同一路径同一时刻只有一个线程在删，其余线程直接跳过。
-_DEL_INFLIGHT = set()
-_DEL_LOCK = threading.Lock()
-
-
-def _del_key(path):
-    return os.path.normcase(os.path.normpath(str(path or "")))
 
 
 # ---------------------------------------------------------------- 单集摘除
