@@ -3239,8 +3239,8 @@ def _auto_fill():
         return 0
     _state["last_api"] = now
     max_dl = int(_cfg["max_active"])
-    # 安全总任务上限：防止小体积免费种无限堆积，总占用仍以磁盘配额为准
-    max_total = max(20, max_dl * 5)
+    # 刷上传与刷时魔均完全由磁盘配额与安全余量决定，仅保留 300 颗防极端异常死循环的底层安全阀
+    max_total = 300
     if _active_count() >= max_total:
         _state["idle_why"] = ""
         return 0
