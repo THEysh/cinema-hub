@@ -483,7 +483,10 @@ def get_rarity_recent_avg(
     limit: int = 5,
     force: bool = False,
 ) -> Dict[str, Any]:
-    """查询各稀有度在市场中最近 N 笔（默认 5 笔）真实成交的平均价格。"""
+    """查询各稀有度的：
+    1) 当前市场在售最低价（floorAsk，来自 /pt-card/market/list sort=PRICE_ASC）；
+    2) 最近 N 笔（默认 5 笔）真实成交均价（avg，来自 /pt-card/market/tradeHistory）。
+    """
     limit = max(1, min(20, int(limit or 5)))
     want = [str(r or "").strip().upper() for r in (rarities or list(_DEFAULT_RARITIES)) if str(r or "").strip()]
     if not want:
@@ -496,6 +499,26 @@ def get_rarity_recent_avg(
 
     out_map: Dict[str, Any] = {}
     for rar in want:
+        floor_ask: Optional[int] = None
+        floor_film = ""
+        try:
+            m_resp = _post_card_api("/pt-card/market/list", {
+                "rarity": rar,
+                "pageNumber": 1,
+                "pageSize": 5,
+                "sort": "PRICE_ASC",
+            })
+            m_rows = (m_resp.get("data") or {}).get("data") or []
+            for mr in m_rows:
+                if not isinstance(mr, dict):
+                    continue
+                la = _to_int(mr.get("lowestAsk"), 0)
+                if la > 0 and (floor_ask is None or la < floor_ask):
+                    floor_ask = la
+                    floor_film = str(mr.get("filmName") or "")
+        except Exception:  # noqa: BLE001
+            floor_ask = None
+
         try:
             resp = _post_card_api("/pt-card/market/tradeHistory", {
                 "rarity": rar,
@@ -515,6 +538,8 @@ def get_rarity_recent_avg(
             ]
             out_map[rar] = {
                 "rarity": rar,
+                "floorAsk": floor_ask,
+                "floorFilm": floor_film,
                 "hasTrades": bool(prices),
                 "count": len(prices),
                 "avg": int(round(sum(prices) / len(prices))) if prices else None,
@@ -526,6 +551,8 @@ def get_rarity_recent_avg(
         except Exception as exc:  # noqa: BLE001
             out_map[rar] = {
                 "rarity": rar,
+                "floorAsk": floor_ask,
+                "floorFilm": floor_film,
                 "hasTrades": False,
                 "count": 0,
                 "avg": None,
@@ -702,7 +729,15 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
         mode = str(it.get("pricingMode") or "fixed").strip().lower()
         try:
             if price < 1:
-                if mode == "rarity_avg5":
+                if mode == "rarity_floor":
+                    rar = str(it.get("rarity") or "").upper()
+                    if f"floor:{rar}" not in rarity_avg_cache:
+                        r_res = get_rarity_recent_avg([rar], limit=5, force=False)
+                        rarity_avg_cache[f"floor:{rar}"] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
+                    price = _to_int(rarity_avg_cache.get(f"floor:{rar}"), 0)
+                    if price < 1:
+                        raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价，已跳过")
+                elif mode == "rarity_avg5":
                     rar = str(it.get("rarity") or "").upper()
                     if rar not in rarity_avg_cache:
                         r_res = get_rarity_recent_avg([rar], limit=5, force=False)
@@ -778,7 +813,7 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
             continue
         if mode == "fixed" and price < 1:
             continue
-        if mode not in ("fixed", "rarity_avg5", "card_min_trade"):
+        if mode not in ("fixed", "rarity_floor", "rarity_avg5", "card_min_trade"):
             mode = "fixed"
             if price < 1:
                 continue

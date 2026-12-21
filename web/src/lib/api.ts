@@ -1062,6 +1062,8 @@ export interface MteamCardMyOrdersResp {
 
 export interface MteamCardRarityAvgItem {
   rarity: string
+  floorAsk?: number | null
+  floorFilm?: string
   hasTrades: boolean
   count: number
   avg: number | null
@@ -1408,7 +1410,7 @@ export const api = {
     items: Array<{
       cardId: number
       netPrice?: number
-      pricingMode?: 'fixed' | 'rarity_avg5' | 'card_min_trade'
+      pricingMode?: 'fixed' | 'rarity_floor' | 'rarity_avg5' | 'card_min_trade'
       filmId?: string
       rarity?: string
       provenance?: string

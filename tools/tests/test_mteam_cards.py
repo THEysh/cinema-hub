@@ -117,8 +117,25 @@ class TestMteamCards(unittest.TestCase):
             mc._BATCH_DELAY_SEC = old_delay
 
     def test_rarity_recent_avg_and_card_min_trade_quote(self):
+        sell_calls = []
+
         def fake_post(path, payload=None, timeout=12.0):
             p = payload or {}
+            if path == "/pt-card/market/sell":
+                sell_calls.append(dict(p))
+                return {"code": "0", "data": {"id": 888}}
+            if path == "/pt-card/market/list":
+                if p.get("rarity") == "N":
+                    return {
+                        "code": "0",
+                        "data": {
+                            "data": [
+                                {"filmName": "凡人修仙传 年番4", "lowestAsk": "3859"},
+                                {"filmName": "雾镜狐月", "lowestAsk": "3990"},
+                            ]
+                        },
+                    }
+                return {"code": "0", "data": {"data": []}}
             if p.get("filmId") == "douban:empty":
                 return {"code": "0", "data": {"data": []}}
             if p.get("filmId") == "douban:1453238":
@@ -146,20 +163,43 @@ class TestMteamCards(unittest.TestCase):
                 }
             return {"code": "0", "data": {"data": []}}
 
-        with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
-            ra = mc.get_rarity_recent_avg(["N", "UR"], limit=5, force=True)
-            self.assertEqual(ra["rarities"]["N"]["avg"], 1600)
-            self.assertEqual(ra["rarities"]["N"]["count"], 5)
-            self.assertFalse(ra["rarities"]["UR"]["hasTrades"])
-            self.assertIsNone(ra["rarities"]["UR"]["avg"])
+        old_delay = mc._BATCH_DELAY_SEC
+        mc._BATCH_DELAY_SEC = 0.01
+        try:
+            with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
+                ra = mc.get_rarity_recent_avg(["N", "UR"], limit=5, force=True)
+                self.assertEqual(ra["rarities"]["N"]["avg"], 1600)
+                self.assertEqual(ra["rarities"]["N"]["count"], 5)
+                self.assertEqual(ra["rarities"]["N"]["floorAsk"], 3859)
+                self.assertEqual(ra["rarities"]["N"]["floorFilm"], "凡人修仙传 年番4")
+                self.assertFalse(ra["rarities"]["UR"]["hasTrades"])
+                self.assertIsNone(ra["rarities"]["UR"]["avg"])
+                self.assertIsNone(ra["rarities"]["UR"]["floorAsk"])
 
-            q_hit = mc.get_card_trade_quote("douban:1453238", "N", "real", force=True)
-            self.assertTrue(q_hit["hasTrades"])
-            self.assertEqual(q_hit["minPrice"], 3800)
+                q_hit = mc.get_card_trade_quote("douban:1453238", "N", "real", force=True)
+                self.assertTrue(q_hit["hasTrades"])
+                self.assertEqual(q_hit["minPrice"], 3800)
 
-            q_miss = mc.get_card_trade_quote("douban:empty", "N", "real", force=True)
-            self.assertFalse(q_miss["hasTrades"])
-            self.assertIsNone(q_miss["minPrice"])
+                q_miss = mc.get_card_trade_quote("douban:empty", "N", "real", force=True)
+                self.assertFalse(q_miss["hasTrades"])
+                self.assertIsNone(q_miss["minPrice"])
+
+                r = mc.start_batch_sell(
+                    [{"cardId": 501, "rarity": "N", "pricingMode": "rarity_floor", "name": "海贼王"}],
+                )
+                self.assertTrue(r["ok"])
+                for _ in range(50):
+                    st = mc.get_batch_status()
+                    if st["state"] != "running":
+                        break
+                    time.sleep(0.02)
+                st = mc.get_batch_status()
+                self.assertEqual(st["state"], "done")
+                self.assertEqual(st["ok_count"], 1)
+                self.assertEqual(len(sell_calls), 1)
+                self.assertEqual(sell_calls[0]["netPrice"], 3859)
+        finally:
+            mc._BATCH_DELAY_SEC = old_delay
 
 
 if __name__ == "__main__":
