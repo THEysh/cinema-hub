@@ -4,7 +4,7 @@ FROM python:3.13-alpine
 
 WORKDIR /app
 
-ARG APP_VERSION=2.5.4
+ARG APP_VERSION=2.5.5
 ENV APP_VERSION=${APP_VERSION}
 
 # ffprobe：用于本地探测视频内嵌字幕轨（语言 + 标题），不再依赖 Jellyfin 索引延迟。

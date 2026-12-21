@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertCircle,
   ArrowUpDown,
   BarChart3,
   CheckSquare,
@@ -12,11 +11,9 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
-  Sparkles,
   Square,
   StopCircle,
   Tag,
-  TrendingDown,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -24,7 +21,6 @@ import {
   api,
   type MteamCardInventoryRow,
   type MteamCardMarketRow,
-  type MteamCardQuoteResp,
 } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -39,8 +35,6 @@ const RARITIES = [
   { id: 'SSR', label: 'SSR 卡' },
   { id: 'UR', label: 'UR 卡' },
 ] as const
-
-type SellPricingMode = 'rarity_floor' | 'rarity_avg5' | 'card_min_trade'
 
 function rarityBadgeVariant(r: string): 'muted' | 'primary' | 'ok' | 'warn' {
   const u = (r || '').toUpperCase()
@@ -68,17 +62,8 @@ export function MteamCardsSection() {
   const [page, setPage] = useState(1)
   const [marketSort, setMarketSort] = useState<string>('')
 
-  // 一键卖卡定价模式：
-  // 1) rarity_floor: 按同类别（N/R/SR/SSR/UR）当前市场在售最低价（地板价）卖（默认，最贴合真实市价）
-  // 2) rarity_avg5: 按同类别市场最近 5 笔成交均价卖
-  // 3) card_min_trade: 按该卡片自身最近成交的最低价卖（无成交记录则清晰提示）
-  const [sellMode, setSellMode] = useState<SellPricingMode>('rarity_floor')
-
-  // Per-card optional custom price override (留空则按上方所选模式自动定价)
+  // Per-card optional custom price override (留空则按同类别当前市场最低价挂卖)
   const [sellPrices, setSellPrices] = useState<Record<number, string>>({})
-  // Per-card cached recent trade quotes (key = `${filmId}:${rarity}:${provenance}`)
-  const [cardQuotes, setCardQuotes] = useState<Record<string, MteamCardQuoteResp>>({})
-  const [quotingCardId, setQuotingCardId] = useState<number | null>(null)
   // Selected cardIds for batch sell
   const [selectedIds, setSelectedIds] = useState<Record<number, true>>({})
   // Optional unified fixed override for batch sell
@@ -94,9 +79,9 @@ export function MteamCardsSection() {
     retry: false,
   })
 
-  const rarityAvgQ = useQuery({
-    queryKey: ['mteam-cards-rarity-avg'],
-    queryFn: () => api.mteamCardsRarityAvg(false),
+  const rarityFloorQ = useQuery({
+    queryKey: ['mteam-cards-rarity-floors'],
+    queryFn: () => api.mteamCardsRarityFloors(false),
     enabled: view === 'inventory',
     staleTime: 120_000,
     retry: false,
@@ -158,7 +143,7 @@ export function MteamCardsSection() {
   })
 
   const batchJob = batchQ.data?.batch || overviewQ.data?.batch
-  const rarityMap = rarityAvgQ.data?.rarities || {}
+  const rarityMap = rarityFloorQ.data?.rarities || {}
 
   const refreshCurrent = (includeRarity = true) => {
     void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
@@ -166,9 +151,8 @@ export function MteamCardsSection() {
     if (view === 'inventory') {
       void qc.invalidateQueries({ queryKey: ['mteam-cards-inventory'] })
       if (includeRarity) {
-        void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-avg'] })
+        void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-floors'] })
       }
-      setCardQuotes({})
     }
     if (view === 'market') void qc.invalidateQueries({ queryKey: ['mteam-cards-market'] })
     if (view === 'orders') void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
@@ -195,7 +179,7 @@ export function MteamCardsSection() {
       items: Array<{
         cardId: number
         netPrice?: number
-        pricingMode?: 'fixed' | 'rarity_floor' | 'rarity_avg5' | 'card_min_trade'
+        pricingMode?: 'fixed' | 'rarity_floor'
         filmId?: string
         rarity?: string
         provenance?: string
@@ -283,23 +267,7 @@ export function MteamCardsSection() {
     setObTradePrice(t.cardId ? sellPrices[t.cardId] || '' : '')
   }
 
-  const fetchCardQuote = async (row: MteamCardInventoryRow): Promise<MteamCardQuoteResp | null> => {
-    const qk = `${row.filmId}:${row.rarity}:${row.provenance}`
-    if (cardQuotes[qk]) return cardQuotes[qk]
-    setQuotingCardId(row.cardId)
-    try {
-      const q = await api.mteamCardsQuote(row.filmId, row.rarity, row.provenance)
-      setCardQuotes((prev) => ({ ...prev, [qk]: q }))
-      return q
-    } catch (e) {
-      toast.error((e as Error).message || '查询该卡成交记录失败')
-      return null
-    } finally {
-      setQuotingCardId(null)
-    }
-  }
-
-  const handleSmartSingleSell = async (row: MteamCardInventoryRow) => {
+  const handleSmartSingleSell = (row: MteamCardInventoryRow) => {
     const manual = Math.round(Number(sellPrices[row.cardId] || 0))
     if (manual >= 1) {
       if (!window.confirm(`确认按自定义净价挂卖【${row.rarity} · ${row.filmName}】？\n净价：${manual.toLocaleString()}`)) {
@@ -309,53 +277,15 @@ export function MteamCardsSection() {
       return
     }
 
-    if (sellMode === 'rarity_floor') {
-      const rInfo = rarityMap[row.rarity]
-      if (!rInfo?.floorAsk) {
-        toast.warning(`当前市场暂无「${row.rarity} 卡」在售挂单，请切换其他模式或手动输入售价`)
-        return
-      }
-      const p = rInfo.floorAsk
-      if (
-        !window.confirm(
-          `确认按「${row.rarity} 卡当前在售最低价（地板价）」挂卖？\n卡片：${row.rarity} · ${row.filmName}\n净价：${p.toLocaleString()}${rInfo.avg ? `（对比：同类别近 ${rInfo.count} 笔成交均价 ${rInfo.avg.toLocaleString()}）` : ''}`,
-        )
-      ) {
-        return
-      }
-      sellMut.mutate({ cardId: row.cardId, netPrice: p })
+    const rInfo = rarityMap[row.rarity]
+    if (!rInfo?.floorAsk) {
+      toast.warning(`当前市场暂无「${row.rarity} 卡」在售挂单，请手动输入售价或先点「刷新行情」`)
       return
     }
-
-    if (sellMode === 'rarity_avg5') {
-      const rInfo = rarityMap[row.rarity]
-      if (!rInfo?.hasTrades || !rInfo.avg) {
-        toast.warning(`当前市场暂无「${row.rarity} 卡」最近成交记录，请手动输入售价或先点「刷新行情」`)
-        return
-      }
-      const p = rInfo.avg
-      if (
-        !window.confirm(
-          `确认按「${row.rarity} 卡近 ${rInfo.count} 笔成交均价」挂卖？\n卡片：${row.rarity} · ${row.filmName}\n净价：${p.toLocaleString()}（参考成交：${rInfo.prices.join(' / ')}）`,
-        )
-      ) {
-        return
-      }
-      sellMut.mutate({ cardId: row.cardId, netPrice: p })
-      return
-    }
-
-    // Mode 2: card_min_trade（本卡最近成交最低价）
-    const q = await fetchCardQuote(row)
-    if (!q) return
-    if (!q.hasTrades || !q.minPrice) {
-      toast.warning(`「${row.filmName} (${row.rarity})」暂无最近成交记录！请切换上方「同稀有度近 5 笔均价」模式或手动输入售价`)
-      return
-    }
-    const p = q.minPrice
+    const p = rInfo.floorAsk
     if (
       !window.confirm(
-        `确认按「本卡最近 ${q.count} 笔成交最低价」挂卖？\n卡片：${row.rarity} · ${row.filmName}\n净价：${p.toLocaleString()}（本卡近 ${q.count} 笔最低 ${q.minPrice} / 均价 ${q.avgPrice ?? '-'}）`,
+        `确认按「${row.rarity} 卡当前在售最低价（地板价）」挂卖？\n卡片：${row.rarity} · ${row.filmName}\n净价：${p.toLocaleString()}`,
       )
     ) {
       return
@@ -369,7 +299,7 @@ export function MteamCardsSection() {
     const items: Array<{
       cardId: number
       netPrice?: number
-      pricingMode: 'fixed' | 'rarity_floor' | 'rarity_avg5' | 'card_min_trade'
+      pricingMode: 'fixed' | 'rarity_floor'
       filmId: string
       rarity: string
       provenance: string
@@ -398,33 +328,12 @@ export function MteamCardsSection() {
           provenance: r.provenance,
           name: `${r.rarity} · ${r.filmName}`,
         })
-      } else if (sellMode === 'rarity_floor') {
+      } else {
         const floor = rarityMap[r.rarity]?.floorAsk || 0
         items.push({
           cardId: r.cardId,
           netPrice: floor,
           pricingMode: 'rarity_floor',
-          filmId: r.filmId,
-          rarity: r.rarity,
-          provenance: r.provenance,
-          name: `${r.rarity} · ${r.filmName}`,
-        })
-      } else if (sellMode === 'rarity_avg5') {
-        const avg = rarityMap[r.rarity]?.avg || 0
-        items.push({
-          cardId: r.cardId,
-          netPrice: avg,
-          pricingMode: 'rarity_avg5',
-          filmId: r.filmId,
-          rarity: r.rarity,
-          provenance: r.provenance,
-          name: `${r.rarity} · ${r.filmName}`,
-        })
-      } else {
-        items.push({
-          cardId: r.cardId,
-          netPrice: 0,
-          pricingMode: 'card_min_trade',
           filmId: r.filmId,
           rarity: r.rarity,
           provenance: r.provenance,
@@ -436,11 +345,7 @@ export function MteamCardsSection() {
     const modeDesc =
       fixedOverride >= 1
         ? `统一自定义售价 ${fixedOverride.toLocaleString()}`
-        : sellMode === 'rarity_floor'
-          ? '按各稀有度当前市场在售最低价（地板价）'
-          : sellMode === 'rarity_avg5'
-            ? '按各稀有度市场最近 5 笔成交均价'
-            : '按每张卡自身最近成交最低价（无成交记录的卡将自动跳过并提示）'
+        : '按各稀有度当前市场在售最低价（地板价）'
 
     if (
       !window.confirm(
@@ -668,117 +573,36 @@ export function MteamCardsSection() {
           )}
         </div>
 
-        {/* Redesigned 2-Mode One-Click Sell Strategy Selector (Inventory View) */}
+        {/* One-Click Sell Floor Price Bar & Batch Actions (Inventory View) */}
         {view === 'inventory' && (
-          <div className="rounded-xl border border-blue-500/20 bg-blue-500/[0.04] p-3.5 space-y-3">
+          <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-blue-200">一键卖卡定价模式（单张与批量通用）</span>
-              <span className="text-[11px] text-slate-400">行内手动填了净价时优先用手动价，留空则按所选模式自动定价</span>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                <Tag className="h-3.5 w-3.5 text-emerald-400" />
+                一键卖卡 · 同类别当前最低价（地板价）
+              </span>
+              <span className="text-[11px] text-slate-400">行内手填净价优先用手动价，留空默认按下方同类别地板价挂卖</span>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-3">
-              {/* Mode 1: Rarity Current Market Floor Ask */}
-              <button
-                type="button"
-                onClick={() => setSellMode('rarity_floor')}
-                className={cn(
-                  'rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer space-y-1.5',
-                  sellMode === 'rarity_floor'
-                    ? 'border-emerald-400/60 bg-emerald-500/15 ring-1 ring-emerald-400/30'
-                    : 'border-white/[0.08] bg-[#0B0E16]/75 hover:border-white/20',
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <Tag className="h-3.5 w-3.5 text-emerald-400" />
-                    模式 1 · 同类别当前最低价
-                  </span>
-                  <Badge variant={sellMode === 'rarity_floor' ? 'ok' : 'muted'}>推荐</Badge>
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400">
-                  按该稀有度当前市场在售最低卖价（地板价）挂卖，紧贴实时行情不贱卖。
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] tnum">
-                  {rarityAvgQ.isLoading ? (
-                    <span className="text-slate-500">正在读取各稀有度地板价…</span>
-                  ) : (
-                    (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
-                      const info = rarityMap[r]
-                      return (
-                        <span
-                          key={r}
-                          className="rounded border border-white/[0.08] bg-black/35 px-1.5 py-0.5 text-slate-300"
-                        >
-                          {r}: <strong className="text-emerald-300">{info?.floorAsk ? info.floorAsk.toLocaleString() : '无挂单'}</strong>
-                        </span>
-                      )
-                    })
-                  )}
-                </div>
-              </button>
-
-              {/* Mode 2: Rarity Recent 5 Trades Avg */}
-              <button
-                type="button"
-                onClick={() => setSellMode('rarity_avg5')}
-                className={cn(
-                  'rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer space-y-1.5',
-                  sellMode === 'rarity_avg5'
-                    ? 'border-blue-400/60 bg-blue-500/15 ring-1 ring-blue-400/30'
-                    : 'border-white/[0.08] bg-[#0B0E16]/75 hover:border-white/20',
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <Sparkles className="h-3.5 w-3.5 text-blue-400" />
-                    模式 2 · 同类别近 5 笔成交均价
-                  </span>
-                  <Badge variant={sellMode === 'rarity_avg5' ? 'primary' : 'muted'}>按成交</Badge>
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400">
-                  按同稀有度市场最近 5 笔真实成交均价卖（若刚有人低价扫货，均价可能低于当前在售地板价）。
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] tnum">
-                  {rarityAvgQ.isLoading ? (
-                    <span className="text-slate-500">正在读取近 5 笔均价…</span>
-                  ) : (
-                    (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
-                      const info = rarityMap[r]
-                      return (
-                        <span
-                          key={r}
-                          className="rounded border border-white/[0.08] bg-black/35 px-1.5 py-0.5 text-slate-300"
-                        >
-                          {r}: <strong className="text-sky-300">{info?.avg ? info.avg.toLocaleString() : '无成交'}</strong>
-                        </span>
-                      )
-                    })
-                  )}
-                </div>
-              </button>
-
-              {/* Mode 3: This Card's Recent Min Trade Price */}
-              <button
-                type="button"
-                onClick={() => setSellMode('card_min_trade')}
-                className={cn(
-                  'rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer space-y-1.5',
-                  sellMode === 'card_min_trade'
-                    ? 'border-amber-400/60 bg-amber-500/15 ring-1 ring-amber-400/30'
-                    : 'border-white/[0.08] bg-[#0B0E16]/75 hover:border-white/20',
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <TrendingDown className="h-3.5 w-3.5 text-amber-400" />
-                    模式 3 · 本卡最近成交最低价
-                  </span>
-                  <Badge variant={sellMode === 'card_min_trade' ? 'warn' : 'muted'}>精准单卡</Badge>
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400">
-                  实时查该卡片自身最近成交并取最低成交价挂卖；若该卡暂无成交记录，界面直接高亮提醒且不会误挂单。
-                </p>
-              </button>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] tnum">
+              {rarityFloorQ.isLoading ? (
+                <span className="text-slate-500">正在读取各稀有度地板价…</span>
+              ) : (
+                (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
+                  const info = rarityMap[r]
+                  return (
+                    <span
+                      key={r}
+                      className="rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 px-2.5 py-1 text-slate-300"
+                    >
+                      {r} 卡最低：
+                      <strong className="text-emerald-300">
+                        {info?.floorAsk ? info.floorAsk.toLocaleString() : '无挂单'}
+                      </strong>
+                    </span>
+                  )
+                })
+              )}
             </div>
 
             {/* Batch Select & Batch Sell Bar */}
@@ -815,11 +639,7 @@ export function MteamCardsSection() {
                     <Tag className="h-3 w-3" />
                     {batchFixedPrice
                       ? `按 ${batchFixedPrice} 批量卖 (${selectedList.length})`
-                      : sellMode === 'rarity_floor'
-                        ? `按类别最低价批量卖 (${selectedList.length})`
-                        : sellMode === 'rarity_avg5'
-                          ? `按近 5 笔均价批量卖 (${selectedList.length})`
-                          : `按本卡最低成交价批量卖 (${selectedList.length})`}
+                      : `按类别最低价批量卖 (${selectedList.length})`}
                   </Button>
                 </div>
               )}
@@ -859,26 +679,15 @@ export function MteamCardsSection() {
               <div className="space-y-2.5">
                 {invRows.map((row) => {
                   const checked = Boolean(selectedIds[row.cardId])
-                  const qk = `${row.filmId}:${row.rarity}:${row.provenance}`
-                  const quote = cardQuotes[qk]
                   const rFloor = rarityMap[row.rarity]?.floorAsk ?? null
-                  const rAvg = rarityMap[row.rarity]?.avg ?? null
                   const manualVal = Math.round(Number(sellPrices[row.cardId] || 0))
-                  const isQuoting = quotingCardId === row.cardId
-                  const noCardTrade = sellMode === 'card_min_trade' && quote && !quote.hasTrades
 
-                  let btnLabel = '一键卖'
-                  if (manualVal >= 1) {
-                    btnLabel = `按 ${manualVal} 卖`
-                  } else if (sellMode === 'rarity_floor') {
-                    btnLabel = rFloor ? `按 ${rFloor} 一键卖` : '无在售挂单'
-                  } else if (sellMode === 'rarity_avg5') {
-                    btnLabel = rAvg ? `按 ${rAvg} 一键卖` : '无均价'
-                  } else if (quote) {
-                    btnLabel = quote.hasTrades && quote.minPrice ? `按 ${quote.minPrice} 一键卖` : '无成交记录'
-                  } else {
-                    btnLabel = '查最低成交并卖'
-                  }
+                  const btnLabel =
+                    manualVal >= 1
+                      ? `按 ${manualVal} 卖`
+                      : rFloor
+                        ? `按 ${rFloor} 一键卖`
+                        : '无在售挂单'
 
                   return (
                     <div
@@ -887,9 +696,7 @@ export function MteamCardsSection() {
                         'flex flex-col gap-2.5 rounded-xl border px-3 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3',
                         checked
                           ? 'border-blue-500/40 bg-blue-500/[0.08]'
-                          : noCardTrade
-                            ? 'border-amber-500/35 bg-amber-500/[0.05]'
-                            : 'border-white/[0.06] bg-[#0B0E16]/70',
+                          : 'border-white/[0.06] bg-[#0B0E16]/70',
                       )}
                     >
                       <div className="flex items-start gap-2.5 min-w-0 sm:flex-1 sm:items-center sm:gap-3">
@@ -923,21 +730,10 @@ export function MteamCardsSection() {
                                 锁至 {row.tradeLockUntil.slice(5, 16)}
                               </Badge>
                             )}
-                            {sellMode === 'card_min_trade' && quote?.hasTrades && quote.minPrice && (
-                              <Badge variant="ok">
-                                近 {quote.count} 笔最低 {quote.minPrice}
-                              </Badge>
-                            )}
                           </div>
                           <div className="text-[10px] text-slate-500 tnum break-all">
                             编号 {row.serial || `#${row.cardId}`} · ID {row.cardId} · 获得于 {row.createdDate}
                           </div>
-                          {noCardTrade && (
-                            <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] leading-snug text-amber-200">
-                              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
-                              <span>该卡暂无成交记录，请切换上方「同类别当前最低价 / 均价」或手动填入售价</span>
-                            </div>
-                          )}
                         </div>
                       </div>
 
@@ -965,28 +761,14 @@ export function MteamCardsSection() {
                           disabled={row.locked}
                           value={sellPrices[row.cardId] || ''}
                           onChange={(e) => setSellPrices((p) => ({ ...p, [row.cardId]: e.target.value }))}
-                          placeholder={
-                            sellMode === 'rarity_floor'
-                              ? rFloor
-                                ? `默认 ${rFloor}`
-                                : '手动净价'
-                              : sellMode === 'rarity_avg5'
-                                ? rAvg
-                                  ? `默认 ${rAvg}`
-                                  : '手动净价'
-                                : quote?.minPrice
-                                  ? `默认 ${quote.minPrice}`
-                                  : '留空自动查'
-                          }
+                          placeholder={rFloor ? `默认 ${rFloor}` : '手动净价'}
                           className="h-7 w-24 text-xs tnum"
                         />
                         <Button
                           size="xs"
-                          variant={noCardTrade && manualVal < 1 ? 'secondary' : 'default'}
-                          disabled={row.locked || sellMut.isPending || isQuoting}
-                          onClick={() => void handleSmartSingleSell(row)}
+                          disabled={row.locked || sellMut.isPending}
+                          onClick={() => handleSmartSingleSell(row)}
                         >
-                          {isQuoting && <Loader2 className="h-3 w-3 animate-spin" />}
                           {btnLabel}
                         </Button>
                       </div>

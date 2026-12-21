@@ -11745,23 +11745,8 @@ class Handler(BaseHTTPRequestHandler):
                 mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
                 raw_r = (qs.get("rarities") or [""])[0]
                 rars = [x.strip().upper() for x in raw_r.split(",") if x.strip()] if raw_r else None
-                lim = int((qs.get("limit") or ["5"])[0] or 5)
                 force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_rarity_recent_avg(rarities=rars, limit=lim, force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if path == "/api/mteam/cards/quote":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                fid = (qs.get("filmId") or [""])[0]
-                rar = (qs.get("rarity") or [""])[0]
-                prov = (qs.get("provenance") or ["real"])[0] or "real"
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_card_trade_quote(fid, rar, prov, force=force))
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
+                self._json(mteam_cards.get_rarity_floors(rarities=rars, force=force))
             except Exception as exc:      # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)}, 502)
             return
