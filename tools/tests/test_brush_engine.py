@@ -490,6 +490,33 @@ def main():
     check(app_r.get("ok") and app_r.get("applied") == 7 and app_r.get("report", {}).get("need_tune") == 0,
           "模块 D：一键优化后全部 7 项参数达标（need_tune=0）", app_r)
 
+    # 模块 E：v2.7.0 刷时魔目标（冷门免费老种打分 + A值单GB效率排序）
+    ba_cold, bpg_cold = brush._calc_bonus_metrics(20.0, 60.0, 3)
+    ba_hot, bpg_hot = brush._calc_bonus_metrics(20.0, 1.0, 80)
+    check(bpg_cold > bpg_hot * 3, "模块 E：60天3人冷门老种单GB时魔显著高于1天80人热门种", (bpg_cold, bpg_hot))
+    old_goal = brush._cfg.get("recycle_goal")
+    try:
+        brush._cfg["brush_mode"] = "recycle"
+        brush._cfg["recycle_goal"] = "bonus"
+        brush._cfg["bonus_max_seeders"] = 15
+        brush._cfg["bonus_min_age_days"] = 7
+        brush._cfg["size_min_gb"] = 5
+        brush._cfg["size_max_gb"] = 100
+        old_free_row = {
+            "id": "888001",
+            "name": "Cold.Old.Bonus.Seed.2025.1080p",
+            "size": 20 * 1024 ** 3,
+            "createdDate": "2026-10-01 00:00:00",
+            "_mode": "normal",
+            "status": {"seeders": 4, "leechers": 0, "discount": "FREE", "discountEndTime": None},
+        }
+        from datetime import datetime, timezone, timedelta
+        scored_b = brush._score(old_free_row, datetime(2026, 12, 22, 0, 0, tzinfo=timezone(timedelta(hours=8))))
+        check(scored_b is not None and scored_b.get("bonus_per_gb", 0) > 1.0 and scored_b.get("score", 0) >= 1.0,
+              "模块 E：专刷时魔模式接受 0 下载者冷门免费老种并给出高分", scored_b)
+    finally:
+        brush._cfg["recycle_goal"] = old_goal or "balanced"
+
     print("\n" + ("全部通过（通过 %d，失败 0）" % len(PASSED) if not FAILED
                   else "失败 %d 项（通过 %d）" % (len(FAILED), len(PASSED))))
     for m in FAILED:

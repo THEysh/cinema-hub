@@ -2421,21 +2421,27 @@ def mteam_torrent_detail(tid, timeout=10):
     return data if isinstance(data, dict) else None
 
 
-def mteam_brush_search(mode="normal", page=1, size=100):
-    """按发布时间倒序取一页免费种。mode=normal/adult 两个分区各算一页。
+def mteam_brush_search(mode="normal", page=1, size=100, sort_field="CREATED_DATE", sort_dir="DESC"):
+    """按指定排序取一页免费种。mode=normal/adult 两个分区各算一页。
 
     ★ 三个参数是实测出来的，缺一不可：
       · `discount=FREE` 服务端过滤（不传就得自己翻几百条再筛）
-      · `sortField=CREATED_DATE` + `sortDirection=DESC` —— 刷流只看最新发布，
-        按默认排序拿回来的全是老种，做种数几十上百，毫无价值
+      · `sortField=CREATED_DATE` + `sortDirection=DESC`（抢上传：最新发布）
+        或 `sortField=SEEDERS` + `sortDirection=ASC`（刷时魔：冷门少做种免费老种）
       · `mode` 不传永远只搜综合区（成人区是独立分区）
     返回原始行列表；接口报错/限速直接抛给 brush，由它记进错误栏。
     """
+    sf = str(sort_field or "CREATED_DATE").strip().upper()
+    sd = str(sort_dir or "DESC").strip().upper()
+    if sf not in ("CREATED_DATE", "SEEDERS", "LEECHERS", "SIZE"):
+        sf = "CREATED_DATE"
+    if sd not in ("ASC", "DESC"):
+        sd = "DESC"
     payload = {
         "keyword": "", "categories": [], "pageNumber": int(page or 1),
         "pageSize": int(size or 100), "visible": 1, "mode": mode,
         "discount": "FREE",
-        "sortField": "CREATED_DATE", "sortDirection": "DESC",
+        "sortField": sf, "sortDirection": sd,
     }
     data = _mteam_call("/api/torrent/search", payload, timeout=20, tries=2, budget=45)
     rows = (data or {}).get("data") or []

@@ -735,6 +735,10 @@ export interface BrushItem {
   uploaded?: number
   ratio?: number
   seeding_h?: number
+  seeders?: number
+  age_days?: number
+  bonus_a?: number
+  bonus_per_gb?: number
   keep_hours?: number
   state?: string
   paused?: boolean
@@ -819,6 +823,12 @@ export interface BrushStatusResp {
   frozen?: boolean
   qb_ok?: boolean
   net?: BrushNetCheck
+  bonus_summary?: {
+    goal?: 'upload' | 'balanced' | 'bonus' | string
+    total_a?: number
+    seeding_count?: number
+    cold_count?: number
+  }
   upload_prio?: {
     enabled?: boolean
     mode?: 'off' | 'idle' | 'yielding' | string
@@ -870,6 +880,9 @@ export interface BrushStatusResp {
   config?: {
     enabled?: boolean
     brush_mode?: 'recycle' | 'archive' | string
+    recycle_goal?: 'upload' | 'balanced' | 'bonus' | string
+    bonus_max_seeders?: number
+    bonus_min_age_days?: number
     modes?: string[]
     max_active?: number
     quota_ratio?: number
@@ -1106,6 +1119,9 @@ export interface BrushCandidate {
   seeders: number
   leechers: number
   age_h?: number
+  age_days?: number
+  bonus_a?: number
+  bonus_per_gb?: number
   free_left_h?: number | null
   discount?: string
   mode?: string

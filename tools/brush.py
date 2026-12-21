@@ -64,9 +64,16 @@ FREE_STOP_BUFFER_SEC = 300.0
 DEFAULTS = {
     "enabled": False,          # 全自动开关，默认关：第一次部署不该自己动磁盘
     # ★ 刷流模式：
-    #   "recycle" = 循环刷流模式（默认：做种到期/低产换血/超配额自动删种删文件腾空间）
+    #   "recycle" = 循环刷流模式（默认：上传 + 时魔统一引擎，按 recycle_goal 决定抢上传/均衡双修/专刷时魔）
     #   "archive" = 刷流并入库模式（下完自动按分区同盘零拷贝转正入库，qB 继续做种，绝不删已入库资源）
     "brush_mode": "recycle",
+    # ★ 循环刷流收益目标（v2.7.0）：
+    #   "upload"   = 抢上传（追首发新热种，24h/低上传换血）
+    #   "balanced" = 均衡双修（上传 + 时魔，保留高时魔冷门种，淘汰双低种）
+    #   "bonus"    = 专刷时魔（专捞冷门免费老种，0 上传也长期保种，满盘仅淘汰单 GB 时魔最低种）
+    "recycle_goal": "balanced",
+    "bonus_max_seeders": 15,   # 刷时魔目标：最大做种人数上限（冷门少人做种才高时魔）
+    "bonus_min_age_days": 7,   # 刷时魔目标：最小存活天数（老种时魔系数更高）
     "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
     "size_min_gb": 15,         # 太小上传天花板低（几小时就吃满）
     "size_max_gb": 150,
@@ -718,15 +725,52 @@ def _row_meta_tags(row):
     }
 
 
-def _score(row, now):
-    """返回 (score, 归一化后的字段)；不合格返回 None。
+def _recycle_goal():
+    """返回循环刷流的收益目标：'upload' | 'balanced' | 'bonus'。并入库模式固定返回 'upload'。"""
+    if _is_archive_mode():
+        return "upload"
+    g = str(_cfg.get("recycle_goal") or "balanced").strip().lower()
+    return g if g in ("upload", "balanced", "bonus") else "balanced"
 
-    打分三项相乘，每一项都对应一条真实约束：
-      · 新鲜度 exp(-age/12)：发布 12 小时就只剩 37%，24 小时 13% —— 首发窗口
-        是全部上传量的来源，与「做种人数」是同一件事的两面。
-      · 供需 √(等种/做种)：等的人多、有货的人少 → 你进去就是主要供给。
-      · 体积系数：15~80GB 满分（下载者要搬的数据多、几小时吃不饱）；超过
-        80GB 要打折 —— 免费期内下不完的风险陡增（下不完就全额计流量）。
+
+def _calc_bonus_metrics(size_gb, age_days, seeders):
+    """按 M-Team / NexusPHP 经典 A 值公式估算单种时魔贡献与每 GB 时魔效率。
+    返回 (bonus_a, bonus_per_gb)。
+    """
+    sg = max(0.1, float(size_gb or 0.0))
+    ad = max(0.0, float(age_days or 0.0))
+    ns = max(1, int(seeders or 1))
+    # T0=49 天（7 周），N0=7 人：存活越久、做种越少，单 GB 时魔产出越高
+    age_factor = 1.0 - math.pow(10.0, -ad / 49.0)
+    # 刚发布 0 天给保底 0.05，避免全 0
+    age_factor = max(0.05, age_factor)
+    seeder_factor = 1.0 + math.sqrt(2.0) * math.pow(10.0, -(ns - 1) / 6.0)
+    bonus_a = age_factor * sg * seeder_factor
+    bonus_per_gb = bonus_a / max(0.5, sg)
+    return round(bonus_a, 2), round(bonus_per_gb, 3)
+
+
+def _item_bonus_metrics(it, info, now):
+    """估算当前在持种子的实时 (bonus_a, bonus_per_gb, age_days, seeders)。"""
+    sz_b = int(_num_or((info or {}).get("size") or (it or {}).get("size"), 0))
+    size_gb = sz_b / (1024.0 ** 3) if sz_b > 0 else 1.0
+    created_ts = float((it or {}).get("created_ts") or 0)
+    if created_ts > 0:
+        age_days = max(0.0, (now - created_ts) / 86400.0)
+    else:
+        added = float((it or {}).get("added") or now)
+        seeding_s = float((info or {}).get("seeding_time") or 0)
+        age_days = max((now - added) / 86400.0, seeding_s / 86400.0)
+    seeders = int((info or {}).get("num_complete") or (info or {}).get("num_seeds") or (it or {}).get("seeders") or 1)
+    if seeders < 1:
+        seeders = 1
+    ba, bpg = _calc_bonus_metrics(size_gb, age_days, seeders)
+    return ba, bpg, round(age_days, 1), seeders
+
+
+def _score(row, now):
+    """返回归一化后的候选字典；不合格返回 None。
+    根据循环收益目标（upload / balanced / bonus）自动切换上传打分与时魔打分。
     """
     st = row.get("status") or {}
     try:
@@ -743,50 +787,53 @@ def _score(row, now):
         return None
     seeders = int(st.get("seeders") or 0)
     leechers = int(st.get("leechers") or 0)
-    # ★ 断种直接过滤（2026-11-06）：seeders=0 大概率是「没源」而非「独家供给」。
-    #   发布者一旦上线就会立即做种（seeders≥1），seeders=0 几乎等于死种，
-    #   加进来只会 0 速白占槽位 + 磁盘。实测这类种 availability=0，一字节下不动。
     if seeders <= 0:
         return None
-    if seeders > int(_cfg["max_seeders"]):
-        return None
-    if leechers < int(_cfg["min_leech"]):
-        return None
+
     now_cn = now.astimezone(_CN_TZ) if getattr(now, "tzinfo", None) else now.replace(tzinfo=_CN_TZ)
     now_ts = now_cn.timestamp()
     created = _parse_dt(row.get("createdDate") or st.get("createdDate"))
     if not created:
         return None
     age_h = (now_cn - created).total_seconds() / 3600.0
-    if age_h < 0 or age_h > float(_cfg["max_age_h"]):
+    if age_h < 0:
         return None
+    age_days = age_h / 24.0
+
     fi = _extract_free_info(row, now_ts=now_ts)
     if not fi["is_free"]:
         return None
     free_end_ts = fi["free_end"]
-    # 没有结束时间 = 全站活动/永久免费，按「很久」算（不会因此被排除）
     left_h = (free_end_ts - now_ts) / 3600.0 if free_end_ts is not None else 999.0
     if left_h < float(_cfg["min_free_left_h"]):
         return None
-    # 免费期内下得完吗？扣除 5 分钟提前止损缓冲再留 1.6 倍余量（速度会抖，免费结束前必须下完）
     speed = _est_speed_mbps()
     est_h = size_gb * 1024.0 / max(0.2, speed) / 3600.0
     usable_left_h = max(0.0, left_h - FREE_STOP_BUFFER_SEC / 3600.0)
     if left_h < 900 and est_h * 1.6 > usable_left_h:
         return None
+
     discount = fi["discount"]
+    bonus_a, bonus_per_gb = _calc_bonus_metrics(size_gb, age_days, seeders)
+    goal = _recycle_goal()
+    b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
+    b_min_d = max(0.0, float(_cfg.get("bonus_min_age_days") or 7))
+
+    # 1) 时魔资格与打分（冷门免费老种）
+    is_bonus_cand = (seeders <= b_max_s and age_days >= b_min_d)
+    dl_factor = 0.65 if seeders == 1 else (1.15 if seeders <= 8 else 1.0)
+    bonus_score = round(bonus_per_gb * dl_factor * (1.2 if "2X" in discount else 1.0) * 1.5, 2)
+
+    # 2) 上传资格与打分（首发热门免费新种）
+    is_upload_cand = (
+        seeders <= int(_cfg["max_seeders"])
+        and leechers >= int(_cfg["min_leech"])
+        and age_h <= float(_cfg["max_age_h"])
+    )
     fresh = math.exp(-max(0.0, age_h) / 12.0)
     supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
-    if 15 <= size_gb <= 80:
-        vf = 1.0
-    elif size_gb < 15:
-        vf = 0.78
-    else:
-        vf = 0.85
-    # 2x 免费 = 上传翻倍，同样体积收益高一档
+    vf = 1.0 if 15 <= size_gb <= 80 else (0.78 if size_gb < 15 else 0.85)
     multi = 1.5 if "2X" in discount else 1.0
-    # ★ 盒子饱和度修正（v2.4.0）：家宽抢不过已涌入大量 10G 盒子的红海种，
-    #   给「真蓝海首发（做种<=15且供需比>=2.5）」加权，对「盒子已扎堆/做种反超下载」强惩罚。
     ratio_sl = (leechers + 1.0) / (seeders + 1.0)
     if seeders <= 15 and ratio_sl >= 2.5:
         crowd = 1.25
@@ -796,6 +843,35 @@ def _score(row, now):
         crowd = 0.55
     else:
         crowd = 1.0
+    upload_score = round(fresh * supply * vf * multi * crowd, 2)
+
+    if goal == "bonus":
+        if not is_bonus_cand:
+            return None
+        final_score = bonus_score
+        why = "极冷高时魔" if seeders <= 6 and age_days >= 14 else "冷门时魔种"
+    elif goal == "balanced":
+        if not is_upload_cand and not (is_bonus_cand and bonus_per_gb >= 0.7):
+            return None
+        if is_upload_cand and is_bonus_cand:
+            final_score = round(max(upload_score, bonus_score) * 1.15, 2)
+            why = "上传+时魔双优"
+        elif is_bonus_cand and not is_upload_cand:
+            final_score = round(bonus_score * 0.95, 2)
+            why = "高时魔老种"
+        else:
+            final_score = upload_score
+            why = ("真蓝海首发" if seeders <= 15 and ratio_sl >= 2.5 and age_h < 2 else
+                   "首发窗口" if age_h < 2 and seeders < 10 else
+                   "供需失衡" if supply > 1.5 else "常规")
+    else:
+        if not is_upload_cand:
+            return None
+        final_score = upload_score
+        why = ("真蓝海首发" if seeders <= 15 and ratio_sl >= 2.5 and age_h < 2 else
+               "首发窗口" if age_h < 2 and seeders < 10 else
+               "供需失衡" if supply > 1.5 else "常规")
+
     return {
         "tid": str(row.get("id") or ""),
         "name": (row.get("name") or "").strip(),
@@ -805,15 +881,17 @@ def _score(row, now):
         "seeders": seeders,
         "leechers": leechers,
         "age_h": round(age_h, 1),
+        "age_days": round(age_days, 1),
+        "created_ts": created.timestamp(),
+        "bonus_a": bonus_a,
+        "bonus_per_gb": bonus_per_gb,
         "free_left_h": round(left_h, 1) if left_h < 900 else None,
         "free_end": free_end_ts,
         "discount": discount,
         "mode": row.get("_mode") or "normal",
-        "score": round(fresh * supply * vf * multi * crowd, 2),
+        "score": final_score,
         "strict": True,
-        "why": ("真蓝海首发" if seeders <= 15 and ratio_sl >= 2.5 and age_h < 2 else
-                "首发窗口" if age_h < 2 and seeders < 10 else
-                "供需失衡" if supply > 1.5 else "常规"),
+        "why": why,
         **_row_meta_tags(row),
     }
 
@@ -848,6 +926,7 @@ def _score_relaxed(row, now):
     if left_h < 0.5:
         return None
     discount = fi["discount"]
+    bonus_a, bonus_per_gb = _calc_bonus_metrics(size_gb, age_h / 24.0, seeders)
     fresh = math.exp(-age_h / 24.0)
     supply = math.sqrt((leechers + 1.0) / (seeders + 1.0))
     multi = 1.5 if "2X" in discount else 1.0
@@ -860,6 +939,10 @@ def _score_relaxed(row, now):
         "seeders": seeders,
         "leechers": leechers,
         "age_h": round(age_h, 1),
+        "age_days": round(age_h / 24.0, 1),
+        "created_ts": created.timestamp() if created else 0.0,
+        "bonus_a": bonus_a,
+        "bonus_per_gb": bonus_per_gb,
         "free_left_h": round(left_h, 1) if left_h < 900 else None,
         "free_end": free_end_ts,
         "discount": discount,
@@ -928,7 +1011,8 @@ def _next_mode(modes):
 
 def _cached_mode(mode):
     """只看缓存，不发请求（轮空的那个分区用它）。"""
-    return (_MODE_CACHE.get(mode) or {}).get("rows") or []
+    key = f"{mode}:bonus" if _recycle_goal() == "bonus" else mode
+    return (_MODE_CACHE.get(key) or _MODE_CACHE.get(mode) or {}).get("rows") or []
 
 
 def _throttle_state():
@@ -954,38 +1038,65 @@ def _err_text(mode, exc):
     return "%s区拉取失败：%s" % ("成人" if mode == "adult" else "综合", exc)
 
 
+def _call_search(mode, page, size, sort_field="CREATED_DATE", sort_dir="DESC"):
+    """兼容调用 _search：支持带排序参数的新版 mteam_brush_search 与旧版 3 参单测 mock。"""
+    try:
+        return _search(mode, page, size, sort_field=sort_field, sort_dir=sort_dir) or []
+    except TypeError:
+        return _search(mode, page, size) or []
+
+
 def _fetch_mode(mode, ttl):
-    """取某个模式的最新免费种（带 TTL 缓存）。命中缓存时**不发任何请求**。"""
+    """取某个模式的免费种（带 TTL 缓存）。命中缓存时**不发任何请求**。
+    - upload 模式：按 CREATED_DATE DESC 拉最新热种
+    - bonus 模式：按 SEEDERS ASC 拉冷门免费老种
+    - balanced 模式：交替/合并拉取最新热种 + 冷门免费老种
+    """
     now = time.time()
-    hit = _MODE_CACHE.get(mode)
+    goal = _recycle_goal()
+    cache_key = f"{mode}:bonus" if goal == "bonus" else mode
+    hit = _MODE_CACHE.get(cache_key)
     if hit and now - hit["ts"] < ttl:
-        # ★ 缓存是上一次**成功**请求写进来的，命中它说明那个分区现在是好的
-        #   —— 必须顺手清掉旧错误，否则一次瞬时限流会一直挂在页面上
-        #   （2026-11-10 现场：日志里零限流，页面却一直显示「馒头限流」）。
         _MODE_ERR.pop(mode, None)
         return hit["rows"]
     try:
+        sf, sd = ("SEEDERS", "ASC") if goal == "bonus" else ("CREATED_DATE", "DESC")
         try:
-            rows = _search(mode, 1, 200) or []
+            rows = _call_search(mode, 1, 200, sort_field=sf, sort_dir=sd)
         except Exception as exc_sz:
-            # 站方若收紧 pageSize=200（参数错误），自动降回 100
             if any(h in str(exc_sz) for h in ("參數", "参数", "param")):
-                rows = _search(mode, 1, 100) or []
+                rows = _call_search(mode, 1, 100, sort_field=sf, sort_dir=sd)
             else:
                 raise
+        # balanced 模式顺手补拉一页冷门免费老种（复用独立长 TTL=360s 缓存，不放大限流压力）
+        if goal == "balanced":
+            bkey = f"{mode}:bonus"
+            bhit = _MODE_CACHE.get(bkey)
+            if not bhit or now - bhit["ts"] >= max(ttl, 360.0):
+                try:
+                    brows = _call_search(mode, 1, 100, sort_field="SEEDERS", sort_dir="ASC")
+                    _MODE_CACHE[bkey] = {"ts": now, "rows": brows, "pages": 1}
+                except Exception:  # noqa: BLE001
+                    brows = (bhit or {}).get("rows") or []
+            else:
+                brows = bhit["rows"]
+            if brows:
+                seen_ids = {str(r.get("id") or "") for r in rows if isinstance(r, dict)}
+                merged = list(rows)
+                for br in brows:
+                    if isinstance(br, dict) and str(br.get("id") or "") not in seen_ids:
+                        seen_ids.add(str(br.get("id") or ""))
+                        merged.append(br)
+                rows = merged
     except Exception as exc:      # noqa: BLE001
-        # ★ 同一句错误不重复写：文案里刻意不带剩余秒数（带的话每轮都变），
-        #   前端 90 秒拉一次也不会看到字在跳。
         text = _err_text(mode, exc)
         cur = _MODE_ERR.get(mode)
         if not isinstance(cur, dict) or cur.get("text") != text:
             _MODE_ERR[mode] = {"text": text, "ts": now}
         else:
-            cur["ts"] = now        # 同样的错误还在延续：刷新时间，别让它提前过期
-        # 失败时保留上一轮的行：限流期间页面仍有东西可看，
-        # 而不是突然变成「没有符合策略的免费种」（那是误报）。
+            cur["ts"] = now
         return (hit or {}).get("rows") or []
-    _MODE_CACHE[mode] = {"ts": now, "rows": rows, "pages": 1}
+    _MODE_CACHE[cache_key] = {"ts": now, "rows": rows, "pages": 1}
     _MODE_ERR.pop(mode, None)
     return rows
 
@@ -1252,6 +1363,8 @@ def add(tid, by="manual", disk=None, subdir=""):
             "save_path": os.path.join(target_dir, t.get("name") or tid),
             "dir": target_dir, "disk": ds["id"] if ds else "",
             "added": time.time(), "free_end": end,
+            "created_ts": float(meta.get("created_ts") or 0.0),
+            "seeders": int(meta.get("seeders") or 0),
             "mode": meta.get("mode") or "normal", "by": by,
             "cat_path": str(meta.get("cat_path") or "").strip(),
             "cat_key": str(meta.get("cat_key") or "").strip(),
@@ -2745,23 +2858,37 @@ def clean():
             # 先立刻 pause 止血 + 趁仍在免费期触发一次 reannounce 结清流量 → 再删除种子和文件
             acted += _stop_free_expired(h, it, "免费期不足5分钟仍未下完（防计费止损）", drop_item=True)
             continue
-        if progress >= 0.999 and seeding >= keep_sec:
+        goal = _recycle_goal()
+        b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
+        if progress >= 0.999 and goal != "bonus" and seeding >= keep_sec:
             # 高产保护：满 keep_hours 时如果仍在高速飙上传（>= 200 KB/s），自动延期继续赚上传
-            if float(info.get("upspeed") or 0) < _HIGH_UP_PROTECT_BPS:
+            # 均衡双修高时魔豁免：冷门高时魔种（做种人数 <= bonus_max_seeders 且单 GB 时魔 >= 0.9）保留挂魔力
+            _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, now)
+            _bonus_keep = (goal == "balanced" and _sd <= b_max_s and _bpg >= 0.9)
+            if (not _bonus_keep) and float(info.get("upspeed") or 0) < _HIGH_UP_PROTECT_BPS:
                 acted += _drop(h, "做种到期")
                 continue
         # ★ 死种清理（2026-11-06）：见 `_is_dead()`。
         if _is_dead(it, info, now):
             acted += _drop(h, "死种（0%无源）")
             continue
-        # ★ 低产种提前换血（仅循环刷流模式；并入库模式绝不触发低产/红海删除）
-        if (not archive_mode) and _is_low_yield_stale(it, info, now):
-            acted += _drop(h, "低产换血（长期低速/红海）")
-            continue
+        # ★ 低产种提前换血（仅循环刷流模式；专刷时魔模式下已完成做种绝不按低上传删；均衡模式豁免高时魔冷门种）
+        if not archive_mode:
+            if progress >= 0.999 and goal == "bonus":
+                pass
+            elif progress >= 0.999 and goal == "balanced":
+                _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, now)
+                if not (_sd <= b_max_s and _bpg >= 0.9) and _is_low_yield_stale(it, info, now):
+                    acted += _drop(h, "低产换血（双低：低上传且低时魔）")
+                    continue
+            elif _is_low_yield_stale(it, info, now):
+                acted += _drop(h, "低产换血（长期低速/红海）")
+                continue
     if frozen or archive_mode:
         # 停机或「刷流并入库」模式下绝不执行配额淘汰删除，保护已完成资源不被删
         return acted
-    # 配额：某块盘超了就从「已完成且做种最久」开始删
+    goal = _recycle_goal()
+    # 配额：某块盘超了就淘汰已完成种（bonus 模式优先淘汰单 GB 时魔最低种；upload/balanced 优先淘汰低上传且低时魔老种）
     for ds in _disk_state():
         over = ds["used"] - ds["quota"]
         if over <= 0:
@@ -2778,10 +2905,17 @@ def clean():
             if dr == ds_norm or dr.startswith(ds_norm + "/") or sp == ds_norm or sp.startswith(ds_norm + "/"):
                 info = alive.get(h) or {}
                 if float(info.get("progress") or 0) >= 0.999:
-                    # 优先淘汰低速（<50KB/s）老种，保留正在高速上传的种
-                    low_up = 1 if float(info.get("upspeed") or 0) < 50 * 1024 else 0
-                    alive_done.append((low_up, float(info.get("seeding_time") or 0), h))
-        for _, _, h in sorted(alive_done, reverse=True):
+                    _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, now)
+                    if goal == "bonus":
+                        # 专刷时魔：单 GB 时魔最低的排最前优先淘汰（reverse=True 所以取负值）
+                        alive_done.append((-_bpg, float(info.get("seeding_time") or 0), h))
+                    else:
+                        low_up = 1 if float(info.get("upspeed") or 0) < 50 * 1024 else 0
+                        # 均衡模式下优先保留高时魔种
+                        bonus_pen = -_bpg if goal == "balanced" else 0.0
+                        alive_done.append((low_up, bonus_pen, float(info.get("seeding_time") or 0), h))
+        for tup in sorted(alive_done, reverse=True):
+            h = tup[-1]
             if over <= 0:
                 break
             with _lock:
@@ -2789,7 +2923,7 @@ def clean():
                     continue
                 it = _state["items"].get(h) or {}
                 sz = int(it.get("size") or 0)
-            if _drop(h, "超出磁盘配额"):
+            if _drop(h, "超出磁盘配额（淘汰低时魔种）" if goal == "bonus" else "超出磁盘配额"):
                 over -= sz
                 acted += 1
     return acted
@@ -2983,7 +3117,7 @@ def _preempt_for_candidate(need_bytes):
     min_free = float(_cfg["min_free_after_gb"]) * 1024 ** 3
     pref_disk = str(_cfg.get("default_disk") or "").strip().lower()
     for ds in _disk_state():
-        if pref_disk and str(ds.get("id") or "").strip().lower() != pref_disk:
+        if pref_disk and pref_disk != "auto" and str(ds.get("id") or "").strip().lower() != pref_disk:
             continue
         if hasattr(organizer, "_is_disk_writable") and not organizer._is_disk_writable(ds["id"]):
             continue
@@ -3010,7 +3144,14 @@ def _preempt_for_candidate(need_bytes):
                 continue               # 刚下完不到 30 分钟的种先给起速机会
             sz = int(info.get("size") or it.get("size") or 0)
             if sz > 0:
-                evictable.append((up, -seeding, sz, h))
+                _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, time.time())
+                goal = _recycle_goal()
+                if goal == "bonus":
+                    evictable.append((_bpg, -seeding, sz, h))
+                elif goal == "balanced":
+                    evictable.append((up + _bpg * 200 * 1024, -seeding, sz, h))
+                else:
+                    evictable.append((up, -seeding, sz, h))
         if not evictable:
             continue
         room_now = min(ds["quota"] - ds["used"], ds["free"] - min_free)
@@ -4144,6 +4285,14 @@ def set_config(patch):
                 v = str(v or "recycle").strip().lower()
                 if v not in ("recycle", "archive"):
                     continue
+            if k == "recycle_goal":
+                v = str(v or "balanced").strip().lower()
+                if v not in ("upload", "balanced", "bonus"):
+                    continue
+            if k == "bonus_max_seeders":
+                v = max(1, min(100, int(v)))
+            if k == "bonus_min_age_days":
+                v = max(0, min(365, int(v)))
             if k == "default_disk":
                 # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
                 # 而失败原因藏在「配额不足」里，很难看出是配置写错了。
@@ -4186,6 +4335,9 @@ def set_config(patch):
     if "brush_mode" in changed and _is_archive_mode() and _cfg.get("enabled"):
         # 刚切到「刷流并入库」且刷流开启中：后台立即触发一轮归档检查，不必等下一轮 60s 轮询
         threading.Thread(target=clean, daemon=True).start()
+    if any(k in changed for k in ("recycle_goal", "bonus_max_seeders", "bonus_min_age_days", "brush_mode")):
+        _LAST_CAND["ts"] = 0.0
+        _LAST_CAND_ALL["ts"] = 0.0
     return {"ok": True, "changed": changed, "config": dict(_cfg)}
 
 
@@ -4219,6 +4371,7 @@ def status():
         if h in _keeps:
             # 标了保留的种只出现在「保留 · 转正入库队列」，不再挂在「正在刷流」里
             continue
+        _ba, _bpg, _age_d, _sd = _item_bonus_metrics(it, info, now)
         items.append({
             "hash": h, "tid": it.get("tid"), "name": it.get("name"),
             "size": int(_num_or(info.get("size") or it.get("size"), 0)),
@@ -4228,6 +4381,10 @@ def status():
             "dlspeed": int(info.get("dlspeed") or 0),
             "ratio": round(float(info.get("ratio") or 0), 2),
             "seeding_h": round(float(info.get("seeding_time") or 0) / 3600.0, 1),
+            "seeders": _sd,
+            "age_days": _age_d,
+            "bonus_a": _ba,
+            "bonus_per_gb": _bpg,
             "state": state,
             # 暂停态给前端：条目行要显示「已暂停」而不是「下载 17.3%」，
             # 否则开关关着、进度不动，看起来像卡住了。
@@ -4315,11 +4472,20 @@ def status():
         _netcheck_bg()
     qb_ov = _qb_allstats()
     net_info = _net_view(qb_conn=(qb_ov or {}).get("conn_status") or "")
+    seeding_items = [x for x in items if float(x.get("progress") or 0) >= 99.9]
+    b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
+    bonus_summary = {
+        "goal": _recycle_goal(),
+        "total_a": round(sum(float(x.get("bonus_a") or 0) for x in seeding_items), 1),
+        "seeding_count": len(seeding_items),
+        "cold_count": sum(1 for x in seeding_items if int(x.get("seeders") or 0) <= b_max_s),
+    }
     return {
         "enabled": bool(_cfg["enabled"]),
         # frozen = 引擎停机（关开关或代理保护触发）：未下完的种已暂停、clean() 一条都不删。
         "frozen": (not bool(_cfg["enabled"])) or bool(net_info.get("guard_active")),
         "net": net_info,
+        "bonus_summary": bonus_summary,
         "upload_prio": _upload_prio_view(),
         "dl_yield": _dl_yield_view(),
         "up_protect_dl": _up_protect_dl_view(),

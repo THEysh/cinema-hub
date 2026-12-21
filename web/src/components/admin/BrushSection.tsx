@@ -189,6 +189,9 @@ export function BrushSection() {
   // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
   const [cfgDirty, setCfgDirty] = useState(false)
   const [brushMode, setBrushMode] = useState<'recycle' | 'archive'>('recycle')
+  const [recycleGoal, setRecycleGoal] = useState<'upload' | 'balanced' | 'bonus'>('balanced')
+  const [bonusMaxSeeders, setBonusMaxSeeders] = useState('15')
+  const [bonusMinAgeDays, setBonusMinAgeDays] = useState('7')
   const [modes, setModes] = useState<string[]>(['normal', 'adult'])
   const [maxActive, setMaxActive] = useState('3')
   const [quotaRatio, setQuotaRatio] = useState('30')
@@ -360,6 +363,13 @@ export function BrushSection() {
     const c = stQ.data?.config
     if (!c || cfgDirty) return
     setBrushMode(c.brush_mode === 'archive' ? 'archive' : 'recycle')
+    setRecycleGoal(
+      c.recycle_goal === 'upload' || c.recycle_goal === 'bonus' || c.recycle_goal === 'balanced'
+        ? c.recycle_goal
+        : 'balanced',
+    )
+    setBonusMaxSeeders(String(c.bonus_max_seeders ?? 15))
+    setBonusMinAgeDays(String(c.bonus_min_age_days ?? 7))
     setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
     setMaxActive(String(c.max_active ?? 3))
     setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.3) * 100)))
@@ -418,6 +428,9 @@ export function BrushSection() {
       const dl = Math.max(0, Number(brushDlLim) || 0)
       return api.brushConfig({
         brush_mode: brushMode,
+        recycle_goal: recycleGoal,
+        bonus_max_seeders: Math.min(100, Math.max(1, Math.round(Number(bonusMaxSeeders) || 15))),
+        bonus_min_age_days: Math.min(365, Math.max(0, Math.round(Number(bonusMinAgeDays) || 7))),
         modes: modes.length > 0 ? modes : ['normal'],
         max_active: ma,
         quota_ratio: qr / 100,
@@ -1334,6 +1347,11 @@ export function BrushSection() {
                   <div className="tnum mt-0.5 text-base font-bold text-amber-300">
                     {Math.round(acc.bonus || 0).toLocaleString()}
                   </div>
+                  {(st?.bonus_summary?.seeding_count ?? 0) > 0 && (
+                    <div className="tnum text-[10px] text-amber-200/75">
+                      时魔 A≈{st?.bonus_summary?.total_a ?? 0} · 冷门 {st?.bonus_summary?.cold_count ?? 0}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1536,9 +1554,9 @@ export function BrushSection() {
                   [
                     {
                       id: 'recycle',
-                      title: '循环刷流模式（默认）',
-                      badge: '省磁盘',
-                      desc: '落盘刷流专区，做种到期 / 低产换血 / 超配额自动删种删文件腾空间（仅手动点「保留」的入库）',
+                      title: '循环刷流模式（刷上传 & 时魔）',
+                      badge: '上传+时魔',
+                      desc: '落盘刷流专区不污染片库，支持在「抢上传 / 均衡双修 / 专刷时魔」之间自由切换，自动按目标选种与优胜劣汰',
                     },
                     {
                       id: 'archive',
@@ -1574,6 +1592,68 @@ export function BrushSection() {
                 })}
               </div>
             </div>
+
+            {/* Recycle Goal Switcher: Upload vs Balanced vs Bonus */}
+            {brushMode === 'recycle' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-200">循环收益目标</span>
+                  <span className="text-[11px] text-slate-400">
+                    全部严格 100% 免费 + 5 分钟免费止损，按目标自动切换选种与淘汰算法
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {(
+                    [
+                      {
+                        id: 'upload',
+                        title: '抢上传（追新热种）',
+                        badge: '拉分享率',
+                        desc: '专追首发热门免费新种，到期或低上传自动快速换血',
+                      },
+                      {
+                        id: 'balanced',
+                        title: '均衡双修（上传 + 时魔）',
+                        badge: '推荐',
+                        desc: '新热种抢上传 + 保留冷门高时魔种，只淘汰双低种',
+                      },
+                      {
+                        id: 'bonus',
+                        title: '专刷时魔（挂魔力养老）',
+                        badge: '高魔力',
+                        desc: '专捞冷门免费老种，0 上传也绝不删，满盘淘汰低时魔种',
+                      },
+                    ] as const
+                  ).map((g) => {
+                    const active = recycleGoal === g.id
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          setCfgDirty(true)
+                          setRecycleGoal(g.id)
+                        }}
+                        className={cn(
+                          'rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer',
+                          active
+                            ? g.id === 'bonus'
+                              ? 'border-amber-400/50 bg-amber-500/15 ring-1 ring-amber-400/30'
+                              : 'border-blue-400/50 bg-blue-500/15 ring-1 ring-blue-400/30'
+                            : 'border-white/[0.08] bg-[#0B0E16]/70 hover:border-white/20',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold text-white">{g.title}</span>
+                          <Badge variant={active ? (g.id === 'bonus' ? 'warn' : 'primary') : 'muted'}>{g.badge}</Badge>
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-slate-400">{g.desc}</p>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* One-Click Presets */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -1700,14 +1780,58 @@ export function BrushSection() {
 
               <div className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
-                  <span>{brushMode === 'archive' ? '下完后处理方式' : '保种满多久自动删 (小时)'}</span>
+                  <span>
+                    {brushMode === 'archive'
+                      ? '下完后处理方式'
+                      : recycleGoal === 'bonus'
+                        ? '时魔筛选门槛（最大做种 / 最小天数）'
+                        : '保种满多久自动删 (小时)'}
+                  </span>
                   {brushMode === 'archive' && (
                     <span className="text-[10px] text-sky-400">自动入库 · 永久做种</span>
+                  )}
+                  {brushMode === 'recycle' && recycleGoal === 'bonus' && (
+                    <span className="text-[10px] text-amber-300">0 上传不删 · 满盘换低效</span>
                   )}
                 </span>
                 {brushMode === 'archive' ? (
                   <div className="flex h-8 items-center rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-2.5 text-[11px] text-sky-200">
                     下完自动转正入库并持续做种（不限时删除）
+                  </div>
+                ) : recycleGoal === 'bonus' ? (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div className="relative">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={bonusMaxSeeders}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setBonusMaxSeeders(e.target.value)
+                        }}
+                        className="tnum h-8 pr-9 text-xs"
+                      />
+                      <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-500">
+                        人内
+                      </span>
+                    </div>
+                    <div className="relative">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={365}
+                        value={bonusMinAgeDays}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setBonusMinAgeDays(e.target.value)
+                        }}
+                        className="tnum h-8 pr-9 text-xs"
+                      />
+                      <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-500">
+                        天老
+                      </span>
+                    </div>
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5">
