@@ -10,7 +10,6 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
-  Copy,
   Download,
   Film,
   Flame,
@@ -37,6 +36,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { V2raySplitGuidePanel } from '@/components/shared/V2raySplitGuidePanel'
 import {
   api,
   posterUrl,
@@ -1070,122 +1070,15 @@ export function BrushSection() {
         </div>
       )}
 
-      {/* v2rayN TUN Split-Tunnel Rule Drawer */}
+      {/* v2rayN TUN Split-Tunnel Visual Step Guide */}
       {showSplitGuide && (
-        <div className="rounded-2xl border border-blue-500/30 bg-[#0F1524]/95 p-4 text-xs space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="font-semibold text-blue-200">
-              开启 v2rayN 时如何让馒头正常计上传且 0 消耗机场流量
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowSplitGuide(false)}
-              className="text-slate-400 hover:text-white cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/80 p-3.5 space-y-1.5">
-              <div className="font-semibold text-emerald-300">方式一（最省心）：关闭 TUN，仅开系统代理</div>
-              <p className="leading-relaxed text-slate-400">
-                在 v2rayN 底部关闭「开启 TUN」，仅留「自动配置系统代理」。浏览器照常科学上网，Docker 里的 qBittorrent
-                完全不走系统代理，天然 100% 家宽直连、0 消耗机场流量。
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-blue-400/25 bg-blue-500/[0.05] p-3.5 space-y-1.5">
-              <div className="font-semibold text-blue-300">方式二（必须开 TUN）：导入下方 4 条直连 JSON 并置顶</div>
-              <p className="leading-relaxed text-slate-400">
-                下方 JSON 是 4 条独立的 <code className="text-emerald-300">direct</code> 规则：
-                <strong className="text-slate-200">Docker/WSL (vmmem) 与 qB 进程</strong>（加密 BT 同样 100% 家宽直连）+{' '}
-                <strong className="text-slate-200">BT 协议</strong> +{' '}
-                <strong className="text-slate-200">馒头域名</strong> +{' '}
-                <strong className="text-slate-200">钉死 Tracker IP</strong>。
-              </p>
-            </div>
-          </div>
-
-          {/* Step-by-step v2rayN JSON import tutorial */}
-          <div className="rounded-xl border border-white/[0.07] bg-[#0B0E16]/90 p-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-100">v2rayN 导入 JSON 分流规则步骤（必须开 TUN 时按此操作）</span>
-              <div className="flex items-center gap-1.5">
-                <Button size="xs" variant="default" onClick={() => copyText(v2rayJsonRules, 'v2rayN 4条直连 JSON 规则')}>
-                  <Copy className="h-3.5 w-3.5" />
-                  一键复制 JSON 规则
-                </Button>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={netcheckMut.isPending}
-                  onClick={() => netcheckMut.mutate()}
-                >
-                  <RefreshCw className={cn('h-3.5 w-3.5', netcheckMut.isPending && 'animate-spin')} />
-                  配好了，立即验证
-                </Button>
-              </div>
-            </div>
-
-            <ol className="list-decimal pl-5 space-y-1.5 text-[11px] leading-relaxed text-slate-300">
-              <li>
-                先点右上角 <strong className="text-blue-300">「一键复制 JSON 规则」</strong>（含{' '}
-                <code className="text-emerald-300">com.docker.backend.exe / vmmem</code> 进程直连等 4 条独立{' '}
-                <code className="text-emerald-300">direct</code> 规则，每条只带一个匹配字段，避免 AND 不命中）。
-              </li>
-              <li>
-                打开 v2rayN → 顶部菜单 <strong className="text-white">设置 → 路由设置</strong> → 双击当前启用的规则集（如{' '}
-                <code className="text-slate-200">绕过大陆</code> / <code className="text-slate-200">V4-绕过大陆</code>）。
-              </li>
-              <li>
-                在规则列表界面点击 <strong className="text-white">导入规则 → 从剪贴板导入</strong>。
-              </li>
-              <li>
-                <strong className="text-amber-300">关键一步：</strong>把刚导入的 4 条规则全部
-                <strong className="text-white">「上移 / 置顶」到列表最前面</strong>（必须排在代理规则之前）→ 点确定保存，并
-                <strong className="text-white">重新开关一次 TUN（或按 Enter 重载核心）</strong>。
-              </li>
-              <li>
-                点上方 <strong className="text-emerald-300">「配好了，立即验证」</strong> 确认馒头出口为{' '}
-                <code className="text-emerald-300">CN</code>；再随便开一个热门种下载，看 v2rayN 底部代理速率保持在{' '}
-                <code className="text-emerald-300">0 KB/s</code> 附近，即说明彻底 0 消耗机场流量。
-              </li>
-            </ol>
-          </div>
-
-          {/* Docker Desktop image pull proxy reminder */}
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 space-y-1.5">
-            <div className="font-semibold text-amber-200">
-              配套设置（防止 docker pull 拉镜像失败）：在 Docker Desktop 配置拉镜像代理
-            </div>
-            <p className="text-[11px] leading-relaxed text-amber-100/80">
-              放行 <code className="text-amber-200">qbittorrent.exe / vmmem</code> 直连（不再直连{' '}
-              <code className="text-emerald-300">com.docker.backend.exe</code>）后，qB 与馒头默认走家宽，Docker 拉镜像稳定走代理；外网字幕/刮削已通过{' '}
-              <code className="text-amber-200">docker-compose.proxy.yml</code> 显式走{' '}
-              <code className="text-amber-200">host.docker.internal:10808</code>。如需显式指定拉镜像代理，按以下配置：
-            </p>
-            <ol className="list-decimal pl-5 space-y-1 text-[11px] leading-relaxed text-amber-100/85">
-              <li>
-                打开 <strong className="text-white">Docker Desktop → Settings → Resources → Proxies</strong>。
-              </li>
-              <li>
-                上方 <strong className="text-white">Docker Desktop proxy</strong>（管拉镜像）选{' '}
-                <strong className="text-white">Manual configuration</strong>：<strong className="text-white">Web Server (HTTP)</strong> 与{' '}
-                <strong className="text-white">Secure Web Server (HTTPS)</strong> 均填{' '}
-                <code className="rounded bg-black/35 px-1.5 py-0.5 text-emerald-300">http://127.0.0.1:10808</code>
-                （拉镜像走 HTTPS，所以两栏都要填，协议头均为 <code className="text-emerald-300">http://</code>）；
-                <strong className="text-white">Bypass</strong> 填{' '}
-                <code className="rounded bg-black/35 px-1.5 py-0.5 text-slate-200">localhost,127.0.0.1,.local</code>。
-              </li>
-              <li>
-                下方 <strong className="text-white">Containers proxy</strong>（管容器出站）选{' '}
-                <strong className="text-emerald-300">No proxy</strong>，确保 qB 全端口直连，点{' '}
-                <strong className="text-white">Apply &amp; restart</strong> 即可。
-              </li>
-            </ol>
-          </div>
-        </div>
+        <V2raySplitGuidePanel
+          v2rayJsonRules={v2rayJsonRules}
+          netChecking={netcheckMut.isPending}
+          onCopyJson={() => copyText(v2rayJsonRules, 'v2rayN 4条直连 JSON 规则')}
+          onVerifyNet={() => netcheckMut.mutate()}
+          onClose={() => setShowSplitGuide(false)}
+        />
       )}
 
       {/* Contextual Alert Banners (only shown when actionable) */}

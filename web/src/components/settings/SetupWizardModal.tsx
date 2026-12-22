@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Download,
   Film,
@@ -25,6 +26,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { DirPickerModal } from '@/components/settings/DirPickerModal'
 import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
+import { MteamGuideModal } from '@/components/shared/MteamGuideModal'
 
 interface SetupWizardModalProps {
   open: boolean
@@ -725,12 +727,18 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
 
               {/* M-Team */}
               <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white">M-Team 馒头 PT（直连官方 API）</span>
-                  <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
-                    {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
-                    测试 API
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button size="sm" variant="ghost" onClick={() => setShowMteamGuide(true)}>
+                      <BookOpen className="h-3 w-3 text-sky-400" />
+                      图文教程
+                    </Button>
+                    <Button size="sm" variant="ghost" disabled={testing.mteam} onClick={() => void runTest('mteam')}>
+                      {testing.mteam ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                      测试 API
+                    </Button>
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <Input
@@ -763,10 +771,11 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                       </Button>
                       <button
                         type="button"
-                        onClick={() => setShowMteamGuide((v) => !v)}
-                        className="text-[11px] text-sky-400 hover:underline cursor-pointer"
+                        onClick={() => setShowMteamGuide(true)}
+                        className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:underline cursor-pointer"
                       >
-                        {showMteamGuide ? '收起教程' : '获取教程'}
+                        <BookOpen className="h-3 w-3" />
+                        配置教程
                       </button>
                     </div>
                   </div>
@@ -794,25 +803,8 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                     }
                   />
                   {renderTestBadge('mteam_login')}
-                  {showMteamGuide && (
-                    <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-2.5 text-[11px] leading-relaxed text-slate-300 space-y-2">
-                      <div>
-                        <div className="font-semibold text-sky-300">一、获取 M-Team API 令牌（x-api-key）</div>
-                        <ol className="mt-0.5 list-decimal pl-4 space-y-0.5 text-slate-300/90">
-                          <li>登录 M-Team 网页 → 右上角头像进入 <strong className="text-white">控制台</strong>；</li>
-                          <li>左侧菜单进入 <strong className="text-white">實驗室（实验室）→ 存取令牌</strong>，生成并复制密钥填入上方。</li>
-                        </ol>
-                      </div>
-                      <div>
-                        <div className="font-semibold text-sky-300">二、开启「密碼 + 動態驗證碼二級驗證」并获取 TOTP 密钥</div>
-                        <ol className="mt-0.5 list-decimal pl-4 space-y-0.5 text-slate-300/90">
-                          <li>进入 <strong className="text-white">控制台 → 安全設定</strong>，开启 <strong className="text-white">「啟用密碼+動態驗證碼二級驗證」</strong>；</li>
-                          <li>先用手机验证器扫码并输入 6 位码完成启用，同时把页面显示的 <strong className="text-white">Base32 字母数字密钥</strong>（不是 6 位临时数字）粘贴到上方即可。</li>
-                        </ol>
-                      </div>
-                    </div>
-                  )}
                 </div>
+                <MteamGuideModal open={showMteamGuide} onOpenChange={setShowMteamGuide} />
               </div>
             </div>
           )}
