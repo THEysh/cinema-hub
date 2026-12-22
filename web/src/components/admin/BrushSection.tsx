@@ -177,11 +177,9 @@ export function BrushSection() {
   const [sizeMax, setSizeMax] = useState('150')
   const [keepHours, setKeepHours] = useState('24')
   const [dailyUploadLimitGb, setDailyUploadLimitGb] = useState('0')
-  const [brushDlLim, setBrushDlLim] = useState('0')
   const [defaultDisk, setDefaultDisk] = useState('auto')
   const [proxyGuard, setProxyGuard] = useState(true)
   const [uploadPrioEnabled, setUploadPrioEnabled] = useState(true)
-  const [uploadCapMbps, setUploadCapMbps] = useState('0')
   const [autoReannounce, setAutoReannounce] = useState(true)
   const [upProtectDl, setUpProtectDl] = useState(true)
   const [fastEvictStale, setFastEvictStale] = useState(true)
@@ -354,11 +352,9 @@ export function BrushSection() {
     setSizeMax(String(c.size_max_gb ?? 150))
     setKeepHours(String(c.keep_hours ?? 24))
     setDailyUploadLimitGb(String(c.daily_upload_limit_gb ?? 0))
-    setBrushDlLim(String(c.dl_limit_mbps ?? 0))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
     setProxyGuard(c.proxy_guard !== false)
     setUploadPrioEnabled(c.upload_prio_enabled !== false)
-    setUploadCapMbps(String(c.upload_cap_mbps ?? 0))
     setAutoReannounce(c.auto_reannounce !== false)
     setUpProtectDl(c.up_protect_dl !== false)
     setFastEvictStale(c.fast_evict_stale !== false)
@@ -403,7 +399,6 @@ export function BrushSection() {
       const sMin = Math.max(1, Number(sizeMin) || 15)
       const sMax = Math.max(sMin + 5, Number(sizeMax) || 150)
       const kh = Math.min(720, Math.max(1, Math.round(Number(keepHours) || 24)))
-      const dl = Math.max(0, Number(brushDlLim) || 0)
       return api.brushConfig({
         brush_mode: 'recycle',
         recycle_goal: recycleGoal,
@@ -424,11 +419,9 @@ export function BrushSection() {
         size_max_gb: sMax,
         keep_hours: kh,
         daily_upload_limit_gb: Math.max(0, Math.min(100000, Math.round(Number(dailyUploadLimitGb) || 0))),
-        dl_limit_mbps: dl,
         default_disk: defaultDisk || 'auto',
         proxy_guard: proxyGuard,
         upload_prio_enabled: uploadPrioEnabled,
-        upload_cap_mbps: Math.max(0, Math.round(Number(uploadCapMbps) || 0)),
         auto_reannounce: autoReannounce,
         up_protect_dl: upProtectDl,
         fast_evict_stale: fastEvictStale,
@@ -1156,35 +1149,37 @@ export function BrushSection() {
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button
-                size="sm"
-                className="flex-1"
+                size="xs"
+                className="flex-1 min-w-[104px] whitespace-nowrap"
                 variant={enabled ? 'secondary' : 'default'}
                 disabled={toggleMut.isPending}
                 onClick={() => toggleMut.mutate(!enabled)}
               >
-                {enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                {enabled ? <Pause className="h-3.5 w-3.5 shrink-0" /> : <Play className="h-3.5 w-3.5 shrink-0" />}
                 {enabled ? '暂停自动刷流' : '开启自动刷流'}
               </Button>
               <Button
-                size="sm"
+                size="xs"
+                className="shrink-0 whitespace-nowrap"
                 variant={showCfg ? 'secondary' : 'ghost'}
                 onClick={() => {
                   setCfgDirty(false)
                   setShowCfg((v) => !v)
                 }}
               >
-                <Settings2 className="h-3.5 w-3.5" />
+                <Settings2 className="h-3.5 w-3.5 shrink-0" />
                 策略
               </Button>
               <Button
-                size="sm"
+                size="xs"
+                className="shrink-0 whitespace-nowrap"
                 variant={showQbTune ? 'secondary' : 'ghost'}
                 title="体检并一键优化 qBittorrent 家宽刷流参数（上传算法/槽位/连接数/磁盘I/O）"
                 onClick={() => setShowQbTune((v) => !v)}
               >
-                <Gauge className="h-3.5 w-3.5" />
+                <Gauge className="h-3.5 w-3.5 shrink-0" />
                 qB 体检
               </Button>
             </div>
@@ -1781,9 +1776,6 @@ export function BrushSection() {
                       <Badge variant={smartOnCount >= 4 ? 'ok' : 'muted'}>
                         已启用 {smartOnCount}/5 项智能优化
                       </Badge>
-                      {Number(brushDlLim) > 0 && (
-                        <Badge variant="warn">单种限速 {brushDlLim} MB/s</Badge>
-                      )}
                       {st?.up_protect_dl?.mode === 'protecting' && (
                         <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
                       )}
@@ -1796,36 +1788,7 @@ export function BrushSection() {
 
                   {showAdvCfg && (
                     <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                        <label className="space-y-1">
-                          <span className="text-slate-300">单种下载限速 (MB/s，0 = 不限)</span>
-                          <Input
-                            type="number"
-                            min={0}
-                            value={brushDlLim}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setBrushDlLim(e.target.value)
-                            }}
-                            placeholder="0=不限"
-                            className="tnum h-8 text-xs"
-                          />
-                        </label>
-                        <label className="space-y-1">
-                          <span className="text-slate-300">家宽上行参考值 (Mbps，0 = 自动)</span>
-                          <Input
-                            type="number"
-                            min={0}
-                            max={10000}
-                            value={uploadCapMbps}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setUploadCapMbps(e.target.value)
-                            }}
-                            className="tnum h-8 text-xs"
-                            placeholder="0 = 自动"
-                          />
-                        </label>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div className="space-y-1">
                           <span className="text-slate-300">时魔做种人数范围 (默认 10~50 人)</span>
                           <div className="flex items-center gap-1.5">
