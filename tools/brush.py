@@ -76,7 +76,8 @@ DEFAULTS = {
     #   "optimize" = 满盘自动优化（仅当新种单 GB 时魔 >= 淘汰种 1.5 倍时才低换高，只升不降）
     #   "stop"     = 满盘停手养老（填满配额后彻底停拉新，一颗不删）
     "bonus_full_action": "optimize",
-    "bonus_max_seeders": 15,   # 刷时魔目标：最大做种人数上限（冷门少人做种才高时魔）
+    "bonus_min_seeders": 10,   # 刷时魔目标：最小做种人数下限（避开 1~9 人孤种/龟速陷阱，保证高速下完转做种）
+    "bonus_max_seeders": 50,   # 刷时魔目标：最大做种人数上限（与下限组成 10~50 人高速时魔老种甜蜜区）
     "bonus_min_age_days": 7,   # 刷时魔目标：最小存活天数（老种时魔系数更高）
     "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
     "size_min_gb": 15,         # 太小上传天花板低（几小时就吃满）
@@ -180,6 +181,7 @@ def _norm_item(key, it):
 
 _DAILY_UL_CAP_BPS = 1024       # 达每日上传上限后将 qB 全局上传压至 1 KB/s（保活做种不掉时魔）
 _DAILY_UL_SAVE_TS = 0.0
+_BONUS_BAN_SEC = 7 * 86400     # 刷时魔下载期 0 速/断源淘汰后的冷却黑名单时长（7 天）
 
 _state = {
     "items": {},        # hash -> {tid,name,size,save_path,added,free_end,mode}
@@ -196,6 +198,7 @@ _state = {
         "prev_up_limit": 0,
         "capped_at": 0,
     },
+    "bonus_ban": {},    # "tid:<id>" / "h:<hash>" -> expire_ts
 }
 
 # 由 server.configure() 注入，避免循环 import
@@ -278,6 +281,12 @@ def _load():
                     ok = v in ("recycle", "archive")
             if ok:
                 _cfg[k] = v
+        # 兼容升级：旧配置没有 bonus_min_seeders 且 bonus_max_seeders 停留在老默认值 15 时，
+        # 自动放宽到 50，避免新默认下限 10 与旧上限 15 挤成 10~15 过窄区间
+        if "bonus_min_seeders" not in cfg and int(_cfg.get("bonus_max_seeders") or 0) <= 15:
+            _cfg["bonus_max_seeders"] = DEFAULTS["bonus_max_seeders"]
+        if int(_cfg.get("bonus_max_seeders") or 50) < int(_cfg.get("bonus_min_seeders") or 10):
+            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 10)
     # ★ 配额比例的「历史默认值」太紧：0.02 在 2.5 TB 的盘上只有 ~46 GB，
     #   而馒头当天的免费种基本都在 50~76 GB —— 于是引擎每轮都跳过，界面上只有
     #   「活跃 0」。低于下界直接抬到本文件里的 DEFAULTS，并明确打印一次。
@@ -321,6 +330,57 @@ def _load():
             cur_du["prev_up_limit"] = max(0, int(du["prev_up_limit"]))
         if isinstance(du.get("capped_at"), (int, float)) and not isinstance(du.get("capped_at"), bool):
             cur_du["capped_at"] = max(0, int(du["capped_at"]))
+    bb = data.get("bonus_ban")
+    if isinstance(bb, dict):
+        now_t = time.time()
+        clean_bb = {}
+        for bk, bv in bb.items():
+            if isinstance(bk, str) and isinstance(bv, (int, float)) and not isinstance(bv, bool) and float(bv) > now_t:
+                clean_bb[bk] = float(bv)
+        _state["bonus_ban"] = clean_bb
+
+
+def _bonus_ban_slot():
+    bb = _state.get("bonus_ban")
+    if not isinstance(bb, dict):
+        bb = {}
+        _state["bonus_ban"] = bb
+    return bb
+
+
+def _ban_bonus_item(tid="", h="", now=None, ttl=_BONUS_BAN_SEC):
+    """将刷时魔下载期 0 速/断源淘汰的种子记入冷却黑名单（默认 7 天），避免反复拉回。"""
+    now_t = time.time() if now is None else float(now)
+    exp = now_t + float(ttl)
+    tid_s = str(tid or "").strip()
+    h_s = str(h or "").strip().lower()
+    with _lock:
+        bb = _bonus_ban_slot()
+        # 顺手清理过期项
+        for k in [k for k, v in bb.items() if float(v or 0) <= now_t]:
+            bb.pop(k, None)
+        if tid_s:
+            bb["tid:" + tid_s] = exp
+        if h_s:
+            bb["h:" + h_s] = exp
+        if len(bb) > 500:
+            # 保留最新过期的 500 条
+            keep = sorted(bb.items(), key=lambda kv: -float(kv[1] or 0))[:500]
+            bb.clear()
+            bb.update(keep)
+
+
+def _is_bonus_banned(tid="", h="", now=None):
+    now_t = time.time() if now is None else float(now)
+    tid_s = str(tid or "").strip()
+    h_s = str(h or "").strip().lower()
+    with _lock:
+        bb = _bonus_ban_slot()
+        if tid_s and float(bb.get("tid:" + tid_s) or 0) > now_t:
+            return True
+        if h_s and float(bb.get("h:" + h_s) or 0) > now_t:
+            return True
+    return False
 
 
 def _daily_ul_slot():
@@ -342,7 +402,8 @@ def _save():
     with _lock:
         snap = {"config": dict(_cfg), "items": dict(_state["items"]),
                 "stats": dict(_state["stats"]),
-                "daily_ul": dict(_daily_ul_slot())}
+                "daily_ul": dict(_daily_ul_slot()),
+                "bonus_ban": dict(_bonus_ban_slot())}
     _atomic_json(STATE_FILE, snap)
 
 
@@ -875,12 +936,14 @@ def _score(row, now):
     discount = fi["discount"]
     bonus_a, bonus_per_gb = _calc_bonus_metrics(size_gb, age_days, seeders)
     goal = _recycle_goal()
-    b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
+    b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 10))
+    b_max_s = max(b_min_s, int(_cfg.get("bonus_max_seeders") or 50))
     b_min_d = max(0.0, float(_cfg.get("bonus_min_age_days") or 7))
 
-    # 1) 时魔资格与打分（冷门免费老种）
-    is_bonus_cand = (seeders <= b_max_s and age_days >= b_min_d)
-    dl_factor = 0.65 if seeders == 1 else (1.15 if seeders <= 8 else 1.0)
+    # 1) 时魔资格与打分（避开 1~9 人孤种陷阱，锁定 10~50 人高速老种甜蜜区）
+    is_bonus_cand = (b_min_s <= seeders <= b_max_s and age_days >= b_min_d)
+    sweet_hi = max(b_min_s + 15, 25)
+    dl_factor = 1.20 if seeders <= sweet_hi else 1.0
     bonus_score = round(bonus_per_gb * dl_factor * (1.2 if "2X" in discount else 1.0) * 1.5, 2)
 
     # 2) 上传资格与打分（首发热门免费新种）
@@ -908,7 +971,7 @@ def _score(row, now):
         if not is_bonus_cand:
             return None
         final_score = bonus_score
-        why = "极冷高时魔" if seeders <= 6 and age_days >= 14 else "冷门时魔种"
+        why = "甜点高时魔" if seeders <= sweet_hi and age_days >= 14 else "高速时魔老种"
     elif goal == "balanced":
         if not is_upload_cand and not (is_bonus_cand and bonus_per_gb >= 0.7):
             return None
@@ -1127,6 +1190,34 @@ def _fetch_mode(mode, ttl):
                 rows = _call_search(mode, 1, 100, sort_field=sf, sort_dir=sd)
             else:
                 raise
+        # bonus 模式按 SEEDERS ASC 拉第 1 页时，若前段大多是 < bonus_min_seeders 的孤种导致合格数 < 10，
+        # 自动补拉第 2 页合并，确保 10~50 人甜蜜区候选池充足
+        if goal == "bonus" and len(rows) >= 50:
+            b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 10))
+            qual_cnt = 0
+            for _r in rows:
+                if not isinstance(_r, dict):
+                    continue
+                _st = _r.get("status") if isinstance(_r.get("status"), dict) else {}
+                try:
+                    _sd = int(_st.get("seeders") or _r.get("seeders") or 0)
+                except (TypeError, ValueError):
+                    _sd = 0
+                if _sd >= b_min_s:
+                    qual_cnt += 1
+            if qual_cnt < 10:
+                try:
+                    more2 = _call_search(mode, 2, 200, sort_field=sf, sort_dir=sd)
+                except Exception:  # noqa: BLE001
+                    more2 = []
+                if more2:
+                    seen_ids = {str(r.get("id") or "") for r in rows if isinstance(r, dict)}
+                    merged = list(rows)
+                    for mr in more2:
+                        if isinstance(mr, dict) and str(mr.get("id") or "") not in seen_ids:
+                            seen_ids.add(str(mr.get("id") or ""))
+                            merged.append(mr)
+                    rows = merged
         # balanced 模式顺手补拉一页冷门免费老种（复用独立长 TTL=360s 缓存，不放大限流压力）
         if goal == "balanced":
             bkey = f"{mode}:bonus"
@@ -1275,11 +1366,15 @@ def candidates(force=False, include_all=False):
                 r["_mode"] = mode
                 rows.append(r)
     ts = _now_cn()
+    goal_cur = _recycle_goal()
     seen_strict, strict_out = set(), []
     seen_all, all_out = set(), []
     for r in rows:
         s = _score(r, ts)
         if s and s["tid"] and s["name"]:
+            # 刷时魔模式自动跳过 7 天内因 0 速/断源被淘汰的黑名单种子
+            if goal_cur == "bonus" and _is_bonus_banned(tid=s["tid"], now=now):
+                continue
             if s["tid"] not in seen_strict:
                 seen_strict.add(s["tid"])
                 strict_out.append(s)
@@ -2657,6 +2752,39 @@ def _is_dead(it, info, now):
             and avail <= 0.05)
 
 
+def _is_bonus_dl_stall(it, info, now):
+    """刷时魔专属下载期 0 速/断源快筛（严格仅作用于未下完种子，下完转做种后绝不触发）。
+
+    - 冷启动无源（15 分钟）：加入 >= 15 分钟、进度 < 1% 且下载速度 < 10 KB/s → 立刻放弃腾槽；
+    - 半路断源（30 分钟）：进度 < 95% 时连续 30 分钟下载速度 < 20 KB/s → 放弃腾槽换下一颗。
+    """
+    if str(info.get("state") or "") in _PAUSED_STATES:
+        return False, ""
+    try:
+        progress = float(info.get("progress") or 0)
+        dlspeed = float(info.get("dlspeed") or 0)
+    except (TypeError, ValueError):
+        return False, ""
+    if progress >= 0.999:
+        it.pop("bonus_stall_since", None)
+        return False, ""
+    added = float(it.get("added") or 0)
+    age_s = (now - added) if added > 0 else 0.0
+    # 1. 冷启动 15 分钟仍 <1% 且 <10 KB/s
+    if age_s >= 15 * 60 and progress < 0.01 and dlspeed < 10 * 1024:
+        return True, "刷时魔冷启动无源（15分钟<1%且0速，已拉黑7天）"
+    # 2. 半路断源：进度 < 95% 且连续 30 分钟 < 20 KB/s
+    if progress < 0.95 and dlspeed < 20 * 1024:
+        since = float(it.get("bonus_stall_since") or 0)
+        if since <= 0:
+            it["bonus_stall_since"] = now
+        elif (now - since) >= 30 * 60:
+            return True, "刷时魔下载断源（30分钟<20KB/s，已拉黑7天）"
+    else:
+        it.pop("bonus_stall_since", None)
+    return False, ""
+
+
 # 高产保护阈值（>= 200 KB/s 的刷流种受保护，不因到期或抢占被提前踢掉）
 _HIGH_UP_PROTECT_BPS = 200 * 1024
 # 低产淘汰阈值（< 50 KB/s 视为低产）
@@ -2949,11 +3077,22 @@ def clean():
                 continue
         # ★ 死种清理（2026-11-06）：见 `_is_dead()`。
         if _is_dead(it, info, now):
+            if goal == "bonus":
+                _ban_bonus_item(tid=it.get("tid"), h=h, now=now)
             acted += _drop(h, "死种（0%无源）")
             continue
+        # ★ 刷时魔下载期 0 速/断源快筛（15m 冷启动 / 30m 半路断源，同时拉黑 7 天防复抓；下完后永不触发）
+        if not archive_mode and goal == "bonus" and progress < 0.999:
+            _bstall, _breason = _is_bonus_dl_stall(it, info, now)
+            if _bstall:
+                _ban_bonus_item(tid=it.get("tid"), h=h, now=now)
+                acted += _drop(h, _breason)
+                continue
         # ★ 低产种提前换血（仅循环刷流模式；专刷时魔模式下已完成做种绝不按低上传删；均衡模式豁免高时魔冷门种）
         if not archive_mode:
             if progress >= 0.999 and goal == "bonus":
+                pass
+            elif progress < 0.999 and goal == "bonus":
                 pass
             elif progress >= 0.999 and goal == "balanced":
                 _ba, _bpg, _ad, _sd = _item_bonus_metrics(it, info, now)
@@ -4547,8 +4686,10 @@ def set_config(patch):
                 v = str(v or "optimize").strip().lower()
                 if v not in ("optimize", "stop"):
                     continue
+            if k == "bonus_min_seeders":
+                v = max(1, min(200, int(v)))
             if k == "bonus_max_seeders":
-                v = max(1, min(100, int(v)))
+                v = max(1, min(500, int(v)))
             if k == "bonus_min_age_days":
                 v = max(0, min(365, int(v)))
             if k == "default_disk":
@@ -4565,6 +4706,11 @@ def set_config(patch):
             if _cfg.get(k) != v:
                 _cfg[k] = v
                 changed.append(k)
+        # 保证 bonus_max_seeders >= bonus_min_seeders
+        if int(_cfg.get("bonus_max_seeders") or 50) < int(_cfg.get("bonus_min_seeders") or 10):
+            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 10)
+            if "bonus_max_seeders" not in changed:
+                changed.append("bonus_max_seeders")
     if changed:
         _save()
         _log("策略更新：" + "、".join(changed))
@@ -4598,7 +4744,7 @@ def set_config(patch):
     if "brush_mode" in changed and _is_archive_mode() and _cfg.get("enabled"):
         # 刚切到「刷流并入库」且刷流开启中：后台立即触发一轮归档检查，不必等下一轮 60s 轮询
         threading.Thread(target=clean, daemon=True).start()
-    if any(k in changed for k in ("recycle_goal", "bonus_max_seeders", "bonus_min_age_days", "brush_mode")):
+    if any(k in changed for k in ("recycle_goal", "bonus_min_seeders", "bonus_max_seeders", "bonus_min_age_days", "brush_mode")):
         _LAST_CAND["ts"] = 0.0
         _LAST_CAND_ALL["ts"] = 0.0
     return {"ok": True, "changed": changed, "config": dict(_cfg)}

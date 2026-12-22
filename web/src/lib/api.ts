@@ -898,6 +898,7 @@ export interface BrushStatusResp {
     brush_mode?: 'recycle' | 'archive' | string
     recycle_goal?: 'upload' | 'balanced' | 'bonus' | string
     bonus_full_action?: 'optimize' | 'stop' | string
+    bonus_min_seeders?: number
     bonus_max_seeders?: number
     bonus_min_age_days?: number
     modes?: string[]

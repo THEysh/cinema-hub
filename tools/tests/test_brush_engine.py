@@ -498,22 +498,34 @@ def main():
     try:
         brush._cfg["brush_mode"] = "recycle"
         brush._cfg["recycle_goal"] = "bonus"
-        brush._cfg["bonus_max_seeders"] = 15
+        brush._cfg["bonus_min_seeders"] = 10
+        brush._cfg["bonus_max_seeders"] = 50
         brush._cfg["bonus_min_age_days"] = 7
         brush._cfg["size_min_gb"] = 5
         brush._cfg["size_max_gb"] = 100
-        old_free_row = {
-            "id": "888001",
-            "name": "Cold.Old.Bonus.Seed.2025.1080p",
+        from datetime import datetime, timezone, timedelta
+        ts_now = datetime(2026, 12, 22, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        lone_free_row = {
+            "id": "888000",
+            "name": "Lone.Slow.Seed.2025.1080p",
             "size": 20 * 1024 ** 3,
             "createdDate": "2026-10-01 00:00:00",
             "_mode": "normal",
             "status": {"seeders": 4, "leechers": 0, "discount": "FREE", "discountEndTime": None},
         }
-        from datetime import datetime, timezone, timedelta
-        scored_b = brush._score(old_free_row, datetime(2026, 12, 22, 0, 0, tzinfo=timezone(timedelta(hours=8))))
-        check(scored_b is not None and scored_b.get("bonus_per_gb", 0) > 1.0 and scored_b.get("score", 0) >= 1.0,
-              "模块 E：专刷时魔模式接受 0 下载者冷门免费老种并给出高分", scored_b)
+        check(brush._score(lone_free_row, ts_now) is None,
+              "模块 E：专刷时魔模式自动过滤 <10 人的孤种/慢种")
+        old_free_row = {
+            "id": "888001",
+            "name": "Sweet.Old.Bonus.Seed.2025.1080p",
+            "size": 20 * 1024 ** 3,
+            "createdDate": "2026-10-01 00:00:00",
+            "_mode": "normal",
+            "status": {"seeders": 15, "leechers": 0, "discount": "FREE", "discountEndTime": None},
+        }
+        scored_b = brush._score(old_free_row, ts_now)
+        check(scored_b is not None and scored_b.get("bonus_per_gb", 0) > 0.9 and scored_b.get("score", 0) >= 1.0,
+              "模块 E：专刷时魔模式接受 10~50 人 0 下载者老种并给出高分", scored_b)
     finally:
         brush._cfg["recycle_goal"] = old_goal or "balanced"
 

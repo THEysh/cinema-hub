@@ -353,6 +353,39 @@ class TestStabilityFixes(unittest.TestCase):
             brush._cfg.update(old_cfg)
             brush._state["daily_ul"] = old_du
 
+    def test_brush_bonus_dl_stall_eviction_and_7d_banlist(self):
+        now = 1766400000.0
+        # 1. Cold-start stall: >= 15 min, <1% progress, <10 KB/s -> evict
+        it1 = {"added": now - 16 * 60, "tid": "777001"}
+        hit, reason = brush._is_bonus_dl_stall(it1, {"progress": 0.002, "dlspeed": 0, "state": "downloading"}, now)
+        self.assertTrue(hit)
+        self.assertIn("冷启动无源", reason)
+
+        # 2. Mid-download stall: <95% progress, <20 KB/s for 30 min -> evict on 2nd check
+        it2 = {"added": now - 60 * 60, "tid": "777002"}
+        hit2a, _ = brush._is_bonus_dl_stall(it2, {"progress": 0.35, "dlspeed": 5 * 1024, "state": "downloading"}, now)
+        self.assertFalse(hit2a)
+        hit2b, reason2 = brush._is_bonus_dl_stall(it2, {"progress": 0.35, "dlspeed": 5 * 1024, "state": "downloading"}, now + 31 * 60)
+        self.assertTrue(hit2b)
+        self.assertIn("下载断源", reason2)
+
+        # 3. Completed torrent (>=99.9%) with 0 speed -> NEVER evicted
+        it3 = {"added": now - 5 * 3600, "tid": "777003"}
+        hit3, _ = brush._is_bonus_dl_stall(it3, {"progress": 1.0, "dlspeed": 0, "state": "stalledUP"}, now)
+        self.assertFalse(hit3)
+
+        # 4. 7-day cooldown banlist
+        old_ban = dict(brush._bonus_ban_slot())
+        try:
+            brush._bonus_ban_slot().clear()
+            brush._ban_bonus_item(tid="777001", h="a" * 40, now=now)
+            self.assertTrue(brush._is_bonus_banned(tid="777001", now=now + 3600))
+            self.assertTrue(brush._is_bonus_banned(h="a" * 40, now=now + 3600))
+            self.assertFalse(brush._is_bonus_banned(tid="777001", now=now + 8 * 86400))
+        finally:
+            brush._bonus_ban_slot().clear()
+            brush._bonus_ban_slot().update(old_ban)
+
 
 if __name__ == "__main__":
     unittest.main()

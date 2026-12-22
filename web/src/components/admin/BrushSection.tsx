@@ -167,7 +167,8 @@ export function BrushSection() {
   const [brushMode, setBrushMode] = useState<'recycle' | 'archive'>('recycle')
   const [recycleGoal, setRecycleGoal] = useState<'upload' | 'bonus'>('bonus')
   const [bonusFullAction, setBonusFullAction] = useState<'optimize' | 'stop'>('optimize')
-  const [bonusMaxSeeders, setBonusMaxSeeders] = useState('15')
+  const [bonusMinSeeders, setBonusMinSeeders] = useState('10')
+  const [bonusMaxSeeders, setBonusMaxSeeders] = useState('50')
   const [bonusMinAgeDays, setBonusMinAgeDays] = useState('7')
   const [modes, setModes] = useState<string[]>(['normal', 'adult'])
   const [maxActive, setMaxActive] = useState('3')
@@ -343,7 +344,8 @@ export function BrushSection() {
     setBrushMode('recycle')
     setRecycleGoal(c.recycle_goal === 'bonus' ? 'bonus' : 'upload')
     setBonusFullAction(c.bonus_full_action === 'stop' ? 'stop' : 'optimize')
-    setBonusMaxSeeders(String(c.bonus_max_seeders ?? 15))
+    setBonusMinSeeders(String(c.bonus_min_seeders ?? 10))
+    setBonusMaxSeeders(String(c.bonus_max_seeders ?? 50))
     setBonusMinAgeDays(String(c.bonus_min_age_days ?? 7))
     setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
     setMaxActive(String(c.max_active ?? 3))
@@ -406,7 +408,14 @@ export function BrushSection() {
         brush_mode: 'recycle',
         recycle_goal: recycleGoal,
         bonus_full_action: bonusFullAction,
-        bonus_max_seeders: Math.min(100, Math.max(1, Math.round(Number(bonusMaxSeeders) || 15))),
+        bonus_min_seeders: Math.min(200, Math.max(1, Math.round(Number(bonusMinSeeders) || 10))),
+        bonus_max_seeders: Math.min(
+          500,
+          Math.max(
+            Math.min(200, Math.max(1, Math.round(Number(bonusMinSeeders) || 10))),
+            Math.round(Number(bonusMaxSeeders) || 50),
+          ),
+        ),
         bonus_min_age_days: Math.min(365, Math.max(0, Math.round(Number(bonusMinAgeDays) || 7))),
         modes: modes.length > 0 ? modes : ['normal'],
         max_active: ma,
@@ -1924,20 +1933,36 @@ export function BrushSection() {
                             placeholder="0 = 自动"
                           />
                         </label>
-                        <label className="space-y-1">
-                          <span className="text-slate-300">时魔冷门上限 (最大做种人数)</span>
-                          <Input
-                            type="number"
-                            min={1}
-                            max={100}
-                            value={bonusMaxSeeders}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setBonusMaxSeeders(e.target.value)
-                            }}
-                            className="tnum h-8 text-xs"
-                          />
-                        </label>
+                        <div className="space-y-1">
+                          <span className="text-slate-300">时魔做种人数范围 (默认 10~50 人)</span>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="number"
+                              min={1}
+                              max={200}
+                              value={bonusMinSeeders}
+                              onChange={(e) => {
+                                setCfgDirty(true)
+                                setBonusMinSeeders(e.target.value)
+                              }}
+                              className="tnum h-8 text-xs"
+                              title="最小做种人数（避开孤种/0速陷阱）"
+                            />
+                            <span className="text-slate-500">~</span>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={500}
+                              value={bonusMaxSeeders}
+                              onChange={(e) => {
+                                setCfgDirty(true)
+                                setBonusMaxSeeders(e.target.value)
+                              }}
+                              className="tnum h-8 text-xs"
+                              title="最大做种人数上限"
+                            />
+                          </div>
+                        </div>
                         <label className="space-y-1">
                           <span className="text-slate-300">时魔老种门槛 (最小发布天数)</span>
                           <Input
