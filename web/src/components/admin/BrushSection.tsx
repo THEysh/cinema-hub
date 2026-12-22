@@ -1145,7 +1145,9 @@ export function BrushSection() {
                 {enabled
                   ? st?.config?.brush_mode === 'archive'
                     ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 3} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
-                    : `自动抢首发免费种（同时下载并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
+                    : st?.config?.recycle_goal === 'bonus'
+                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 10}~${st?.config?.bonus_max_seeders ?? 50} 人免费老种（并发 ${st?.config?.max_active ?? 3} 个），下完 0 上传永久保种，满盘后${st?.config?.bonus_full_action === 'stop' ? '停手养老不删' : '仅遇 ≥1.5× 时魔才低换高'}。`
+                      : `刷上传模式：自动抢首发免费热种（并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
             </div>
@@ -1754,15 +1756,14 @@ export function BrushSection() {
               </div>
             </div>
 
-            {/* Collapsible Advanced Engine Guardrails (clean by default, full control on expand) */}
+            {/* Collapsible Advanced Engine Guardrails (mode-aware so upload & bonus never conflict) */}
             {(() => {
-              const smartOnCount = [
-                proxyGuard,
-                uploadPrioEnabled,
-                autoReannounce,
-                upProtectDl,
-                fastEvictStale,
-              ].filter(Boolean).length
+              const isBonusMode = recycleGoal === 'bonus'
+              const smartList = isBonusMode
+                ? [proxyGuard, uploadPrioEnabled, autoReannounce, upProtectDl]
+                : [proxyGuard, uploadPrioEnabled, autoReannounce, upProtectDl, fastEvictStale]
+              const smartOnCount = smartList.filter(Boolean).length
+              const smartTotal = smartList.length
               return (
                 <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 overflow-hidden text-xs">
                   <button
@@ -1773,8 +1774,8 @@ export function BrushSection() {
                     <div className="flex flex-wrap items-center gap-2">
                       <Settings2 className="h-3.5 w-3.5 text-slate-400" />
                       <span className="font-medium text-slate-200">高级参数与智能护栏</span>
-                      <Badge variant={smartOnCount >= 4 ? 'ok' : 'muted'}>
-                        已启用 {smartOnCount}/5 项智能优化
+                      <Badge variant={smartOnCount >= smartTotal - 1 ? 'ok' : 'muted'}>
+                        已启用 {smartOnCount}/{smartTotal} 项智能优化
                       </Badge>
                       {st?.up_protect_dl?.mode === 'protecting' && (
                         <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
@@ -1788,54 +1789,56 @@ export function BrushSection() {
 
                   {showAdvCfg && (
                     <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <div className="space-y-1">
-                          <span className="text-slate-300">时魔做种人数范围 (默认 10~50 人)</span>
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              type="number"
-                              min={1}
-                              max={200}
-                              value={bonusMinSeeders}
-                              onChange={(e) => {
-                                setCfgDirty(true)
-                                setBonusMinSeeders(e.target.value)
-                              }}
-                              className="tnum h-8 text-xs"
-                              title="最小做种人数（避开孤种/0速陷阱）"
-                            />
-                            <span className="text-slate-500">~</span>
-                            <Input
-                              type="number"
-                              min={1}
-                              max={500}
-                              value={bonusMaxSeeders}
-                              onChange={(e) => {
-                                setCfgDirty(true)
-                                setBonusMaxSeeders(e.target.value)
-                              }}
-                              className="tnum h-8 text-xs"
-                              title="最大做种人数上限"
-                            />
+                      {isBonusMode && (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <span className="text-slate-300">时魔做种人数范围 (默认 10~50 人)</span>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                type="number"
+                                min={1}
+                                max={200}
+                                value={bonusMinSeeders}
+                                onChange={(e) => {
+                                  setCfgDirty(true)
+                                  setBonusMinSeeders(e.target.value)
+                                }}
+                                className="tnum h-8 text-xs"
+                                title="最小做种人数（避开孤种/0速陷阱）"
+                              />
+                              <span className="text-slate-500">~</span>
+                              <Input
+                                type="number"
+                                min={1}
+                                max={500}
+                                value={bonusMaxSeeders}
+                                onChange={(e) => {
+                                  setCfgDirty(true)
+                                  setBonusMaxSeeders(e.target.value)
+                                }}
+                                className="tnum h-8 text-xs"
+                                title="最大做种人数上限"
+                              />
+                            </div>
                           </div>
+                          <label className="space-y-1">
+                            <span className="text-slate-300">时魔老种门槛 (最小发布天数)</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={365}
+                              value={bonusMinAgeDays}
+                              onChange={(e) => {
+                                setCfgDirty(true)
+                                setBonusMinAgeDays(e.target.value)
+                              }}
+                              className="tnum h-8 text-xs"
+                            />
+                          </label>
                         </div>
-                        <label className="space-y-1">
-                          <span className="text-slate-300">时魔老种门槛 (最小发布天数)</span>
-                          <Input
-                            type="number"
-                            min={0}
-                            max={365}
-                            value={bonusMinAgeDays}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setBonusMinAgeDays(e.target.value)
-                            }}
-                            className="tnum h-8 text-xs"
-                          />
-                        </label>
-                      </div>
+                      )}
 
-                      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+                      <div className={cn('space-y-2', isBonusMode && 'border-t border-white/[0.06] pt-2.5')}>
                         <label className="flex items-center justify-between gap-3 cursor-pointer">
                           <div>
                             <div className="text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>
@@ -1908,23 +1911,32 @@ export function BrushSection() {
                           />
                         </label>
 
-                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
-                          <div>
-                            <div className="text-slate-200">无 Peer 提前换血与下载期红海/龟速止损（仅循环模式）</div>
-                            <div className="text-[11px] text-slate-400">
-                              做种无下载者持续 10 分钟，或下载中沦为红海 / 长期龟速（&lt;500 KB/s）持续 15 分钟自动腾槽拉新
-                            </div>
+                        {isBonusMode ? (
+                          <div className="flex items-start gap-2 border-t border-white/[0.05] pt-2.5 text-[11px] text-emerald-300/90">
+                            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <span>
+                              刷时魔专属护栏已自动托管：下载期 15 分钟无源 / 30 分钟断源自动放弃并拉黑 7 天防复抓，下完转做种后 0 上传永久保种。
+                            </span>
                           </div>
-                          <input
-                            type="checkbox"
-                            checked={fastEvictStale}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setFastEvictStale(e.target.checked)
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                          />
-                        </label>
+                        ) : (
+                          <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
+                            <div>
+                              <div className="text-slate-200">无 Peer 提前换血与下载期红海/龟速止损</div>
+                              <div className="text-[11px] text-slate-400">
+                                做种无下载者持续 10 分钟，或下载中沦为红海 / 长期龟速（&lt;500 KB/s）持续 15 分钟自动腾槽拉新
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={fastEvictStale}
+                              onChange={(e) => {
+                                setCfgDirty(true)
+                                setFastEvictStale(e.target.checked)
+                              }}
+                              className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
+                            />
+                          </label>
+                        )}
                       </div>
                     </div>
                   )}
