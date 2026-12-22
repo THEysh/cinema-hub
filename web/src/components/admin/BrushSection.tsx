@@ -175,6 +175,7 @@ export function BrushSection() {
   const [sizeMin, setSizeMin] = useState('15')
   const [sizeMax, setSizeMax] = useState('150')
   const [keepHours, setKeepHours] = useState('24')
+  const [dailyUploadLimitGb, setDailyUploadLimitGb] = useState('0')
   const [brushDlLim, setBrushDlLim] = useState('0')
   const [defaultDisk, setDefaultDisk] = useState('auto')
   const [proxyGuard, setProxyGuard] = useState(true)
@@ -350,6 +351,7 @@ export function BrushSection() {
     setSizeMin(String(c.size_min_gb ?? 15))
     setSizeMax(String(c.size_max_gb ?? 150))
     setKeepHours(String(c.keep_hours ?? 24))
+    setDailyUploadLimitGb(String(c.daily_upload_limit_gb ?? 0))
     setBrushDlLim(String(c.dl_limit_mbps ?? 0))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
     setProxyGuard(c.proxy_guard !== false)
@@ -412,6 +414,7 @@ export function BrushSection() {
         size_min_gb: sMin,
         size_max_gb: sMax,
         keep_hours: kh,
+        daily_upload_limit_gb: Math.max(0, Math.min(100000, Math.round(Number(dailyUploadLimitGb) || 0))),
         dl_limit_mbps: dl,
         default_disk: defaultDisk || 'auto',
         proxy_guard: proxyGuard,
@@ -1205,6 +1208,20 @@ export function BrushSection() {
         </div>
       )}
 
+      {st?.daily_ul?.capped && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
+          <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">
+              今日全机上传已达上限（{Number(st.daily_ul.today_gb ?? 0).toFixed(1)} / {st.daily_ul.limit_gb} GB）
+            </p>
+            <p className="text-amber-200/80">
+              已自动将 qB 全局上传限速压至 1 KB/s（全部种子继续做种不掉时魔），明日 00:00 自动恢复；如需立刻放行，可在「策略」中调高或清零每日上传上限。
+            </p>
+          </div>
+        </div>
+      )}
+
       {enabled && st?.blocked && (
         <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-200">
           <Info className="h-4 w-4 shrink-0 text-amber-400" />
@@ -1789,6 +1806,57 @@ export function BrushSection() {
               </label>
             </div>
 
+            {/* Daily Upload Cap (24h calendar day 00:00 reset) */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-200">每日全机上传上限 (GB，0 = 不限)</span>
+                    <span className="tnum text-[11px] text-slate-400">
+                      今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
+                      {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
+                    </span>
+                    {st?.daily_ul?.capped && <Badge variant="warn">已触发 1 KB/s 保护</Badge>}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={dailyUploadLimitGb}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setDailyUploadLimitGb(e.target.value)
+                    }}
+                    placeholder="0=不限"
+                    className="tnum h-8 w-24 text-xs"
+                  />
+                  {[0, 100, 300, 500].map((gb) => (
+                    <button
+                      key={gb}
+                      type="button"
+                      onClick={() => {
+                        setCfgDirty(true)
+                        setDailyUploadLimitGb(String(gb))
+                      }}
+                      className={cn(
+                        'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
+                        Number(dailyUploadLimitGb) === gb
+                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                      )}
+                    >
+                      {gb === 0 ? '不限' : `${gb}G`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             {/* Collapsible Advanced Engine Guardrails (clean by default, full control on expand) */}
             {(() => {
               const smartOnCount = [
@@ -2022,7 +2090,12 @@ export function BrushSection() {
               </div>
               <div className="tnum mt-1.5 text-lg font-bold text-emerald-300">{fmtSpeed(qb?.up_speed)}</div>
               <div className="tnum mt-1 text-[11px] text-slate-500">
-                刷流 {fmtSpeed(qb?.brush_up_speed)} · 限速 {qb?.up_limit ? `${(qb.up_limit / 1048576).toFixed(1)}M` : '不限'}
+                刷流 {fmtSpeed(qb?.brush_up_speed)} · 限速 {qb?.up_limit ? `${(qb.up_limit / 1048576).toFixed(qb.up_limit < 104857 ? 3 : 1)}M` : '不限'}
+                {Number(st?.daily_ul?.limit_gb ?? 0) > 0 && (
+                  <span className={cn('ml-1.5', st?.daily_ul?.capped ? 'text-amber-300 font-medium' : 'text-slate-400')}>
+                    · 今日 {Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)}/{st?.daily_ul?.limit_gb}G
+                  </span>
+                )}
               </div>
             </div>
           </div>

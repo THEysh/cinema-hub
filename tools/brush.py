@@ -111,6 +111,10 @@ DEFAULTS = {
     "assume_dl_mbps": 0,
     "loop_sec": 60,            # 清理轮询
     "dl_limit_mbps": 0,        # 0 = 不限速
+    # ★ 每日上传总量上限（GB，自然日 00:00 重置，0 = 不限）：
+    #   按本机 qB 全机当日上传增量统计；达到后自动将 qB 全局上传限速压至 1 KB/s
+    #   （保持全部种子正常做种不掉时魔），次日 00:00 或调高/清零上限后自动恢复原限速。
+    "daily_upload_limit_gb": 0,
     # ★ 代理出口保护：探测 tracker.m-team.cc/cdn-cgi/trace（纯 CF 边缘，0 消耗馒头额度）。
     #   若开着 v2rayN TUN 且未给馒头配直连分流，loc 会变成 JP/US 等代理地区 →
     #   自动暂停未下完刷流任务并拦截补种，防白刷不计上传/共享 IP 风控；恢复直连自动继续。
@@ -174,6 +178,9 @@ def _norm_item(key, it):
             out[k] = ""
     return out
 
+_DAILY_UL_CAP_BPS = 1024       # 达每日上传上限后将 qB 全局上传压至 1 KB/s（保活做种不掉时魔）
+_DAILY_UL_SAVE_TS = 0.0
+
 _state = {
     "items": {},        # hash -> {tid,name,size,save_path,added,free_end,mode}
     "log": [],          # 最近 60 条事件
@@ -181,6 +188,14 @@ _state = {
     "last_round": 0.0,
     "error": "",
     "stats": {"added": 0, "deleted": 0, "uploaded": 0},
+    "daily_ul": {
+        "day": "",
+        "today_bytes": 0,
+        "last_alltime_ul": -1,
+        "capped": False,
+        "prev_up_limit": 0,
+        "capped_at": 0,
+    },
 }
 
 # 由 server.configure() 注入，避免循环 import
@@ -291,12 +306,43 @@ def _load():
     if isinstance(st, dict):
         _state["stats"].update({k3: v for k3, v in st.items()
                                 if k3 in _state["stats"] and isinstance(v, int)})
+    du = data.get("daily_ul")
+    if isinstance(du, dict):
+        cur_du = _state["daily_ul"]
+        if isinstance(du.get("day"), str):
+            cur_du["day"] = du["day"]
+        if isinstance(du.get("today_bytes"), (int, float)) and not isinstance(du.get("today_bytes"), bool):
+            cur_du["today_bytes"] = max(0, int(du["today_bytes"]))
+        if isinstance(du.get("last_alltime_ul"), (int, float)) and not isinstance(du.get("last_alltime_ul"), bool):
+            cur_du["last_alltime_ul"] = int(du["last_alltime_ul"])
+        if isinstance(du.get("capped"), bool):
+            cur_du["capped"] = du["capped"]
+        if isinstance(du.get("prev_up_limit"), (int, float)) and not isinstance(du.get("prev_up_limit"), bool):
+            cur_du["prev_up_limit"] = max(0, int(du["prev_up_limit"]))
+        if isinstance(du.get("capped_at"), (int, float)) and not isinstance(du.get("capped_at"), bool):
+            cur_du["capped_at"] = max(0, int(du["capped_at"]))
+
+
+def _daily_ul_slot():
+    du = _state.get("daily_ul")
+    if not isinstance(du, dict):
+        du = {
+            "day": "",
+            "today_bytes": 0,
+            "last_alltime_ul": -1,
+            "capped": False,
+            "prev_up_limit": 0,
+            "capped_at": 0,
+        }
+        _state["daily_ul"] = du
+    return du
 
 
 def _save():
     with _lock:
         snap = {"config": dict(_cfg), "items": dict(_state["items"]),
-                "stats": dict(_state["stats"])}
+                "stats": dict(_state["stats"]),
+                "daily_ul": dict(_daily_ul_slot())}
     _atomic_json(STATE_FILE, snap)
 
 
@@ -4175,6 +4221,162 @@ def _qb_iface_check(auto_heal=False, force=False):
     return _qb_iface_view()
 
 
+def _local_day_str(now=None):
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() if now is None else float(now)))
+
+
+def _qb_get_global_up_limit():
+    if not _qb:
+        return 0
+    try:
+        raw = _qb.call("/api/v2/transfer/uploadLimit")
+        return max(0, int(float(raw or 0)))
+    except Exception:              # noqa: BLE001
+        return 0
+
+
+def _qb_set_global_up_limit(bps):
+    if not _qb:
+        return False
+    try:
+        _qb.call("/api/v2/transfer/setUploadLimit", {"limit": max(0, int(bps))})
+        _OV_CACHE["ts"] = 0.0
+        return True
+    except Exception:              # noqa: BLE001
+        return False
+
+
+def _daily_ul_view(now=None):
+    with _lock:
+        du = dict(_daily_ul_slot())
+        limit_gb = max(0, int(_cfg.get("daily_upload_limit_gb") or 0))
+    today_bytes = max(0, int(du.get("today_bytes") or 0))
+    return {
+        "limit_gb": limit_gb,
+        "today_bytes": today_bytes,
+        "today_gb": round(today_bytes / (1024.0 ** 3), 2),
+        "day": str(du.get("day") or _local_day_str(now)),
+        "capped": bool(du.get("capped")),
+        "capped_at": int(du.get("capped_at") or 0),
+        "prev_up_limit": int(du.get("prev_up_limit") or 0),
+    }
+
+
+def _daily_ul_tick(now=None, qb_ov=None):
+    """每日上传总量熔断守护（24h 自然日 00:00 重置，按本机 qB 全机上传增量统计）。
+
+    - 达标时将 qB 全局上传限速压至 1 KB/s（保持全部种子正常做种，不掉时魔、不触发 H&R）；
+    - 次日 00:00 或用户将限额调高/清零（0）后自动恢复原全局上传限速。
+    """
+    global _DAILY_UL_SAVE_TS
+    now_ts = time.time() if now is None else float(now)
+    day_str = _local_day_str(now_ts)
+    ov = qb_ov if qb_ov is not None else _qb_allstats()
+    cur_alltime = None
+    cur_up_lim = None
+    if isinstance(ov, dict) and ov.get("ok"):
+        try:
+            cur_alltime = max(0, int(ov.get("alltime_ul") or 0))
+        except (TypeError, ValueError):
+            cur_alltime = None
+        try:
+            cur_up_lim = max(0, int(ov.get("up_limit") or 0))
+        except (TypeError, ValueError):
+            cur_up_lim = None
+
+    need_restore = False
+    restore_reason = ""
+    restore_bps = 0
+    need_cap = False
+    need_recap = False
+    dirty = False
+    force_save = False
+
+    with _lock:
+        du = _daily_ul_slot()
+        limit_gb = max(0, int(_cfg.get("daily_upload_limit_gb") or 0))
+        # 1. 自然日 00:00 跨天重置
+        if du.get("day") != day_str:
+            old_day = du.get("day") or ""
+            if du.get("capped"):
+                need_restore = True
+                restore_bps = max(0, int(du.get("prev_up_limit") or 0))
+                restore_reason = "次日 00:00 重置"
+            du["day"] = day_str
+            du["today_bytes"] = 0
+            du["last_alltime_ul"] = cur_alltime if cur_alltime is not None else -1
+            du["capped"] = False
+            du["capped_at"] = 0
+            if old_day:
+                force_save = True
+            dirty = True
+        # 2. 同日累加本机 qB 全机上传增量（即使 qB 重装清零也不会扣成负数）
+        elif cur_alltime is not None:
+            prev_all = int(du.get("last_alltime_ul", -1))
+            if prev_all < 0:
+                du["last_alltime_ul"] = cur_alltime
+                dirty = True
+            elif cur_alltime > prev_all:
+                du["today_bytes"] = max(0, int(du.get("today_bytes") or 0)) + (cur_alltime - prev_all)
+                du["last_alltime_ul"] = cur_alltime
+                dirty = True
+            elif cur_alltime < prev_all:
+                du["last_alltime_ul"] = cur_alltime
+                dirty = True
+
+        today_bytes = max(0, int(du.get("today_bytes") or 0))
+        limit_bytes = limit_gb * (1024 ** 3)
+        if not need_restore:
+            if limit_gb > 0 and today_bytes >= limit_bytes:
+                if not du.get("capped"):
+                    need_cap = True
+                elif cur_up_lim is not None and cur_up_lim != _DAILY_UL_CAP_BPS:
+                    need_recap = True
+            elif du.get("capped"):
+                need_restore = True
+                restore_bps = max(0, int(du.get("prev_up_limit") or 0))
+                restore_reason = "已调高或关闭"
+
+    if need_restore:
+        if _qb_set_global_up_limit(restore_bps):
+            with _lock:
+                du = _daily_ul_slot()
+                du["capped"] = False
+                du["capped_at"] = 0
+            _DAILY_UL_SAVE_TS = now_ts
+            _save()
+            lim_txt = ("%.1f MB/s" % (restore_bps / 1048576.0)) if restore_bps > 0 else "不限速"
+            _log(f"每日上传限额{restore_reason}，已自动恢复 qB 全局上传限速（{lim_txt}）")
+        return _daily_ul_view(now_ts)
+
+    if need_cap:
+        prev_lim = cur_up_lim if cur_up_lim is not None else _qb_get_global_up_limit()
+        if prev_lim == _DAILY_UL_CAP_BPS:
+            prev_lim = 0
+        if _qb_set_global_up_limit(_DAILY_UL_CAP_BPS):
+            with _lock:
+                du = _daily_ul_slot()
+                du["capped"] = True
+                du["prev_up_limit"] = max(0, int(prev_lim))
+                du["capped_at"] = int(now_ts)
+                tb = max(0, int(du.get("today_bytes") or 0))
+            _DAILY_UL_SAVE_TS = now_ts
+            _save()
+            _log(
+                f"今日全机上传已达 {tb / (1024.0 ** 3):.1f}/{limit_gb} GB 上限，"
+                f"已自动将 qB 全局上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复"
+            )
+        return _daily_ul_view(now_ts)
+
+    if need_recap:
+        _qb_set_global_up_limit(_DAILY_UL_CAP_BPS)
+
+    if force_save or (dirty and (now_ts - _DAILY_UL_SAVE_TS) >= 60.0):
+        _DAILY_UL_SAVE_TS = now_ts
+        _save()
+    return _daily_ul_view(now_ts)
+
+
 def _loop():
     global _started
     time.sleep(15)         # 让 organizer / qB 先就绪
@@ -4199,6 +4401,12 @@ def _loop():
                 _apply_engine_switch()
             except Exception as exc:      # noqa: BLE001
                 print(f"[brush] 收敛开关状态失败：{type(exc).__name__}: {exc}",
+                      flush=True)
+            # 每日上传总量熔断守护：无论自动刷流开关是否开启均持续统计，达标压至 1 KB/s，00:00 自动恢复
+            try:
+                _daily_ul_tick()
+            except Exception as exc:      # noqa: BLE001
+                print(f"[brush] 每日上传限额守护失败：{type(exc).__name__}: {exc}",
                       flush=True)
             # 用户下载优先：先检测普通影片下载并置顶/压低刷流下载速度，再决定是否 _auto_fill 拉新
             try:
@@ -4323,6 +4531,8 @@ def set_config(patch):
                 v = max(0, min(24, v))
             if k == "upload_cap_mbps":
                 v = max(0, min(10000, int(v)))
+            if k == "daily_upload_limit_gb":
+                v = max(0, min(100000, int(v)))
             if k == "dl_yield_mbps":
                 v = round(max(0.1, min(100.0, float(v))), 2)
             if k == "brush_mode":
@@ -4375,6 +4585,11 @@ def set_config(patch):
             _dl_yield_tick()
         except Exception as exc:      # noqa: BLE001
             print(f"[brush] 下行避让配置即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
+    if "daily_upload_limit_gb" in changed:
+        try:
+            _daily_ul_tick()
+        except Exception as exc:      # noqa: BLE001
+            print(f"[brush] 每日上传限额即时收敛失败：{type(exc).__name__}: {exc}", flush=True)
     if "up_protect_dl" in changed or "dl_limit_mbps" in changed or "upload_cap_mbps" in changed:
         try:
             _up_protect_dl_tick()
@@ -4519,6 +4734,7 @@ def status():
     if _started:
         _netcheck_bg()
     qb_ov = _qb_allstats()
+    daily_ul_info = _daily_ul_tick(qb_ov=qb_ov)
     net_info = _net_view(qb_conn=(qb_ov or {}).get("conn_status") or "")
     seeding_items = [x for x in items if float(x.get("progress") or 0) >= 99.9]
     b_max_s = max(1, int(_cfg.get("bonus_max_seeders") or 15))
@@ -4551,6 +4767,7 @@ def status():
         # frozen = 引擎停机（关开关或代理保护触发）：未下完的种已暂停、clean() 一条都不删。
         "frozen": (not bool(_cfg["enabled"])) or bool(net_info.get("guard_active")),
         "net": net_info,
+        "daily_ul": daily_ul_info,
         "bonus_summary": bonus_summary,
         "upload_prio": _upload_prio_view(),
         "dl_yield": _dl_yield_view(),

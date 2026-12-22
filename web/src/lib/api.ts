@@ -826,6 +826,15 @@ export interface BrushStatusResp {
   frozen?: boolean
   qb_ok?: boolean
   net?: BrushNetCheck
+  daily_ul?: {
+    limit_gb?: number
+    today_bytes?: number
+    today_gb?: number
+    day?: string
+    capped?: boolean
+    capped_at?: number
+    prev_up_limit?: number
+  }
   bonus_summary?: {
     goal?: 'upload' | 'balanced' | 'bonus' | string
     full_action?: 'optimize' | 'stop' | string
@@ -901,6 +910,7 @@ export interface BrushStatusResp {
     size_max_adult_gb?: number
     keep_hours?: number
     dl_limit_mbps?: number
+    daily_upload_limit_gb?: number
     default_disk?: string
     min_score?: number
     proxy_guard?: boolean

@@ -295,16 +295,21 @@ class Session:
         cp = (t.get("content_path") or "").rstrip("/")
         name = f.get("name") or ""
         root = (t.get("name") or "").strip()
+        is_partial = float(f.get("progress") or 0) < 0.9999
         out = []
         if cp:
             out.append(cp)                                  # 单文件种子：content_path 就是文件
-            out.append(os.path.join(cp, name))               # 多文件种子：content_path 是根目录
+            # 单文件种子的 content_path 本身就是文件路径，再拼 name 会触发 ENOTDIR
+            if name and os.path.basename(cp) != os.path.basename(name):
+                out.append(os.path.join(cp, name))           # 多文件种子：content_path 是根目录
         for base in (t.get("save_path"), t.get("download_path")):
             if not base:
                 continue
             out.append(os.path.join(base, name))
-            if root:
+            if root and root != name and os.path.basename(root) != os.path.basename(name):
                 out.append(os.path.join(base, root, name))
+        if is_partial:
+            out.extend([c + ".!qB" for c in list(out) if c and not c.endswith(".!qB")])
         seen, uniq = set(), []
         for c in out:
             if c and c not in seen:
@@ -313,24 +318,37 @@ class Session:
         return uniq
 
     def resolve(self, t, files, f):
-        for c in self._candidates(t, f):
+        expected = int(f.get("size") or 0)
+        allow_partial = float(f.get("progress") or 0) < 0.9999
+        cands = self._candidates(t, f)
+        # 第一轮：优先精确匹配完整尺寸（已预分配或已下完）
+        for c in cands:
             try:
-                if os.path.isfile(c) and os.path.getsize(c) == f["size"]:
+                if os.path.isfile(c) and os.path.getsize(c) == expected:
                     return c
             except OSError:
                 continue
+        # 第二轮：qB 默认非预分配模式下，下载中的稀疏文件尺寸会随已落盘最高分片增长（0 < st_size <= expected）
+        if allow_partial and expected > 0:
+            for c in cands:
+                try:
+                    if os.path.isfile(c) and 0 < os.path.getsize(c) <= expected:
+                        return c
+                except OSError:
+                    continue
         return None
 
     @staticmethod
-    def _open_verified(path, size):
-        """打开并核对尺寸。qB 预分配，未完成文件的尺寸也等于最终尺寸，所以这一条
-        既能挡住「路径指向别的东西」，又不会因为没下完而误判。"""
+    def _open_verified(path, size, allow_partial=False):
+        """打开并核对尺寸。完整文件要求精确等于最终尺寸；下载中非预分配的稀疏文件允许 0 < st_size <= size。"""
         try:
             fd = os.open(path, os.O_RDONLY)
         except OSError:
             return -1
         try:
-            if os.fstat(fd).st_size != size:
+            st_size = os.fstat(fd).st_size
+            ok = (0 < st_size <= size) if allow_partial else (st_size == size)
+            if not ok:
                 os.close(fd)
                 return -1
         except OSError:
@@ -338,12 +356,12 @@ class Session:
             return -1
         return fd
 
-    def _swap(self, path, size):
+    def _swap(self, path, size, allow_partial=False):
         """open-then-swap：新路径打不开就原地不动，旧 fd 继续服务。
         顺序反了（先 close 再 open）就是断流的根源。"""
         if path == self.path and self.fd >= 0:
             return True
-        fd = self._open_verified(path, size)
+        fd = self._open_verified(path, size, allow_partial=allow_partial)
         if fd < 0:
             return False
         old, oldpath = self.fd, self.path
@@ -382,9 +400,10 @@ class Session:
                 raise LookupError("qB 里找不到这个种子（可能已被删除）")
             files, f = self._meta(t)
             self.cp = (t.get("content_path") or "").rstrip("/")
+            allow_partial = float(f.get("progress") or 0) < 0.9999
             path = self.resolve(t, files, f)
             if path:
-                self._swap(path, int(f["size"]))
+                self._swap(path, int(f["size"]), allow_partial=allow_partial)
             elif self.fd < 0:
                 raise FileNotFoundError(self._why_missing(t, f))
             elif not self.kept:
@@ -415,19 +434,20 @@ class Session:
                     "让它开始下（任务行「⤒ 优先」）就能边下边播。")
         # ★ 先分清「文件不在」和「盘读不了」：9p/USB 挂载失联时所有路径都
         #   stat 不到（返回 I/O error），旧话术会说「正在搬运，稍等几秒」，
-        #   用户会一直重试下去。EIO 必须单独说清。
+        #   用户会一直重试下去。EIO 必须单独说清；但 ENOTDIR（单文件拼子路径）不算盘故障。
         for _p in self._candidates(t, f)[:3]:
             try:
                 os.stat(_p)
                 continue
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as exc:
                 _err = getattr(exc, "errno", 0) or 0
-                return ("读这块盘出错（%s）。文件已经下完了，是盘或挂载的问题："
+                status_hint = "文件已经下完了" if prog >= 0.999 else ("文件正在下载中（%.0f%%）" % (prog * 100))
+                return ("读这块盘出错（%s）。%s，是盘或挂载的问题："
                         "USB 盘掉线 / 9p 挂载失联都会这样。先重启一次 finder 与 "
                         "streamer 容器再看；一直这样要检查盘线和供电。"
-                        % (getattr(exc, "strerror", "") or ("errno %d" % _err)))
+                        % (getattr(exc, "strerror", "") or ("errno %d" % _err), status_hint))
         return ("文件还没落到磁盘上（已下载 %.0f%%），或者正在从临时目录搬过来。"
                 "稍等几秒再点一次。候选路径：%s"
                 % (prog * 100, " | ".join(self._candidates(t, f)[:3])))
@@ -441,8 +461,9 @@ class Session:
             except Exception as e:                          # noqa: BLE001
                 log("%s/%d 跟随失败：%r" % (self.h[:8], self.idx, e))
                 return False
+            allow_partial = float(f.get("progress") or 0) < 0.9999
             path = self.resolve(t, files, f)
-            return bool(path) and self._swap(path, int(f["size"]))
+            return bool(path) and self._swap(path, int(f["size"]), allow_partial=allow_partial)
 
     def pread(self, off, n):
         self.last_used = time.time()

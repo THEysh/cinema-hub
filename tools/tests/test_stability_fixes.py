@@ -247,6 +247,112 @@ class TestStabilityFixes(unittest.TestCase):
         self.assertTrue(hasattr(pt_sites, "PT_REGISTRY"))
         self.assertTrue(hasattr(streamer, "H"))
 
+    def test_streamer_resolve_sparse_downloading_and_single_file_no_enotdir(self):
+        import tempfile
+        from streamerlib.sources import Session
+
+        s = object.__new__(Session)
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Single-file downloading torrent with sparse (smaller-than-final) size on disk
+            mkv = os.path.join(td, "Match.2160p.mkv")
+            with open(mkv, "wb") as fh:
+                fh.write(b"\x00" * 4096)
+            t = {"content_path": mkv, "save_path": td, "name": "Match.2160p.mkv"}
+            f_dl = {"name": "Match.2160p.mkv", "size": 10000, "progress": 0.4, "priority": 1}
+            cands = s._candidates(t, f_dl)
+            # Must NOT generate mkv/Match.2160p.mkv which causes ENOTDIR
+            self.assertNotIn(os.path.join(mkv, "Match.2160p.mkv"), cands)
+            self.assertIn(mkv + ".!qB", cands)
+            self.assertEqual(s.resolve(t, [f_dl], f_dl), mkv)
+            fd = s._open_verified(mkv, 10000, allow_partial=True)
+            self.assertGreaterEqual(fd, 0)
+            os.close(fd)
+            # Completed file still requires exact size match
+            f_done = {"name": "Match.2160p.mkv", "size": 10000, "progress": 1.0, "priority": 1}
+            self.assertIsNone(s.resolve(t, [f_done], f_done))
+            self.assertEqual(s._open_verified(mkv, 10000, allow_partial=False), -1)
+
+            # 2. .!qB incomplete suffix resolves while downloading
+            qb_file = os.path.join(td, "Anime.S01E01.mkv.!qB")
+            with open(qb_file, "wb") as fh:
+                fh.write(b"\x00" * 2048)
+            t2 = {"content_path": os.path.join(td, "Anime.S01E01.mkv"), "save_path": td, "name": "Anime.S01E01.mkv"}
+            f2 = {"name": "Anime.S01E01.mkv", "size": 8192, "progress": 0.25, "priority": 1}
+            self.assertEqual(s.resolve(t2, [f2], f2), qb_file)
+
+    def test_brush_daily_upload_limit_cap_and_midnight_reset(self):
+        from unittest import mock
+
+        class FakeQB:
+            def __init__(self):
+                self.up_limit = 5 * 1048576  # 5 MB/s initial user limit
+                self.calls = []
+
+            def call(self, path, data=None):
+                self.calls.append((path, data))
+                if path == "/api/v2/transfer/uploadLimit":
+                    return str(self.up_limit)
+                if path == "/api/v2/transfer/setUploadLimit":
+                    self.up_limit = int((data or {}).get("limit") or 0)
+                    return ""
+                return ""
+
+        fqb = FakeQB()
+        gib = 1024 ** 3
+        old_qb = brush._qb
+        old_cfg = dict(brush._cfg)
+        old_du = dict(brush._state["daily_ul"])
+        try:
+            brush._qb = fqb
+            brush._cfg["daily_upload_limit_gb"] = 100
+            brush._state["daily_ul"] = {
+                "day": "",
+                "today_bytes": 0,
+                "last_alltime_ul": -1,
+                "capped": False,
+                "prev_up_limit": 0,
+                "capped_at": 0,
+            }
+            with mock.patch.object(brush, "_save"):
+                # Day 1 morning: baseline alltime_ul = 1000 GiB
+                t1 = 1766365200.0  # 2025-12-22 09:00 local
+                v1 = brush._daily_ul_tick(now=t1, qb_ov={"ok": True, "alltime_ul": 1000 * gib, "up_limit": fqb.up_limit})
+                self.assertEqual(v1["today_gb"], 0.0)
+                self.assertFalse(v1["capped"])
+
+                # Day 1 noon: +60 GiB -> still under 100 GiB
+                v2 = brush._daily_ul_tick(now=t1 + 3600, qb_ov={"ok": True, "alltime_ul": 1060 * gib, "up_limit": fqb.up_limit})
+                self.assertEqual(v2["today_gb"], 60.0)
+                self.assertFalse(v2["capped"])
+                self.assertEqual(fqb.up_limit, 5 * 1048576)
+
+                # Day 1 afternoon: +45 GiB (total 105 GiB >= 100 GiB) -> cap to 1 KB/s
+                v3 = brush._daily_ul_tick(now=t1 + 7200, qb_ov={"ok": True, "alltime_ul": 1105 * gib, "up_limit": fqb.up_limit})
+                self.assertEqual(v3["today_gb"], 105.0)
+                self.assertTrue(v3["capped"])
+                self.assertEqual(fqb.up_limit, 1024)
+                self.assertEqual(v3["prev_up_limit"], 5 * 1048576)
+
+                # Day 2 (next calendar day 00:01): auto-reset & restore 5 MB/s
+                v4 = brush._daily_ul_tick(now=t1 + 86400, qb_ov={"ok": True, "alltime_ul": 1105 * gib, "up_limit": fqb.up_limit})
+                self.assertEqual(v4["today_gb"], 0.0)
+                self.assertFalse(v4["capped"])
+                self.assertEqual(fqb.up_limit, 5 * 1048576)
+
+                # Re-cap on Day 2 then clear limit to 0 -> immediately restore
+                v5 = brush._daily_ul_tick(now=t1 + 86460, qb_ov={"ok": True, "alltime_ul": 1210 * gib, "up_limit": fqb.up_limit})
+                self.assertTrue(v5["capped"])
+                self.assertEqual(fqb.up_limit, 1024)
+                brush._cfg["daily_upload_limit_gb"] = 0
+                v6 = brush._daily_ul_tick(now=t1 + 86520, qb_ov={"ok": True, "alltime_ul": 1210 * gib, "up_limit": fqb.up_limit})
+                self.assertFalse(v6["capped"])
+                self.assertEqual(fqb.up_limit, 5 * 1048576)
+        finally:
+            brush._qb = old_qb
+            brush._cfg.clear()
+            brush._cfg.update(old_cfg)
+            brush._state["daily_ul"] = old_du
+
 
 if __name__ == "__main__":
     unittest.main()
