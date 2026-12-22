@@ -1096,7 +1096,14 @@ export function BrushSection() {
         </div>
       )}
 
-      {st?.error && st.error_kind !== 'throttle' && (
+      {st?.error && st.error_kind === 'site_outage' && (
+        <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <Clock className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>{st.error}（已在刷流的下载与做种不受影响）</span>
+        </div>
+      )}
+
+      {st?.error && st.error_kind !== 'throttle' && st.error_kind !== 'site_outage' && (
         <div className="flex items-center gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
           <span>{st.error}</span>

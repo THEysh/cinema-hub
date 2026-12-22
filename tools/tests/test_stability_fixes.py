@@ -386,6 +386,20 @@ class TestStabilityFixes(unittest.TestCase):
             brush._bonus_ban_slot().clear()
             brush._bonus_ban_slot().update(old_ban)
 
+    def test_brush_err_text_translates_502_503_504(self):
+        t502 = brush._err_text("normal", RuntimeError("HTTP 502"))
+        t503 = brush._err_text("adult", RuntimeError("HTTP 503"))
+        t504 = brush._err_text("normal", RuntimeError("HTTP 504"))
+        t522 = brush._err_text("adult", RuntimeError("HTTP 522"))
+        self.assertIn("HTTP 502", t502)
+        self.assertIn("网关异常", t502)
+        self.assertIn("HTTP 503", t503)
+        self.assertIn("服务不可用", t503)
+        self.assertIn("HTTP 504", t504)
+        self.assertIn("网关超时", t504)
+        self.assertIn("HTTP 522", t522)
+        self.assertIn("Cloudflare", t522)
+
 
 if __name__ == "__main__":
     unittest.main()

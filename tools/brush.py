@@ -1150,14 +1150,27 @@ def _err_text(mode, exc):
     """把异常翻译成一句人话。
 
     ★ 绝不能直接把 `type(exc).__name__` 甩给用户：`MteamThrottled: 請求過於頻繁`
-    这种既有内部类名又有繁体站方原文，用户只会以为功能坏了。
+    或 `RuntimeError: HTTP 502` 这种既有内部类名又有晦涩状态码，用户只会以为软件坏了。
     """
+    lbl = "成人" if mode == "adult" else "综合"
     name = type(exc).__name__
-    if name == "MteamThrottled" or "频繁" in str(exc) or "頻繁" in str(exc):
+    msg = str(exc)
+    if name == "MteamThrottled" or "频繁" in msg or "頻繁" in msg:
         # 不带剩余秒数：那会让这条文案每轮都变，前端跟着闪。
         # 精确的「还剩多久」由前面对着 throttle.left 倒计时显示。
-        return "%s区：馒头限流，暂时取不到新种" % ("成人" if mode == "adult" else "综合")
-    return "%s区拉取失败：%s" % ("成人" if mode == "adult" else "综合", exc)
+        return "%s区：馒头限流，暂时取不到新种" % lbl
+    m_code = re.search(r"\bHTTP\s*(\d{3})\b", msg)
+    if m_code:
+        code = int(m_code.group(1))
+        if code == 502:
+            return "%s区：馒头站方网关异常（HTTP 502，源站维护或临时波动），稍后自动恢复" % lbl
+        if code == 503:
+            return "%s区：馒头站方服务不可用（HTTP 503，站方维护或过载），稍后自动恢复" % lbl
+        if code == 504:
+            return "%s区：馒头站方网关超时（HTTP 504，源站响应过慢），稍后自动恢复" % lbl
+        if 520 <= code <= 526:
+            return "%s区：馒头站方 Cloudflare 回源异常（HTTP %d），稍后自动恢复" % (lbl, code)
+    return "%s区拉取失败：%s" % (lbl, exc)
 
 
 def _call_search(mode, page, size, sort_field="CREATED_DATE", sort_dir="DESC"):
@@ -4830,8 +4843,8 @@ def status():
         err = mode_err                      # 两者一致：以新鲜的分模式错误为准
     elif mode_texts:
         err = mode_err
-    elif _err and "限流" in _err:
-        err = ""                            # 只剩陈旧的限流文案 → 不再上报
+    elif _err and ("限流" in _err or "馒头站方" in _err):
+        err = ""                            # 只剩陈旧的限流/站方波动文案 → 不再上报
         _state["error"] = ""
     else:
         err = _err                          # 删种失败这类真错误照常上报
@@ -4839,6 +4852,8 @@ def status():
         kind = ""
     elif err == mode_err and left > 0 and all("限流" in t for t in mode_texts):
         kind = "throttle"
+    elif err == mode_err and mode_texts and all("馒头站方" in t for t in mode_texts):
+        kind = "site_outage"
     else:
         kind = "error"
     # 「开着却什么都没加」的原因：页面上要能一眼看出来，不用猜。
