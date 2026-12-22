@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-找片助手 —— 公开 BT 源搜索 + 一键推送到 qBittorrent
+Cinema Hub（影视助手）—— PT 源搜索 + 一键推送到 qBittorrent + 自动整理入库 + 自动刷流
 
 搜索经由 Prowlarr 聚合（TPB / Nyaa / YTS / dmhy / ACG.RIP / Anibt / Mikan /
 comicat / MioBT / Bangumi Moe），一次中文输入同时用中文、日文、英文三路并发
@@ -9176,7 +9176,8 @@ _FAV_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
 #
 # 几何直接照抄 _FAV_SVG 的 64×64 坐标（圆角块 / 放大镜 / 闪电），所以标签页图标、
 # 主屏图标、App 图标是同一个东西，用户不会觉得是两套设计。
-_PWA_NAME = "cinema-hub"
+_PWA_NAME = "Cinema Hub · 影视助手"
+_PWA_SHORT_NAME = "影视助手"
 _PWA_BG = (21, 27, 38)        # #151b26（_FAV_SVG 的 rect）
 _PWA_BLUE = (88, 166, 255)    # #58a6ff（放大镜）
 _PWA_YELLOW = (255, 211, 61)  # #ffd33d（闪电）
@@ -9326,8 +9327,8 @@ def manifest_json():
     """
     return json.dumps({
         "name": _PWA_NAME,
-        "short_name": _PWA_NAME,
-        "description": "馒头搜索 / 刷流 / 边下边播",
+        "short_name": _PWA_SHORT_NAME,
+        "description": "Cinema Hub 影视助手：搜片下载 · 硬链入库 · 边下边播 · PT 自动刷流",
         "lang": "zh-CN",
         "start_url": "/?src=pwa",
         "scope": "/",
@@ -9402,7 +9403,7 @@ def jobs_payload():
     #   会把真正在下的挤掉（以前列表只留 30 条）。
     # ★ 但**补集是例外**：用户在一个已入库的合集里又勾了几集，qB 正在
     #   下，界面必须看得见——以前这里按 hash 一刀切过滤，结果「点了
-    #   下载、qB 明明在下、找片助手一片空白」。所以：
+    #   下载、qB 明明在下、影视助手一片空白」。所以：
     #     已入库 且 状态是「上传/做种」→ 隐藏（只是挂着做种）
     #     已入库 且 还在干活（下载/校验/暂停）→ 留，打 topup 标记，
     #       带 src 让卡片上的「⧉ 集」直接打开集管理面板
@@ -10986,7 +10987,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.webmanifest":
             self._send(200, manifest_json().encode("utf-8"),
                        "application/manifest+json; charset=utf-8",
-                       cache="max-age=300")
+                       cache="no-cache")
             return
 
         if path in ("/icon-192.png", "/icon-512.png",

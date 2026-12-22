@@ -187,7 +187,7 @@ export function AppShell() {
               <span className="text-[15px] font-semibold tracking-tight text-white">cinema-hub</span>
             </div>
             <p className="text-[11px] text-slate-500 truncate group-hover:text-slate-400">
-              Cinema Media Hub · 点此刷新
+              影视助手 · 点此刷新
             </p>
           </div>
         </button>

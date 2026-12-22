@@ -1,4 +1,4 @@
-# 找片助手镜像：在 python:3.13-alpine 基础上装第三方依赖（tortitle）。
+# 影视助手（Cinema Hub）镜像：在 python:3.13-alpine 基础上装第三方依赖（tortitle）。
 # 用 Dockerfile 而非裸 image + 运行时 pip install，保证重启容器后依赖不丢。
 FROM python:3.13-alpine
 

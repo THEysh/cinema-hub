@@ -250,7 +250,7 @@ def _load():
     # ★ 2026-11-20 实测：brush.json 里只要是一段「合法 JSON 但不是对象」的内容
     #   （`null` / `1.5` / `"hi"` / `[1,2]` / `true`），下面 `data.get(...)` 就抛
     #   AttributeError；而 `start()`（服务启动时会调）第一件事就是 `_load()`，于是
-    #   **整个找片助手起不来**。一份写坏的状态文件不该让服务开不了机。
+    #   **整个影视助手起不来**。一份写坏的状态文件不该让服务开不了机。
     if not isinstance(data, dict):
         print("[brush] 状态文件形状不对（%s），按「没配置过」处理"
               % type(data).__name__, flush=True)

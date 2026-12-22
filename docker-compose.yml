@@ -1,7 +1,7 @@
-# 找片助手（finder）+ Jellyfin + 边下边播（streamer）（3 容器，开箱即用）
+# 影视助手（Cinema Hub / finder）+ Jellyfin + 边下边播（streamer）（3 容器，开箱即用）
 #
-# 链路：找片助手搜索（PT 站点直连，内置 M-Team） → 推送到 qBittorrent（宿主机/NAS 自建或叠加 compose/docker-compose.qb.yml）
-#       → 下载完成 → 找片助手内置入库器识别重命名 + 硬链接进媒体库 → 通知 Jellyfin 刷新 → 播放
+# 链路：影视助手搜索（PT 站点直连，内置 M-Team） → 推送到 qBittorrent（宿主机/NAS 自建或叠加 compose/docker-compose.qb.yml）
+#       → 下载完成 → 影视助手内置入库器识别重命名 + 硬链接进媒体库 → 通知 Jellyfin 刷新 → 播放
 #
 # ★★ 本文件不含任何「机器相关」的字面量（路径 / 端口 / 凭据 / 服务地址全部来自
 #     项目根目录的 .env 或 Web 首次开机向导）。换一台机器 = 只改 .env 或网页向导。
@@ -104,7 +104,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 找片助手：PT 站点直连搜索（内置 M-Team，可扩展其他 PT 站）+ 一键下载 + 自动整理入库
+  # 影视助手：PT 站点直连搜索（内置 M-Team，可扩展其他 PT 站）+ 一键下载 + 自动整理入库
   finder:
     image: ${FINDER_IMAGE:-ghcr.io/theysh/cinema-hub}:${FINDER_VERSION:-latest}
     container_name: finder
@@ -233,7 +233,7 @@ services:
       - SCAN_INTERVAL=${SCAN_INTERVAL:-10}
       - DISK_STRATEGY=${DISK_STRATEGY:-most_free}
       - JF_REFRESH_GAP=${JF_REFRESH_GAP:-90}
-      # 三向删除同步：找片助手 / Jellyfin / 文件夹任意一处的删除都会同步到
+      # 三向删除同步：影视助手 / Jellyfin / 文件夹任意一处的删除都会同步到
       # 另外两处。主检测跑在入库器主循环里（SCAN_INTERVAL 秒一轮 + 连续 2 轮
       # 确认），下面这个只作兜底，防主循环线程意外停掉
       - JF_SYNC_INTERVAL=${JF_SYNC_INTERVAL:-120}

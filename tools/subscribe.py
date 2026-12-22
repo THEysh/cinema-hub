@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""找片助手「订阅」后台引擎（P1 + P2）。
+"""影视助手（Cinema Hub）「订阅」后台引擎（P1 + P2）。
 
 职责：
   1. 订阅数据持久化（state/subscriptions.json）、30 天删除防重墓碑

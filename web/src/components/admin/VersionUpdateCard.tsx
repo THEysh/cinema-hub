@@ -206,7 +206,7 @@ export function VersionUpdateCard() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-sm font-semibold text-white">Finder 版本与更新</h2>
+            <h2 className="text-sm font-semibold text-white">Cinema Hub 版本与更新</h2>
             <Badge variant="primary">当前 v{curVer}</Badge>
             {hasUpdate ? (
               <Badge variant="warn">发现新版本 v{latestVer}</Badge>
