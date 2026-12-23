@@ -459,6 +459,145 @@ class TestStabilityFixes(unittest.TestCase):
             self.assertEqual(server._auto_qb_path_pairs(), [])
             self.assertEqual(settings_store._expected_qb_save_path("http://qbittorrent:8080"), "/data/downloads")
 
+    def test_brush_drop_waits_for_qb_removal_before_rm_path(self):
+        from unittest import mock
+        import json
+        import tempfile
+        import shutil
+        import brush
+        import organizer
+
+        tmp_root = tempfile.mkdtemp(prefix="brush_drop_wait_")
+        try:
+            brush_root = os.path.join(tmp_root, "brush")
+            tdir = os.path.join(brush_root, "Liao.Zhai.S01")
+            os.makedirs(tdir, exist_ok=True)
+            tfile = os.path.join(tdir, "ep18.mkv")
+            with open(tfile, "wb") as fh:
+                fh.write(b"123456")
+
+            h = "deadbeef" * 5
+            calls = []
+
+            class FakeQB:
+                def __init__(self, gone_after):
+                    self.gone_after = gone_after
+                    self.polls = 0
+
+                def pause(self, hashes):
+                    calls.append(("pause", list(hashes)))
+
+                def delete_hashes(self, hashes, delete_files=True):
+                    calls.append(("delete", list(hashes), delete_files))
+
+                def call(self, path, data=None):
+                    if path.startswith("/api/v2/torrents/info"):
+                        self.polls += 1
+                        if self.polls <= self.gone_after:
+                            return json.dumps([{
+                                "hash": h,
+                                "name": "Liao.Zhai.S01",
+                                "save_path": brush_root,
+                                "content_path": tdir,
+                            }])
+                        return "[]"
+                    return "[]"
+
+            old_disks = list(organizer.DISKS)
+            old_qb = brush._qb
+            old_items = dict(brush._state["items"])
+            try:
+                organizer.DISKS[:] = [{"id": "d1", "root": tmp_root, "label": "D1"}]
+                # Case 1: qB 异步删种 2 次轮询后才消失 → 确认消失后才兜底清理目录
+                brush._qb = FakeQB(gone_after=2)  # poll 1 = _qb_info, poll 2 = still present, poll 3 = gone
+                brush._state["items"][h] = {"name": "Liao.Zhai.S01", "dir": brush_root, "save_path": tdir}
+                with mock.patch.object(brush, "_DROP_WAIT_TIMEOUT", 1.0), \
+                     mock.patch.object(brush, "_DROP_WAIT_STEP", 0.01), \
+                     mock.patch.object(brush, "_DROP_GRACE_SEC", 0.0), \
+                     mock.patch.object(brush, "_save"):
+                    ok = brush._drop(h, "测试竞态修复", delete_files=True)
+                self.assertTrue(ok)
+                self.assertEqual(calls[0][0], "pause")
+                self.assertEqual(calls[1][0], "delete")
+                self.assertFalse(os.path.exists(tdir))
+
+                # Case 2: qB 超时后仍未移除任务 → 绝不抢跑删目录，防止 qB file_open I/O 报错
+                os.makedirs(tdir, exist_ok=True)
+                with open(tfile, "wb") as fh:
+                    fh.write(b"123456")
+                brush._qb = FakeQB(gone_after=999)
+                brush._state["items"][h] = {"name": "Liao.Zhai.S01", "dir": brush_root, "save_path": tdir}
+                with mock.patch.object(brush, "_DROP_WAIT_TIMEOUT", 0.03), \
+                     mock.patch.object(brush, "_DROP_WAIT_STEP", 0.01), \
+                     mock.patch.object(brush, "_DROP_GRACE_SEC", 0.0), \
+                     mock.patch.object(brush, "_save"):
+                    ok2 = brush._drop(h, "测试超时保护", delete_files=True)
+                self.assertTrue(ok2)
+                self.assertTrue(os.path.exists(tdir))
+            finally:
+                organizer.DISKS[:] = old_disks
+                brush._qb = old_qb
+                brush._state["items"].clear()
+                brush._state["items"].update(old_items)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_brush_bonus_50_500_uses_seeders_desc_and_scores_fast_old_torrents(self):
+        from datetime import datetime, timezone, timedelta
+        from unittest import mock
+        import brush
+
+        self.assertEqual(brush.DEFAULTS["bonus_min_seeders"], 50)
+        self.assertEqual(brush.DEFAULTS["bonus_max_seeders"], 500)
+
+        seen_calls = []
+
+        def fake_search(mode, page, size, sort_field="CREATED_DATE", sort_dir="DESC"):
+            seen_calls.append((mode, page, size, sort_field, sort_dir))
+            return []
+
+        old_cfg = dict(brush._cfg)
+        old_search = brush._search
+        try:
+            brush._cfg["brush_mode"] = "recycle"
+            brush._cfg["recycle_goal"] = "bonus"
+            brush._cfg["bonus_min_seeders"] = 50
+            brush._cfg["bonus_max_seeders"] = 500
+            brush._cfg["bonus_min_age_days"] = 7
+            brush._cfg["size_min_gb"] = 5
+            brush._cfg["size_max_gb"] = 100
+            brush._MODE_CACHE.pop("normal:bonus", None)
+            brush._search = fake_search
+            brush._fetch_mode("normal", ttl=0)
+            self.assertEqual(seen_calls[0][3:], ("SEEDERS", "DESC"))
+
+            ts_now = datetime(2026, 12, 23, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+            slow_row = {
+                "id": "990001",
+                "name": "Slow.Old.Seed.2025",
+                "size": 20 * 1024 ** 3,
+                "createdDate": "2026-10-01 00:00:00",
+                "_mode": "normal",
+                "status": {"seeders": 25, "leechers": 0, "discount": "FREE", "discountEndTime": None},
+            }
+            fast_row = {
+                "id": "990002",
+                "name": "Fast.Old.Bonus.Seed.2025",
+                "size": 20 * 1024 ** 3,
+                "createdDate": "2026-10-01 00:00:00",
+                "_mode": "normal",
+                "status": {"seeders": 120, "leechers": 0, "discount": "FREE", "discountEndTime": None},
+            }
+            self.assertIsNone(brush._score(slow_row, ts_now))
+            scored = brush._score(fast_row, ts_now)
+            self.assertIsNotNone(scored)
+            self.assertGreater(scored["bonus_per_gb"], 0.9)
+        finally:
+            brush._cfg.clear()
+            brush._cfg.update(old_cfg)
+            brush._search = old_search
+            brush._MODE_CACHE.pop("normal:bonus", None)
+
 
 if __name__ == "__main__":
     unittest.main()

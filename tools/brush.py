@@ -76,8 +76,8 @@ DEFAULTS = {
     #   "optimize" = 满盘自动优化（仅当新种单 GB 时魔 >= 淘汰种 1.5 倍时才低换高，只升不降）
     #   "stop"     = 满盘停手养老（填满配额后彻底停拉新，一颗不删）
     "bonus_full_action": "optimize",
-    "bonus_min_seeders": 10,   # 刷时魔目标：最小做种人数下限（避开 1~9 人孤种/龟速陷阱，保证高速下完转做种）
-    "bonus_max_seeders": 50,   # 刷时魔目标：最大做种人数上限（与下限组成 10~50 人高速时魔老种甜蜜区）
+    "bonus_min_seeders": 50,   # 刷时魔目标：最小做种人数下限（避开慢速孤种，保证高速跑满宽带转做种）
+    "bonus_max_seeders": 500,  # 刷时魔目标：最大做种人数上限（做种 >=15 人后单 GB 时魔几乎无衰减，50~500 人兼具高时魔与满速下载）
     "bonus_min_age_days": 7,   # 刷时魔目标：最小存活天数（老种时魔系数更高）
     "modes": ["normal", "adult"],   # 综合 + 成人（成人区免费种体积大、上限高）
     "size_min_gb": 15,         # 太小上传天花板低（几小时就吃满）
@@ -282,11 +282,11 @@ def _load():
             if ok:
                 _cfg[k] = v
         # 兼容升级：旧配置没有 bonus_min_seeders 且 bonus_max_seeders 停留在老默认值 15 时，
-        # 自动放宽到 50，避免新默认下限 10 与旧上限 15 挤成 10~15 过窄区间
+        # 自动放宽到当前默认上限，避免与新下限冲突
         if "bonus_min_seeders" not in cfg and int(_cfg.get("bonus_max_seeders") or 0) <= 15:
             _cfg["bonus_max_seeders"] = DEFAULTS["bonus_max_seeders"]
-        if int(_cfg.get("bonus_max_seeders") or 50) < int(_cfg.get("bonus_min_seeders") or 10):
-            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 10)
+        if int(_cfg.get("bonus_max_seeders") or 500) < int(_cfg.get("bonus_min_seeders") or 50):
+            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 50)
     # ★ 配额比例的「历史默认值」太紧：0.02 在 2.5 TB 的盘上只有 ~46 GB，
     #   而馒头当天的免费种基本都在 50~76 GB —— 于是引擎每轮都跳过，界面上只有
     #   「活跃 0」。低于下界直接抬到本文件里的 DEFAULTS，并明确打印一次。
@@ -936,13 +936,13 @@ def _score(row, now):
     discount = fi["discount"]
     bonus_a, bonus_per_gb = _calc_bonus_metrics(size_gb, age_days, seeders)
     goal = _recycle_goal()
-    b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 10))
-    b_max_s = max(b_min_s, int(_cfg.get("bonus_max_seeders") or 50))
+    b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 50))
+    b_max_s = max(b_min_s, int(_cfg.get("bonus_max_seeders") or 500))
     b_min_d = max(0.0, float(_cfg.get("bonus_min_age_days") or 7))
 
-    # 1) 时魔资格与打分（避开 1~9 人孤种陷阱，锁定 10~50 人高速老种甜蜜区）
+    # 1) 时魔资格与打分（做种 >=15 人后单 GB 时魔几乎无衰减，默认锁定 50~500 人高速老种区间）
     is_bonus_cand = (b_min_s <= seeders <= b_max_s and age_days >= b_min_d)
-    sweet_hi = max(b_min_s + 15, 25)
+    sweet_hi = max(b_min_s + 150, 200)
     dl_factor = 1.20 if seeders <= sweet_hi else 1.0
     bonus_score = round(bonus_per_gb * dl_factor * (1.2 if "2X" in discount else 1.0) * 1.5, 2)
 
@@ -1195,7 +1195,14 @@ def _fetch_mode(mode, ttl):
         _MODE_ERR.pop(mode, None)
         return hit["rows"]
     try:
-        sf, sd = ("SEEDERS", "ASC") if goal == "bonus" else ("CREATED_DATE", "DESC")
+        b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 50))
+        b_max_s = max(b_min_s, int(_cfg.get("bonus_max_seeders") or 500))
+        if goal == "bonus":
+            # 下限 >= 30（如默认 50~500）时按 SEEDERS DESC 拉高做种免费老种，避免 SEEDERS ASC 前几页全是 0~10 人孤种；
+            # 下限 < 30（用户主动追求极冷门孤种）时保持 SEEDERS ASC
+            sf, sd = ("SEEDERS", "DESC") if b_min_s >= 30 else ("SEEDERS", "ASC")
+        else:
+            sf, sd = ("CREATED_DATE", "DESC")
         try:
             rows = _call_search(mode, 1, 200, sort_field=sf, sort_dir=sd)
         except Exception as exc_sz:
@@ -1203,10 +1210,9 @@ def _fetch_mode(mode, ttl):
                 rows = _call_search(mode, 1, 100, sort_field=sf, sort_dir=sd)
             else:
                 raise
-        # bonus 模式按 SEEDERS ASC 拉第 1 页时，若前段大多是 < bonus_min_seeders 的孤种导致合格数 < 10，
-        # 自动补拉第 2 页合并，确保 10~50 人甜蜜区候选池充足
+        # bonus 模式拉第 1 页时，若前段大多落在目标人数区间外导致合格数 < 10，
+        # 自动补拉第 2 页合并，确保目标做种人数区间候选池充足
         if goal == "bonus" and len(rows) >= 50:
-            b_min_s = max(1, int(_cfg.get("bonus_min_seeders") or 10))
             qual_cnt = 0
             for _r in rows:
                 if not isinstance(_r, dict):
@@ -1216,7 +1222,7 @@ def _fetch_mode(mode, ttl):
                     _sd = int(_st.get("seeders") or _r.get("seeders") or 0)
                 except (TypeError, ValueError):
                     _sd = 0
-                if _sd >= b_min_s:
+                if b_min_s <= _sd <= b_max_s:
                     qual_cnt += 1
             if qual_cnt < 10:
                 try:
@@ -1641,7 +1647,30 @@ def _prune_dirs(path):
         cur = os.path.dirname(cur)
 
 
-def _drop(h, reason, delete_files=True):
+_DROP_WAIT_TIMEOUT = 3.0
+_DROP_WAIT_STEP = 0.25
+_DROP_GRACE_SEC = 0.25
+
+
+def _wait_qb_gone(h):
+    """等待 qB 异步移除指定 hash 并释放磁盘文件句柄，避免兜底 _rm_path 抢跑触发 qB I/O 错误弹窗。"""
+    if not _qb or not h:
+        return True
+    deadline = time.time() + max(0.0, float(_DROP_WAIT_TIMEOUT))
+    step = max(0.0, float(_DROP_WAIT_STEP))
+    while True:
+        res = _qb_infos([h])
+        if res is not None and h not in res:
+            return True
+        if time.time() >= deadline:
+            return False
+        if step > 0:
+            time.sleep(min(step, max(0.0, deadline - time.time())))
+        else:
+            return False
+
+
+def _drop(h, reason, delete_files=True, already_paused=False):
     """删一个刷流种：**种子 + 文件 + 记录 + 空目录** 一起清掉。
 
     判据只认路径：落点在 brush 根下就是刷流资源，`tag` 只当辅助。brush 目录
@@ -1675,6 +1704,15 @@ def _drop(h, reason, delete_files=True):
         root_dir = it["dir"]
     target = os.path.join(root_dir, top) if top else ""
 
+    # 先停掉活跃读写再发 delete，降低 qB 异步移除期间触发 file_open I/O 错误的概率
+    if (delete_files and not already_paused
+            and str(info.get("state") or "") not in _PAUSED_STATES
+            and hasattr(_qb, "pause")):
+        try:
+            _qb.pause([h])
+        except Exception:      # noqa: BLE001
+            pass
+
     try:
         _qb.delete_hashes([h], delete_files=bool(delete_files))
     except Exception as exc:      # noqa: BLE001
@@ -1688,12 +1726,19 @@ def _drop(h, reason, delete_files=True):
     _log(f"删除（{reason}）：{name[:44]}")
 
     # ★ 兜底：qB 的 delete_files 不保证删干净（种子在暂停/校验、文件被占用、
-    #   外置盘权限）→ 自己再按顶层条目删一次。删不到说明 qB 已经删了。
+    #   外置盘权限）→ 必须先确认该 hash 已从 qB 彻底消失，再按顶层条目兜底清理，
+    #   防止 qB 异步删种尚未完成时目录被抢先删空、触发 qB「file_open 系统找不到指定的路径」I/O 错误。
     if delete_files and target:
-        freed = _rm_path(target)
-        if freed:
-            _log(f"  兜底清理残留 {freed / 1024 ** 3:.1f}GB")
-        _prune_dirs(os.path.dirname(target))
+        if _wait_qb_gone(h):
+            if _DROP_GRACE_SEC > 0:
+                time.sleep(_DROP_GRACE_SEC)
+            if os.path.exists(target):
+                freed = _rm_path(target)
+                if freed:
+                    _log(f"  兜底清理残留 {freed / 1024 ** 3:.1f}GB")
+                _prune_dirs(os.path.dirname(target))
+        else:
+            _log(f"  qB 仍在异步卸载该任务，跳过即时兜底删目录防 I/O 报错（可稍后由对账清残留）")
     return True
 
 
@@ -2968,7 +3013,11 @@ def _stop_free_expired(h, it, reason, drop_item=True):
         except Exception as exc:      # noqa: BLE001
             _log(f"免费止损暂停失败（{str((it or {}).get('name') or h)[:32]}）：{type(exc).__name__}: {exc}")
     if drop_item:
-        if _drop(h, reason):
+        try:
+            dropped = _drop(h, reason, already_paused=paused_ok)
+        except TypeError:
+            dropped = _drop(h, reason)
+        if dropped:
             return 1
         if paused_ok:
             if _hold_tag_ok is None:
@@ -4700,9 +4749,9 @@ def set_config(patch):
                 if v not in ("optimize", "stop"):
                     continue
             if k == "bonus_min_seeders":
-                v = max(1, min(200, int(v)))
+                v = max(1, min(1000, int(v)))
             if k == "bonus_max_seeders":
-                v = max(1, min(500, int(v)))
+                v = max(1, min(2000, int(v)))
             if k == "bonus_min_age_days":
                 v = max(0, min(365, int(v)))
             if k == "default_disk":
@@ -4720,8 +4769,8 @@ def set_config(patch):
                 _cfg[k] = v
                 changed.append(k)
         # 保证 bonus_max_seeders >= bonus_min_seeders
-        if int(_cfg.get("bonus_max_seeders") or 50) < int(_cfg.get("bonus_min_seeders") or 10):
-            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 10)
+        if int(_cfg.get("bonus_max_seeders") or 500) < int(_cfg.get("bonus_min_seeders") or 50):
+            _cfg["bonus_max_seeders"] = int(_cfg.get("bonus_min_seeders") or 50)
             if "bonus_max_seeders" not in changed:
                 changed.append("bonus_max_seeders")
     if changed:

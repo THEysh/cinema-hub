@@ -342,8 +342,8 @@ export function BrushSection() {
     setBrushMode('recycle')
     setRecycleGoal(c.recycle_goal === 'bonus' ? 'bonus' : 'upload')
     setBonusFullAction(c.bonus_full_action === 'stop' ? 'stop' : 'optimize')
-    setBonusMinSeeders(String(c.bonus_min_seeders ?? 10))
-    setBonusMaxSeeders(String(c.bonus_max_seeders ?? 50))
+    setBonusMinSeeders(String(c.bonus_min_seeders ?? 50))
+    setBonusMaxSeeders(String(c.bonus_max_seeders ?? 500))
     setBonusMinAgeDays(String(c.bonus_min_age_days ?? 7))
     setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
     setMaxActive(String(c.max_active ?? 3))
@@ -403,12 +403,12 @@ export function BrushSection() {
         brush_mode: 'recycle',
         recycle_goal: recycleGoal,
         bonus_full_action: bonusFullAction,
-        bonus_min_seeders: Math.min(200, Math.max(1, Math.round(Number(bonusMinSeeders) || 10))),
+        bonus_min_seeders: Math.min(1000, Math.max(1, Math.round(Number(bonusMinSeeders) || 50))),
         bonus_max_seeders: Math.min(
-          500,
+          2000,
           Math.max(
-            Math.min(200, Math.max(1, Math.round(Number(bonusMinSeeders) || 10))),
-            Math.round(Number(bonusMaxSeeders) || 50),
+            Math.min(1000, Math.max(1, Math.round(Number(bonusMinSeeders) || 50))),
+            Math.round(Number(bonusMaxSeeders) || 500),
           ),
         ),
         bonus_min_age_days: Math.min(365, Math.max(0, Math.round(Number(bonusMinAgeDays) || 7))),
@@ -1153,7 +1153,7 @@ export function BrushSection() {
                   ? st?.config?.brush_mode === 'archive'
                     ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 3} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
                     : st?.config?.recycle_goal === 'bonus'
-                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 10}~${st?.config?.bonus_max_seeders ?? 50} 人免费老种（并发 ${st?.config?.max_active ?? 3} 个），下完 0 上传永久保种，满盘后${st?.config?.bonus_full_action === 'stop' ? '停手养老不删' : '仅遇 ≥1.5× 时魔才低换高'}。`
+                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 50}~${st?.config?.bonus_max_seeders ?? 500} 人免费老种（并发 ${st?.config?.max_active ?? 3} 个），下完 0 上传永久保种，满盘后${st?.config?.bonus_full_action === 'stop' ? '停手养老不删' : '仅遇 ≥1.5× 时魔才低换高'}。`
                       : `刷上传模式：自动抢首发免费热种（并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
@@ -1799,25 +1799,25 @@ export function BrushSection() {
                       {isBonusMode && (
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <div className="space-y-1">
-                            <span className="text-slate-300">时魔做种人数范围 (默认 10~50 人)</span>
+                            <span className="text-slate-300">时魔做种人数范围 (默认 50~500 人)</span>
                             <div className="flex items-center gap-1.5">
                               <Input
                                 type="number"
                                 min={1}
-                                max={200}
+                                max={1000}
                                 value={bonusMinSeeders}
                                 onChange={(e) => {
                                   setCfgDirty(true)
                                   setBonusMinSeeders(e.target.value)
                                 }}
                                 className="tnum h-8 text-xs"
-                                title="最小做种人数（避开孤种/0速陷阱）"
+                                title="最小做种人数（避开孤种/慢速陷阱）"
                               />
                               <span className="text-slate-500">~</span>
                               <Input
                                 type="number"
                                 min={1}
-                                max={500}
+                                max={2000}
                                 value={bonusMaxSeeders}
                                 onChange={(e) => {
                                   setCfgDirty(true)

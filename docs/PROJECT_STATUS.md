@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.7.14`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.7.15`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -112,6 +112,7 @@
 | `v2.7.12`           | 全仓品牌统一更名为「Cinema Hub · 影视助手」（彻底消除「找片助手」残留，更新 PWA `manifest.webmanifest` 名称与 `no-cache`）；全面升级 `README.md` 视觉排版并嵌入 4 张真实软件截图与 Mermaid 链路图 |
 | `v2.7.13`           | 优化刷流中心遇到 M-Team 站方 `HTTP 502 / 503 / 504 / 52x` 波动时的错误文案与 UI 提示：明确区分网关异常、服务不可用、网关超时与 Cloudflare 回源异常，并以温和黄条提示「已在刷流的下载与做种不受影响」 |
 | `v2.7.14`           | 修复 Docker 版 qBittorrent 5.x 在白名单免密登录（返回 `200 Ok.` / `204` 且无 `Set-Cookie`）时「测试连接成功但刷流中心报无法连接」的 Bug；修复未配置 M-Team Key 时刷流中心未注入 `QB_CLIENT` 及 Windows+Docker qB 路径误映射问题 |
+| `v2.7.15`           | 修复刷流删种 `_drop()` 未等 qB 异步卸载任务就抢跑删目录导致的 Windows qB `file_open` I/O 错误弹窗（改为先停种 → 删种 → 轮询确认任务消失后再兜底清残留）；刷时魔默认做种人数升级为 `50~500` 人（单 GB 时魔几乎零衰减、下载速度跑满宽带），并在下限 `≥ 30` 时自动切为 `SEEDERS DESC` 拉高做种免费老种 |
 
 ---
 
