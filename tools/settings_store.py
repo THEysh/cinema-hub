@@ -426,6 +426,7 @@ def apply_to_runtime(
                             server_mod.mteam_brush_search,
                             server_mod.mteam_torrent,
                             server_mod.mteam_throttle_state,
+                            detail=getattr(server_mod, "mteam_torrent_detail", None),
                         )
                         server_mod.brush.start()
                     else:
@@ -587,6 +588,8 @@ def _expected_qb_save_path(qb_url: str) -> str:
     """根据运行环境与 D1_ROOT 计算 qB 应使用的下载目录（供向导一致性校验与一键对齐）。"""
     d1 = (os.environ.get("D1_ROOT") or "").strip().replace("\\", "/").rstrip("/")
     qb_host = (urllib.parse.urlparse(qb_url or "").hostname or "").lower()
+    if qb_host == "qbittorrent":
+        return "/data/downloads"
     is_win_drive = bool(re.match(r"^[A-Za-z]:/", d1))
     if d1 and d1 not in (".", "./data", "data", "/data") and (qb_host == "host.docker.internal" or is_win_drive):
         return f"{d1}/downloads"
@@ -607,9 +610,10 @@ def _probe_qb(url: str, user: str, pwd: str, timeout: float = 8.0) -> Dict[str, 
         headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
     )
     with op.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
         txt = resp.read().decode("utf-8", "replace").strip()
         cookies = resp.headers.get_all("Set-Cookie") or []
-    if txt.lower() != "ok." and not cookies:
+    if status != 204 and txt.lower() != "ok." and not cookies:
         return {
             "ok": False,
             "target": "qb",
@@ -683,9 +687,10 @@ def sync_qb_save_path(
         headers={"Referer": url, "Origin": url, "Content-Type": "application/x-www-form-urlencoded"},
     )
     with op.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
         txt = resp.read().decode("utf-8", "replace").strip()
         cookies = resp.headers.get_all("Set-Cookie") or []
-    if txt.lower() != "ok." and not cookies:
+    if status != 204 and txt.lower() != "ok." and not cookies:
         return {"ok": False, "error": "qBittorrent 登录失败，请先确认账号密码正确"}
     cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in cookies if "=" in c)
     set_body = urllib.parse.urlencode({"json": json.dumps({"save_path": target_path})}).encode("utf-8")

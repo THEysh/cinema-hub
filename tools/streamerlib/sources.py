@@ -116,7 +116,7 @@ class QB:
         elif (os.environ.get("QB_PATH_MAP_AUTO") or "1").strip() != "0":
             d1 = (os.environ.get("D1_ROOT") or "").strip().replace("\\", "/").rstrip("/")
             qb_host = (urllib.parse.urlparse(self._url or "").hostname or "").lower()
-            if d1 and d1 not in (".", "./data", "data", "/data") and (
+            if qb_host != "qbittorrent" and d1 and d1 not in (".", "./data", "data", "/data") and (
                 qb_host == "host.docker.internal" or re.match(r"^[A-Za-z]:/", d1)
             ):
                 pairs.append(("/data", d1))

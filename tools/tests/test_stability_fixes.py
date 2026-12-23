@@ -400,6 +400,65 @@ class TestStabilityFixes(unittest.TestCase):
         self.assertIn("HTTP 522", t522)
         self.assertIn("Cloudflare", t522)
 
+    def test_qb_login_accepts_v5_auth_bypass_without_cookie(self):
+        from unittest import mock
+        import server
+
+        class FakeHeaders:
+            def __init__(self, cookies):
+                self._c = cookies
+
+            def get_all(self, name):
+                return list(self._c) if name.lower() == "set-cookie" else []
+
+        class FakeResp:
+            def __init__(self, status, body, cookies=()):
+                self.status = status
+                self._body = body
+                self.headers = FakeHeaders(cookies)
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        qb = server.QB()
+        # 1. qB 5.x Docker subnet auth bypass: 200 "Ok." without Set-Cookie
+        with mock.patch.object(server.OPENER, "open", return_value=FakeResp(200, b"Ok.", [])):
+            self.assertTrue(qb.login())
+            self.assertTrue(qb._authed)
+            self.assertEqual(qb.cookies, "")
+            # _session_headers must reuse _authed without re-logging in
+            hdrs = qb._session_headers()
+            self.assertNotIn("Cookie", hdrs)
+
+        # 2. qB 5.x auth bypass: 204 empty body without Set-Cookie
+        qb._drop_session()
+        self.assertFalse(qb._authed)
+        with mock.patch.object(server.OPENER, "open", return_value=FakeResp(204, b"", [])):
+            self.assertTrue(qb.login())
+            self.assertTrue(qb._authed)
+
+        # 3. Wrong password ("Fails." without Set-Cookie) must still fail
+        qb._drop_session()
+        with mock.patch.object(server.OPENER, "open", return_value=FakeResp(200, b"Fails.", [])):
+            self.assertFalse(qb.login())
+            self.assertFalse(qb._authed)
+
+    def test_docker_qb_host_skips_windows_drive_path_mapping(self):
+        from unittest import mock
+        import server
+        import settings_store
+
+        with mock.patch.dict(os.environ, {"D1_ROOT": "I:/lib", "QB_PATH_MAP": "", "QB_PATH_MAP_AUTO": "1"}), \
+             mock.patch.object(server, "QB_URL", "http://qbittorrent:8080"):
+            self.assertEqual(server._auto_qb_path_pairs(), [])
+            self.assertEqual(settings_store._expected_qb_save_path("http://qbittorrent:8080"), "/data/downloads")
+
 
 if __name__ == "__main__":
     unittest.main()

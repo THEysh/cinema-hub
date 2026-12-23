@@ -7962,6 +7962,8 @@ def _auto_qb_path_pairs():
     if not d1 or d1 in (".", "./data", "data", "/data"):
         return []
     qb_host = (urllib.parse.urlparse(QB_URL or "").hostname or "").lower()
+    if qb_host == "qbittorrent":
+        return []
     is_win_drive = bool(re.match(r"^[A-Za-z]:/", d1))
     if qb_host != "host.docker.internal" and not is_win_drive:
         return []
@@ -8046,7 +8048,10 @@ class QB:
 
         # qBittorrent 5.x 的会话 Cookie 名为 QBT_SID_<端口>，旧版为 SID，
         # 这里不猜名字，直接把 Set-Cookie 的 name=value 全部存下来回传。
+        # 当 Docker qB 开启「对本地/白名单子网跳过身份验证」时，login 返回 200 "Ok." 或 204
+        # 且不发 Set-Cookie，用 _authed 标记已认证避免反复重试登录失败。
         self.cookies = None
+        self._authed = False
         self.lock = threading.Lock()
 
     def _headers(self):
@@ -8063,6 +8068,8 @@ class QB:
             headers={"User-Agent": UA, "Referer": QB_URL, "Origin": QB_URL,
                      "Content-Type": "application/x-www-form-urlencoded"})
         with OPENER.open(req, timeout=10) as resp:
+            status = getattr(resp, "status", 200)
+            txt = resp.read().decode("utf-8", "replace").strip()
             cookies = resp.headers.get_all("Set-Cookie") or []
         pairs = []
         for c in cookies:
@@ -8070,20 +8077,28 @@ class QB:
             if "=" in pair:
                 pairs.append(pair)
         if pairs:
-            self.cookies = "; ".join(pairs)
+            with self.lock:
+                self.cookies = "; ".join(pairs)
+                self._authed = True
+            return True
+        # qBittorrent 5.x 在本机/Docker 白名单子网免登录时返回 204 空体或 200 "Ok."（不发 Set-Cookie）
+        if status == 204 or (status == 200 and txt.lower() == "ok."):
+            with self.lock:
+                self.cookies = ""
+                self._authed = True
             return True
         return False
 
     def _session_headers(self):
-        """取一份可用的会话头；没有 Cookie 就先登录。
+        """取一份可用的会话头；没有会话就先登录。
 
-        ★ 锁只保护 `self.cookies` 这一个字段，**不包住 HTTP 请求**。
+        ★ 锁只保护 `self.cookies / self._authed`，**不包住 HTTP 请求**。
           以前是 `with self.lock:` 包住整个重试循环（超时 20s × 最多 2 次），
           结果删一个大种子时，所有 qB 相关请求（下载进度每 3 秒、集管理每 2.5 秒）
           全部排队等它 —— 用户点一次删除，整页像卡死。
         """
         with self.lock:
-            if self.cookies:
+            if self._authed or self.cookies:
                 return self._headers()
         if not self.login():
             raise RuntimeError("qBittorrent 登录失败")
@@ -8093,6 +8108,7 @@ class QB:
     def _drop_session(self):
         with self.lock:
             self.cookies = None
+            self._authed = False
 
     def call(self, path, form=None, retry=True):
         """调一次 qB WebAPI，返回响应文本。
@@ -16410,9 +16426,10 @@ def main():
     # 馒头刷流（详见 tools/brush.py）：只在配了 MTEAM_API_KEY 时启动。
     # 引擎本身不依赖站方接口也能跑，但没密钥就没候选池，开了也是空转。
     # ★ 默认 enabled=False：第一次部署不该自己往磁盘里拉种子，必须在页面上手动开。
+    # 始终先注入 QB_CLIENT 等依赖，确保未填 MTEAM_API_KEY 时刷流中心也能正确展示 qB 实时状态与速率
+    brush.configure(QB_CLIENT, mteam_brush_search, mteam_torrent,
+                    mteam_throttle_state, detail=mteam_torrent_detail)
     if MTEAM_API_KEY:
-        brush.configure(QB_CLIENT, mteam_brush_search, mteam_torrent,
-                        mteam_throttle_state, detail=mteam_torrent_detail)
         if brush.start():
             _dirs = "、".join(brush.disk_brush_root(d) for d in organizer.DISKS)
             print(f"[find-helper] 馒头刷流引擎已启动：落点 {_dirs}"
