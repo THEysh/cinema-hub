@@ -166,15 +166,14 @@ export function BrushSection() {
   const [cfgDirty, setCfgDirty] = useState(false)
   const [brushMode, setBrushMode] = useState<'recycle' | 'archive'>('recycle')
   const [recycleGoal, setRecycleGoal] = useState<'upload' | 'bonus'>('bonus')
-  const [bonusFullAction, setBonusFullAction] = useState<'optimize' | 'stop'>('optimize')
-  const [bonusMinSeeders, setBonusMinSeeders] = useState('10')
-  const [bonusMaxSeeders, setBonusMaxSeeders] = useState('50')
+  const [bonusMinSeeders, setBonusMinSeeders] = useState('50')
+  const [bonusMaxSeeders, setBonusMaxSeeders] = useState('500')
   const [bonusMinAgeDays, setBonusMinAgeDays] = useState('7')
   const [modes, setModes] = useState<string[]>(['normal', 'adult'])
-  const [maxActive, setMaxActive] = useState('3')
-  const [quotaRatio, setQuotaRatio] = useState('30')
-  const [sizeMin, setSizeMin] = useState('15')
-  const [sizeMax, setSizeMax] = useState('150')
+  const [maxActive, setMaxActive] = useState('2')
+  const [quotaRatio, setQuotaRatio] = useState('75')
+  const [sizeMin, setSizeMin] = useState('5')
+  const [sizeMax, setSizeMax] = useState('100')
   const [keepHours, setKeepHours] = useState('24')
   const [dailyUploadLimitGb, setDailyUploadLimitGb] = useState('0')
   const [defaultDisk, setDefaultDisk] = useState('auto')
@@ -341,15 +340,14 @@ export function BrushSection() {
     if (!c || cfgDirty) return
     setBrushMode('recycle')
     setRecycleGoal(c.recycle_goal === 'bonus' ? 'bonus' : 'upload')
-    setBonusFullAction(c.bonus_full_action === 'stop' ? 'stop' : 'optimize')
     setBonusMinSeeders(String(c.bonus_min_seeders ?? 50))
     setBonusMaxSeeders(String(c.bonus_max_seeders ?? 500))
     setBonusMinAgeDays(String(c.bonus_min_age_days ?? 7))
     setModes(Array.isArray(c.modes) && c.modes.length > 0 ? c.modes : ['normal', 'adult'])
-    setMaxActive(String(c.max_active ?? 3))
-    setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.3) * 100)))
-    setSizeMin(String(c.size_min_gb ?? 15))
-    setSizeMax(String(c.size_max_gb ?? 150))
+    setMaxActive(String(c.max_active ?? 2))
+    setQuotaRatio(String(Math.round((c.quota_ratio ?? 0.75) * 100)))
+    setSizeMin(String(c.size_min_gb ?? 5))
+    setSizeMax(String(c.size_max_gb ?? 100))
     setKeepHours(String(c.keep_hours ?? 24))
     setDailyUploadLimitGb(String(c.daily_upload_limit_gb ?? 0))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
@@ -394,15 +392,14 @@ export function BrushSection() {
 
   const saveCfgMut = useMutation({
     mutationFn: () => {
-      const qr = Math.min(80, Math.max(5, Number(quotaRatio) || 30))
-      const ma = Math.min(10, Math.max(1, Math.round(Number(maxActive) || 3)))
-      const sMin = Math.max(1, Number(sizeMin) || 15)
-      const sMax = Math.max(sMin + 5, Number(sizeMax) || 150)
+      const qr = Math.min(80, Math.max(5, Number(quotaRatio) || 75))
+      const ma = Math.min(10, Math.max(1, Math.round(Number(maxActive) || 2)))
+      const sMin = Math.max(1, Number(sizeMin) || 5)
+      const sMax = Math.max(sMin + 5, Number(sizeMax) || 100)
       const kh = Math.min(720, Math.max(1, Math.round(Number(keepHours) || 24)))
       return api.brushConfig({
         brush_mode: 'recycle',
         recycle_goal: recycleGoal,
-        bonus_full_action: bonusFullAction,
         bonus_min_seeders: Math.min(1000, Math.max(1, Math.round(Number(bonusMinSeeders) || 50))),
         bonus_max_seeders: Math.min(
           2000,
@@ -1151,10 +1148,10 @@ export function BrushSection() {
               <p className="text-[11px] leading-relaxed text-slate-400">
                 {enabled
                   ? st?.config?.brush_mode === 'archive'
-                    ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 3} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
+                    ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 2} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
                     : st?.config?.recycle_goal === 'bonus'
-                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 50}~${st?.config?.bonus_max_seeders ?? 500} 人免费老种（并发 ${st?.config?.max_active ?? 3} 个），下完 0 上传永久保种，满盘后${st?.config?.bonus_full_action === 'stop' ? '停手养老不删' : '仅遇 ≥1.5× 时魔才低换高'}。`
-                      : `刷上传模式：自动抢首发免费热种（并发 ${st?.config?.max_active ?? 3} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
+                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 50}~${st?.config?.bonus_max_seeders ?? 500} 人免费老种（并发 ${st?.config?.max_active ?? 2} 个），下完 0 上传永久保种，满盘后自动停手养老不删种。`
+                      : `刷上传模式：自动抢首发免费热种（并发 ${st?.config?.max_active ?? 2} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
                   : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
               </p>
             </div>
@@ -1621,41 +1618,11 @@ export function BrushSection() {
 
               <div className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
-                  <span>{recycleGoal === 'bonus' ? '满盘后策略' : '保种满多久自动删 (小时)'}</span>
-                  {recycleGoal === 'bonus' && (
-                    <span className="text-[10px] text-amber-300">
-                      {bonusFullAction === 'optimize' ? '仅遇 ≥1.5× 时魔才低换高' : '满配额后停拉新 · 一颗不删'}
-                    </span>
-                  )}
+                  <span>{recycleGoal === 'bonus' ? '满盘后行为' : '保种满多久自动删 (小时)'}</span>
                 </span>
                 {recycleGoal === 'bonus' ? (
-                  <div className="flex gap-1.5">
-                    {(
-                      [
-                        { id: 'optimize', label: '自动优化（换更高时魔）' },
-                        { id: 'stop', label: '停手养老（不删）' },
-                      ] as const
-                    ).map((act) => {
-                      const active = bonusFullAction === act.id
-                      return (
-                        <button
-                          key={act.id}
-                          type="button"
-                          onClick={() => {
-                            setCfgDirty(true)
-                            setBonusFullAction(act.id)
-                          }}
-                          className={cn(
-                            'flex-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
-                            active
-                              ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
-                              : 'border-white/[0.08] bg-[#0B0E16]/70 text-slate-400 hover:text-slate-200',
-                          )}
-                        >
-                          {act.label}
-                        </button>
-                      )
-                    })}
+                  <div className="flex h-8 items-center rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-200">
+                    满配额后自动停手养老（绝不删除已完成老种）
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5">
@@ -2072,7 +2039,7 @@ export function BrushSection() {
                 刷流磁盘配额
               </span>
               <span className="tnum text-[11px] text-slate-500">
-                占比 {Math.round((st?.config?.quota_ratio ?? 0.1) * 100)}%
+                占比 {Math.round((st?.config?.quota_ratio ?? 0.75) * 100)}%
               </span>
             </div>
             {disks.length > 0 ? (

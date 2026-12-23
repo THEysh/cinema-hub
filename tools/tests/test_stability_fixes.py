@@ -598,6 +598,26 @@ class TestStabilityFixes(unittest.TestCase):
             brush._search = old_search
             brush._MODE_CACHE.pop("normal:bonus", None)
 
+    def test_brush_defaults_and_bonus_never_evicts_on_full_disk(self):
+        from unittest import mock
+        import brush
+
+        self.assertEqual(brush.DEFAULTS["size_min_gb"], 5)
+        self.assertEqual(brush.DEFAULTS["size_max_gb"], 100)
+        self.assertEqual(brush.DEFAULTS["quota_ratio"], 0.75)
+        self.assertEqual(brush.DEFAULTS["max_active"], 2)
+        self.assertNotIn("bonus_full_action", brush.DEFAULTS)
+
+        old_cfg = dict(brush._cfg)
+        try:
+            brush._cfg["brush_mode"] = "recycle"
+            brush._cfg["recycle_goal"] = "bonus"
+            # 刷时魔模式满盘后直接停手养老，_preempt_for_candidate 绝不淘汰老种
+            self.assertFalse(brush._preempt_for_candidate(50 * 1024 ** 3))
+        finally:
+            brush._cfg.clear()
+            brush._cfg.update(old_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

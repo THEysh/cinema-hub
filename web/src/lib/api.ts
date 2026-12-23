@@ -837,7 +837,6 @@ export interface BrushStatusResp {
   }
   bonus_summary?: {
     goal?: 'upload' | 'balanced' | 'bonus' | string
-    full_action?: 'optimize' | 'stop' | string
     total_a?: number
     brush_a?: number
     hourly?: number
@@ -897,7 +896,6 @@ export interface BrushStatusResp {
     enabled?: boolean
     brush_mode?: 'recycle' | 'archive' | string
     recycle_goal?: 'upload' | 'balanced' | 'bonus' | string
-    bonus_full_action?: 'optimize' | 'stop' | string
     bonus_min_seeders?: number
     bonus_max_seeders?: number
     bonus_min_age_days?: number
