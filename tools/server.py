@@ -242,6 +242,117 @@ def _split_host(raw):
     return h.lower(), ""
 
 
+_LAN_IP_CACHE = {"ip": "", "ts": 0.0}
+_LAN_IFACE_SKIP_KW = (
+    "tun", "singbox", "wintun", "vethernet", "wsl", "default switch",
+    "loopback", "蓝牙", "bluetooth", "本地连接*", "virtual", "vmware",
+    "docker", "tailscale", "zerotier", "clash", "mihomo", "hyper-v",
+)
+
+
+def _rfc1918_priority(ip_str):
+    """返回 RFC1918 私有 IPv4 的优先级（越小越优先：192.168=0, 10.x=1, 172.16-31=2；非私有返回 None）。"""
+    s = (ip_str or "").strip()
+    if not s or ":" in s:
+        return None
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if addr.version != 4 or addr.is_loopback or addr.is_link_local:
+        return None
+    if not addr.is_private:
+        return None
+    parts = s.split(".")
+    if parts[0] == "192" and parts[1] == "168":
+        return 0
+    if parts[0] == "10":
+        return 1
+    return 2
+
+
+def _detect_host_lan_ip(force=False):
+    """探测宿主机真实的局域网 IPv4（供手机/电视同一 Wi-Fi 打开，带 60s 缓存）。"""
+    now = time.time()
+    if not force and _LAN_IP_CACHE["ip"] and (now - _LAN_IP_CACHE["ts"]) < 60.0:
+        return _LAN_IP_CACHE["ip"]
+    # 1. 显式环境变量优先
+    for env_k in ("HOST_LAN_IP", "LAN_IP"):
+        cand = (os.environ.get(env_k) or "").strip()
+        if _rfc1918_priority(cand) is not None:
+            _LAN_IP_CACHE.update({"ip": cand, "ts": now})
+            return cand
+    # 2. 宿主机 qBittorrent 网卡列表（Docker Desktop 下最准：直接拿到 Windows/Mac 物理网卡 IP）
+    qb_host = (urllib.parse.urlparse(QB_URL or "").hostname or "").lower()
+    if QB_CLIENT and qb_host and qb_host != "qbittorrent":
+        try:
+            raw_if = QB_CLIENT.call("/api/v2/app/networkInterfaceList")
+            ifaces = json.loads(raw_if) if isinstance(raw_if, str) else (raw_if or [])
+            picks = []
+            for item in (ifaces or []):
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                val = str(item.get("value") or "").strip()
+                if not val:
+                    continue
+                low = (name + " " + val).lower()
+                if any(k in low for k in _LAN_IFACE_SKIP_KW):
+                    continue
+                raw_a = QB_CLIENT.call(
+                    "/api/v2/app/networkInterfaceAddressList?iface=" + urllib.parse.quote(val)
+                )
+                addrs = json.loads(raw_a) if isinstance(raw_a, str) else (raw_a or [])
+                is_eth = 0 if ("以太网" in name or "ethernet" in low) else 1
+                for a in (addrs or []):
+                    prio = _rfc1918_priority(str(a))
+                    if prio is not None:
+                        picks.append((prio, is_eth, str(a).strip()))
+            if picks:
+                picks.sort()
+                best = picks[0][2]
+                _LAN_IP_CACHE.update({"ip": best, "ts": now})
+                return best
+        except Exception:      # noqa: BLE001
+            pass
+    # 3. 若 QB_URL 本身填的是局域网 IP（如 http://192.168.1.50:8080）
+    if _rfc1918_priority(qb_host) is not None:
+        _LAN_IP_CACHE.update({"ip": qb_host, "ts": now})
+        return qb_host
+    # 4. 本机 UDP 路由探测（宿主机直跑 / host 网络模式；容器桥接 172.16-31 忽略）
+    in_docker = os.path.exists("/.dockerenv")
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("223.5.5.5", 53))
+            lip = sock.getsockname()[0]
+        finally:
+            sock.close()
+        prio = _rfc1918_priority(lip)
+        if prio is not None and (not in_docker or prio < 2):
+            _LAN_IP_CACHE.update({"ip": lip, "ts": now})
+            return lip
+    except Exception:      # noqa: BLE001
+        pass
+    _LAN_IP_CACHE["ts"] = now
+    return _LAN_IP_CACHE["ip"]
+
+
+def _build_lan_url(raw_host):
+    """根据请求 Host 与宿主机局域网 IP 拼出可分享的局域网访问地址 (lan_ip, lan_url)。"""
+    req_host, req_port = _split_host(raw_host)
+    if _rfc1918_priority(req_host) is not None:
+        lan_ip = req_host
+    else:
+        lan_ip = _detect_host_lan_ip()
+    if not lan_ip:
+        return "", ""
+    port = req_port or (os.environ.get("FINDER_PORT") or "").strip() or str(PORT)
+    if port == "80":
+        return lan_ip, f"http://{lan_ip}"
+    return lan_ip, f"http://{lan_ip}:{port}"
+
+
 def _is_ip_literal(host):
     """IPv4 / IPv6 就不派生（IP 上没有「子域名」这回事）。"""
     h = (host or "").strip("[]")
@@ -11034,8 +11145,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             # tmdb_keys：key 池状态（只回后 4 位）。多 key 时能直接看出「哪把在冷却、
             # 刚才是不是切过」—— 否则 401/429 只能翻日志。
+            scope_now = client_scope(self)
+            lan_ip, lan_url = ("", "")
+            if scope_now == "lan":
+                lan_ip, lan_url = _build_lan_url(self.headers.get("Host") or "")
             self._json({"ok": True, "save_path": SAVE_PATH,
-                        "scope": client_scope(self), "ip": client_ip(self),
+                        "scope": scope_now, "ip": client_ip(self),
+                        "lan_ip": lan_ip, "lan_url": lan_url,
                         "scope_src": client_scope_detail(self)[1],
                         "tmdb_keys": organizer.tmdb_key_status(),
                         # 主循环健康：哪一段一直失败、多久没跑过一轮。

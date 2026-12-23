@@ -618,6 +618,52 @@ class TestStabilityFixes(unittest.TestCase):
             brush._cfg.clear()
             brush._cfg.update(old_cfg)
 
+    def test_pterweb_hardsub_detection(self):
+        import subtitle_fetch
+        lbl = subtitle_fetch.is_native_zh_or_hardsub(
+            path="I:/lib/media/tv/航海王/Season 23/航海王 S23E1170.mp4",
+            cat="日番",
+            src="海贼王.One.Piece.1999.S01.1080p.WEB-DL.H264.AAC-PTerWEB",
+        )
+        self.assertEqual(lbl, "内嵌硬字")
+
+    def test_lan_url_detection_from_qb_ifaces_and_host_header(self):
+        from unittest import mock
+        import json
+        import server
+
+        class FakeQB:
+            def call(self, path, data=None):
+                if path == "/api/v2/app/networkInterfaceList":
+                    return json.dumps([
+                        {"name": "singbox_tun", "value": "tun0"},
+                        {"name": "vEthernet (WSL)", "value": "wsl0"},
+                        {"name": "WLAN 2", "value": "wlan2"},
+                        {"name": "以太网 4", "value": "eth4"},
+                    ])
+                if "eth4" in path:
+                    return json.dumps(["fe80::1%5", "192.168.1.178"])
+                if "wlan2" in path:
+                    return json.dumps(["169.254.247.170"])
+                return json.dumps([])
+
+        old_cache = dict(server._LAN_IP_CACHE)
+        try:
+            server._LAN_IP_CACHE.update({"ip": "", "ts": 0.0})
+            with mock.patch.dict(os.environ, {"HOST_LAN_IP": "", "LAN_IP": ""}), \
+                 mock.patch.object(server, "QB_CLIENT", FakeQB()), \
+                 mock.patch.object(server, "QB_URL", "http://host.docker.internal:39990"):
+                ip, url = server._build_lan_url("127.0.0.1:44881")
+                self.assertEqual(ip, "192.168.1.178")
+                self.assertEqual(url, "http://192.168.1.178:44881")
+                # Already accessed via LAN IP -> preserve request Host directly
+                ip2, url2 = server._build_lan_url("192.168.1.99:44881")
+                self.assertEqual(ip2, "192.168.1.99")
+                self.assertEqual(url2, "http://192.168.1.99:44881")
+        finally:
+            server._LAN_IP_CACHE.clear()
+            server._LAN_IP_CACHE.update(old_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

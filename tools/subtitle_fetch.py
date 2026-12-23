@@ -964,10 +964,10 @@ def probe_subtitle_streams(path: Path) -> dict:
 _DOMESTIC_CAT_LEAVES = {"国漫", "国产剧", "华语电影"}
 _FOREIGN_CAT_LEAVES = {"日番", "欧美剧", "外语电影", "亚洲剧"}
 _HARDSUB_ZH_RE = re.compile(
-    r"(?:内嵌中字|内嵌字幕|简繁内嵌|简日内嵌|繁日内嵌|硬字幕|硬字|硬压|国语中字|国粤双语|国日双语|国语配音|普通话|粤语|Mandarin|Cantonese|QHstudIo|ADWeb|StarfallWeb)",
+    r"(?:内嵌中字|内嵌字幕|简繁内嵌|简日内嵌|繁日内嵌|硬字幕|硬字|硬压|国语中字|国粤双语|国日双语|国语配音|普通话|粤语|Mandarin|Cantonese|QHstudIo|ADWeb|StarfallWeb|PTerWEB|HHWEB|UBWEB|MWeb|OurTV|ZmWeb|CHDWEB)",
     re.I,
 )
-_ANIME_CN_WEB_RE = re.compile(r"(?:HDSWEB|QHstudIo|ADWeb|StarfallWeb|B-Global|Baha)", re.I)
+_ANIME_CN_WEB_RE = re.compile(r"(?:HDSWEB|QHstudIo|ADWeb|StarfallWeb|PTerWEB|HHWEB|UBWEB|MWeb|OurTV|ZmWeb|CHDWEB|B-Global|Baha)", re.I)
 
 
 def is_native_zh_or_hardsub(path=None, cat: str = "", src: str = "", probe_res: dict | None = None) -> str:

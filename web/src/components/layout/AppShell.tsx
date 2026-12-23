@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   BellRing,
+  Check,
   Compass,
+  Copy,
   Download,
   ExternalLink,
   Film,
@@ -13,6 +15,7 @@ import {
   PlayCircle,
   Search,
   Sparkles,
+  Wifi,
   Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -40,6 +43,7 @@ export function AppShell() {
   const toggleDownloads = useAppStore((s) => s.toggleDownloads)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardAutoDismissed, setWizardAutoDismissed] = useState(false)
+  const [lanCopied, setLanCopied] = useState(false)
 
   // Global SPA scroll position memory: restores previous scrollY on back/forward (POP)
   const routeKey = `${location.pathname}${location.search}`
@@ -166,7 +170,34 @@ export function AppShell() {
   const dlSpeed = brushStQ.data?.qb?.dl_speed || 0
   const activeCount = jobs.filter((j) => !(typeof j.done === 'boolean' ? j.done : (j.progress || 0) >= 99.99)).length
   const scope = pingQ.data?.scope
+  const lanUrl = (pingQ.data?.lan_url || '').trim()
+  const lanDisplay = lanUrl.replace(/^https?:\/\//i, '')
   const portalUrls = resolvePortalUrls(portalQ.data)
+
+  const copyLanUrl = async () => {
+    if (!lanUrl) return
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(lanUrl)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = lanUrl
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        document.execCommand('copy')
+        document.body.removeChild(ta)
+      }
+      setLanCopied(true)
+      toast.success(`已复制局域网地址：${lanUrl}`, {
+        description: '同一 Wi-Fi / 局域网下的手机、平板或电视浏览器打开即可访问',
+      })
+      window.setTimeout(() => setLanCopied(false), 1800)
+    } catch {
+      toast.error('复制失败，请手动复制：' + lanUrl)
+    }
+  }
 
   return (
     <div className="cinema-canvas min-h-screen text-slate-100 flex flex-col md:flex-row">
@@ -324,8 +355,28 @@ export function AppShell() {
                 Jellyfin
               </a>
             )}
+            {scope === 'lan' && lanUrl && (
+              <button
+                type="button"
+                onClick={copyLanUrl}
+                title="同一 Wi-Fi / 局域网下的手机、平板或电视打开此地址即可访问（点击复制）"
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/20 bg-emerald-500/[0.08] px-2.5 py-1 text-[11px] font-medium text-emerald-200/95 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/15 cursor-pointer"
+              >
+                <Wifi className="h-3 w-3 shrink-0 text-emerald-400" />
+                <span className="font-mono tnum tracking-tight">{lanDisplay}</span>
+                {lanCopied ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0 text-emerald-300/75" />
+                )}
+              </button>
+            )}
             {scope && (
-              <Badge variant={scope === 'wan' ? 'warn' : 'muted'} className="hidden sm:inline-flex">
+              <Badge
+                variant={scope === 'wan' ? 'warn' : 'muted'}
+                className="hidden sm:inline-flex"
+                title={scope === 'lan' ? '当前为局域网直连，同一 Wi-Fi 下的设备可通过左侧地址访问' : undefined}
+              >
                 {scope === 'wan' ? '外网访问' : '局域网直连'}
               </Badge>
             )}

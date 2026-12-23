@@ -135,6 +135,8 @@ export interface PingResp {
   save_path?: string
   scope?: 'lan' | 'wan' | string
   ip?: string
+  lan_ip?: string
+  lan_url?: string
 }
 
 export interface PortalResp {
