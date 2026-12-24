@@ -1247,6 +1247,7 @@ def _grab_candidate(sub, ev_row, local_owned=None):
     payload = {
         "url": ev_row.get("url") or "",
         "name": ev_row.get("title") or "",
+        "free": bool(ev_row.get("free")),
         "cat_key": dest.get("cat_key") or ("tv" if tgt.get("type") == "tv" else "movies"),
         "cat_path": dest.get("cat_path") or "",
         "disk": dest.get("disk") or "",

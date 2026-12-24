@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -155,12 +156,23 @@ export function BrushSection() {
     return 'TB'
   })
 
+  const [searchParams, setSearchParams] = useSearchParams()
   // Collapsible panels
   const [showCfg, setShowCfg] = useState(false)
   const [showQbTune, setShowQbTune] = useState(false)
   const [showLog, setShowLog] = useState(false)
   const [showSplitGuide, setShowSplitGuide] = useState(false)
   const [showAdvCfg, setShowAdvCfg] = useState(false)
+
+  useEffect(() => {
+    if (searchParams.get('openCfg') === '1') {
+      setShowCfg(true)
+      setShowAdvCfg(true)
+      const next = new URLSearchParams(searchParams)
+      next.delete('openCfg')
+      setSearchParams(next, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
 
   // Strategy form state (guarded by cfgDirty so 5s status polling NEVER clobbers user typing)
   const [cfgDirty, setCfgDirty] = useState(false)
@@ -176,6 +188,7 @@ export function BrushSection() {
   const [sizeMax, setSizeMax] = useState('100')
   const [keepHours, setKeepHours] = useState('24')
   const [dailyUploadLimitGb, setDailyUploadLimitGb] = useState('0')
+  const [minShareRatio, setMinShareRatio] = useState('0.3')
   const [defaultDisk, setDefaultDisk] = useState('auto')
   const [proxyGuard, setProxyGuard] = useState(true)
   const [uploadPrioEnabled, setUploadPrioEnabled] = useState(true)
@@ -350,6 +363,7 @@ export function BrushSection() {
     setSizeMax(String(c.size_max_gb ?? 100))
     setKeepHours(String(c.keep_hours ?? 24))
     setDailyUploadLimitGb(String(c.daily_upload_limit_gb ?? 0))
+    setMinShareRatio(String(c.min_share_ratio ?? 0.3))
     setDefaultDisk(String(c.default_disk ?? 'auto'))
     setProxyGuard(c.proxy_guard !== false)
     setUploadPrioEnabled(c.upload_prio_enabled !== false)
@@ -416,6 +430,7 @@ export function BrushSection() {
         size_max_gb: sMax,
         keep_hours: kh,
         daily_upload_limit_gb: Math.max(0, Math.min(100000, Math.round(Number(dailyUploadLimitGb) || 0))),
+        min_share_ratio: Math.round(Math.max(0, Math.min(5, Number(minShareRatio) || 0)) * 100) / 100,
         default_disk: defaultDisk || 'auto',
         proxy_guard: proxyGuard,
         upload_prio_enabled: uploadPrioEnabled,
@@ -1812,7 +1827,32 @@ export function BrushSection() {
                         </div>
                       )}
 
-                      <div className={cn('space-y-2', isBonusMode && 'border-t border-white/[0.06] pt-2.5')}>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="space-y-1">
+                          <span className="flex items-center justify-between text-slate-300">
+                            <span>低分享率防封号保护线 (默认 0.30)</span>
+                            <span className="text-[10px] text-slate-500">0 = 关闭</span>
+                          </span>
+                          <Input
+                            type="number"
+                            step="0.05"
+                            min={0}
+                            max={5}
+                            value={minShareRatio}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setMinShareRatio(e.target.value)
+                            }}
+                            className="tnum h-8 text-xs"
+                            title="站内分享率低于该值时禁止下载 M-Team 收费资源（免费种与刷流永远放行）"
+                          />
+                          <span className="block text-[10px] text-slate-500">
+                            低于此值时拦截 M-Team 收费种下载防封号；免费种与刷流不受影响
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
                         <label className="flex items-center justify-between gap-3 cursor-pointer">
                           <div>
                             <div className="text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>

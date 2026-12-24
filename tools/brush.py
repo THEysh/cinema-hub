@@ -112,6 +112,10 @@ DEFAULTS = {
     #   按本机 qB 全机当日上传增量统计；达到后自动将 qB 全局上传限速压至 1 KB/s
     #   （保持全部种子正常做种不掉时魔），次日 00:00 或调高/清零上限后自动恢复原限速。
     "daily_upload_limit_gb": 0,
+    # ★ 馒头低分享率防封号保护线（默认 0.30，0 = 关闭）：
+    #   站内真实分享率低于该值时，禁止下载 M-Team 收费（非 Free）资源（含手动下载与订阅自动追更），
+    #   免费种与刷流引擎永久放行（用于涨上传/时魔救号）。
+    "min_share_ratio": 0.3,
     # ★ 代理出口保护：探测 tracker.m-team.cc/cdn-cgi/trace（纯 CF 边缘，0 消耗馒头额度）。
     #   若开着 v2rayN TUN 且未给馒头配直连分流，loc 会变成 JP/US 等代理地区 →
     #   自动暂停未下完刷流任务并拦截补种，防白刷不计上传/共享 IP 风控；恢复直连自动继续。
@@ -4741,6 +4745,8 @@ def set_config(patch):
                 v = max(1, min(2000, int(v)))
             if k == "bonus_min_age_days":
                 v = max(0, min(365, int(v)))
+            if k == "min_share_ratio":
+                v = round(max(0.0, min(5.0, float(v))), 2)
             if k == "default_disk":
                 # 只能是 auto 或真实存在的盘 id —— 写错了会让所有加种全部失败，
                 # 而失败原因藏在「配额不足」里，很难看出是配置写错了。

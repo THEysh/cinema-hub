@@ -3009,6 +3009,53 @@ def _sub_local_owned(tmdb_id=None, kind="movie", season=None, title="", aliases=
     return {"owned": len(eps) > 0, "episodes": sorted(eps)}
 
 
+def _check_mteam_ratio_guard(tid, is_free_hint=None):
+    """M-Team 低分享率防封号保护：
+    - 仅作用于 M-Team 收费（非 FREE / 非 2XFREE）资源；免费种与刷流永久放行；
+    - 新号（downloaded <= 0）、保护线 <= 0、或站方接口异常时不误杀；
+    - 触发拦截返回结构化 dict（含 code='ratio_guard_blocked'、ratio、min_ratio），放行返回 None。
+    """
+    try:
+        min_ratio = float((brush.config() or {}).get("min_share_ratio") or 0.0)
+    except (TypeError, ValueError):
+        min_ratio = 0.3
+    if min_ratio <= 0:
+        return None
+    try:
+        acc = mteam_account(max_age=120)
+    except Exception:      # noqa: BLE001
+        return None
+    if not isinstance(acc, dict) or acc.get("error"):
+        return None
+    try:
+        downloaded = int(acc.get("downloaded") or 0)
+        cur_ratio = float(acc.get("ratio") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if downloaded <= 0 or cur_ratio >= min_ratio:
+        return None
+    # 分享率低于保护线：免费种无条件放行（用于涨上传/时魔救号）
+    if is_free_hint is True:
+        return None
+    if tid:
+        try:
+            detail = mteam_torrent_detail(tid)
+            if isinstance(detail, dict) and brush._extract_free_info(detail).get("is_free"):
+                return None
+        except Exception:      # noqa: BLE001
+            pass
+    return {
+        "ok": False,
+        "code": "ratio_guard_blocked",
+        "ratio": round(cur_ratio, 3),
+        "min_ratio": round(min_ratio, 2),
+        "error": (
+            f"当前馒头分享率 {cur_ratio:.2f} 低于防封号保护线 {min_ratio:.2f}，"
+            "已禁止下载收费资源（免费种与刷流不受影响）"
+        ),
+    }
+
+
 def _sub_add_torrent(payload):
     """订阅共用加种入口：复用 /api/add 的落盘缓存、qB 上传与 pending_meta。"""
     url = (payload.get("url") or "").strip()
@@ -3034,6 +3081,9 @@ def _sub_add_torrent(payload):
     try:
         if url.startswith("mteam:"):
             tid = url[len("mteam:"):]
+            blocked = _check_mteam_ratio_guard(tid, is_free_hint=payload.get("free"))
+            if blocked:
+                return blocked
             try:
                 mt = mteam_torrent(tid)
                 ih = str(mt.get("info_hash") or "").lower()
@@ -14067,6 +14117,10 @@ class Handler(BaseHTTPRequestHandler):
                     ok = QB_CLIENT.add_file(raw_tor, fname, target, info_hash=tor_hash, disk_id=disk_id)
                 elif url.startswith("mteam:"):
                     tid = url[len("mteam:"):]
+                    blocked = _check_mteam_ratio_guard(tid, is_free_hint=payload.get("free"))
+                    if blocked:
+                        self._json(blocked, 200)
+                        return
                     try:
                         mt = mteam_torrent(tid)
                         _preview_clear_hash(mt["info_hash"])

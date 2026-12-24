@@ -912,6 +912,7 @@ export interface BrushStatusResp {
     keep_hours?: number
     dl_limit_mbps?: number
     daily_upload_limit_gb?: number
+    min_share_ratio?: number
     default_disk?: string
     min_score?: number
     proxy_guard?: boolean
@@ -1645,8 +1646,18 @@ export const api = {
     meta?: MetaItem
     torrent_b64?: string
     filename?: string
+    free?: boolean
   }) =>
-    apiPost<{ ok: boolean; message?: string; msg?: string; cat_key?: string; error?: string }>('/api/add', payload),
+    apiPost<{
+      ok: boolean
+      code?: string
+      ratio?: number
+      min_ratio?: number
+      message?: string
+      msg?: string
+      cat_key?: string
+      error?: string
+    }>('/api/add', payload),
   torrentFilesList: (url: string) =>
     apiPost<TorrentFilesResp>('/api/files', { mode: 'list', url }),
   torrentFilesPick: (payload: {

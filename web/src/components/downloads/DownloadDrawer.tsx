@@ -125,7 +125,18 @@ export function DownloadDrawer() {
       })
     },
     onSuccess: (res) => {
-      if (res.ok === false) return toast.error(res.error || '添加失败')
+      if (res.ok === false) {
+        if (res.code === 'ratio_guard_blocked') {
+          useAppStore.getState().setRatioGuardBlock({
+            ratio: Number(res.ratio ?? 0),
+            minRatio: Number(res.min_ratio ?? 0.3),
+            title: torFile?.name || magnet.trim(),
+            error: res.error,
+          })
+          return
+        }
+        return toast.error(res.error || '添加失败')
+      }
       toast.success(res.message || res.msg || '已推送到 qBittorrent')
       setMagnet('')
       setTorFile(null)

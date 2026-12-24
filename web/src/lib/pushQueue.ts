@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { api, splitCategoryPath, type MetaItem, type SearchRow } from '@/lib/api'
+import { useAppStore } from '@/store/app'
 
 export interface PushTask {
   row: SearchRow
@@ -140,10 +141,19 @@ async function _drainQueue() {
           name: next.task.row.title,
           meta: next.task.meta,
           disk: next.task.disk,
+          free: Boolean(next.task.row.free),
         })
         if (res.ok === false) {
           batchFail += 1
           const err = res.error || res.message || 'qBittorrent 拒绝任务'
+          if (res.code === 'ratio_guard_blocked') {
+            useAppStore.getState().setRatioGuardBlock({
+              ratio: Number(res.ratio ?? 0),
+              minRatio: Number(res.min_ratio ?? 0.3),
+              title: next.task.row.title,
+              error: err,
+            })
+          }
           usePushQueueStore.setState((s) => ({
             expanded: true,
             items: s.items.map((it) =>

@@ -664,6 +664,51 @@ class TestStabilityFixes(unittest.TestCase):
             server._LAN_IP_CACHE.clear()
             server._LAN_IP_CACHE.update(old_cache)
 
+    def test_mteam_ratio_guard_blocks_paid_allows_free_and_respects_threshold(self):
+        from unittest import mock
+        import brush
+        import server
+
+        self.assertEqual(brush.DEFAULTS["min_share_ratio"], 0.3)
+
+        old_cfg = dict(brush._cfg)
+        try:
+            brush._cfg["min_share_ratio"] = 0.3
+            low_acc = {"ratio": 0.24, "downloaded": 50 * 1024 ** 3, "uploaded": 12 * 1024 ** 3}
+            ok_acc = {"ratio": 0.85, "downloaded": 50 * 1024 ** 3, "uploaded": 42 * 1024 ** 3}
+            new_acc = {"ratio": 0.0, "downloaded": 0, "uploaded": 0}
+
+            # 1. ratio 0.24 < 0.30 + 收费种 → 必须拦截并返回 ratio_guard_blocked
+            with mock.patch.object(server, "mteam_account", return_value=low_acc), \
+                 mock.patch.object(server, "mteam_torrent_detail", return_value={"status": {"discount": "NORMAL"}}):
+                blk = server._check_mteam_ratio_guard("12345", is_free_hint=False)
+                self.assertIsNotNone(blk)
+                self.assertFalse(blk["ok"])
+                self.assertEqual(blk["code"], "ratio_guard_blocked")
+                self.assertAlmostEqual(blk["ratio"], 0.24, places=2)
+                self.assertAlmostEqual(blk["min_ratio"], 0.30, places=2)
+
+            # 2. ratio 0.24 < 0.30 + 免费种（hint=True 或站方 detail 为 FREE）→ 永远放行
+            with mock.patch.object(server, "mteam_account", return_value=low_acc):
+                self.assertIsNone(server._check_mteam_ratio_guard("12345", is_free_hint=True))
+            with mock.patch.object(server, "mteam_account", return_value=low_acc), \
+                 mock.patch.object(server, "mteam_torrent_detail", return_value={"status": {"discount": "FREE"}}):
+                self.assertIsNone(server._check_mteam_ratio_guard("12345", is_free_hint=False))
+
+            # 3. 健康账号（ratio >= 0.30）或新号（downloaded == 0）→ 放行
+            with mock.patch.object(server, "mteam_account", return_value=ok_acc):
+                self.assertIsNone(server._check_mteam_ratio_guard("12345", is_free_hint=False))
+            with mock.patch.object(server, "mteam_account", return_value=new_acc):
+                self.assertIsNone(server._check_mteam_ratio_guard("12345", is_free_hint=False))
+
+            # 4. 保护线设为 0（关闭）→ 放行
+            brush._cfg["min_share_ratio"] = 0.0
+            with mock.patch.object(server, "mteam_account", return_value=low_acc):
+                self.assertIsNone(server._check_mteam_ratio_guard("12345", is_free_hint=False))
+        finally:
+            brush._cfg.clear()
+            brush._cfg.update(old_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
 import { DownloadDrawer } from '@/components/downloads/DownloadDrawer'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
+import { RatioGuardModal } from '@/components/shared/RatioGuardModal'
 import { Badge } from '@/components/ui/badge'
 
 const NAV_ITEMS = [
@@ -500,6 +501,8 @@ export function AppShell() {
 
       {/* Global Download Queue Drawer */}
       <DownloadDrawer />
+      {/* Global M-Team Low Share Ratio Protection Modal */}
+      <RatioGuardModal />
       {/* First-run Setup Wizard Modal */}
       <SetupWizardModal
         open={wizardOpen}
