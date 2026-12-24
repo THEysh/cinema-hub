@@ -39,6 +39,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { QbImportModal } from '@/components/admin/QbImportModal'
 
 const STATUS_TABS = [
   ['issues', '需处理'],
@@ -212,6 +213,7 @@ function ResourceFilesDrawer({
 
 export function ResourcesSection() {
   const qc = useQueryClient()
+  const [importOpen, setImportOpen] = useState(false)
   const status = useAdminTasksStore((s) => s.resourcesStatus)
   const setStatus = useAdminTasksStore((s) => s.setResourcesStatus)
   const site = useAdminTasksStore((s) => s.resourcesSite)
@@ -479,6 +481,10 @@ export function ResourcesSection() {
             一键换链去重 ({copiesCnt})
           </Button>
         )}
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setImportOpen(true)}>
+          <ArchiveRestore className="h-3.5 w-3.5" />
+          导入 qB 存量
+        </Button>
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => runAsync('同步 qB 种子', () => api.resourceSync('qb', true))}>
           同步 qB
         </Button>
@@ -1270,6 +1276,14 @@ export function ResourcesSection() {
           </button>
         </div>
       </ConfirmDialog>
+      <QbImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={() => {
+          qc.invalidateQueries({ queryKey: ['resources'] })
+          qc.invalidateQueries({ queryKey: ['library'] })
+        }}
+      />
     </div>
   )
 }

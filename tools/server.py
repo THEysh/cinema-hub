@@ -63,6 +63,7 @@ import brush
 import disk_manager
 import doctor
 import jav_meta
+import qb_importer
 import mteam_cards
 import mteam_login
 import organizer
@@ -11209,6 +11210,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"v": 0, "size": 0})
             return
 
+        if path == "/api/qb/import/preview":
+            try:
+                self._json(qb_importer.preview(
+                    QB_CLIENT,
+                    qb_url=QB_URL,
+                    host_disk_roots=HOST_DISK_ROOTS,
+                    to_host_path_fn=to_host_path,
+                ))
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
+        if path == "/api/qb/import/status":
+            self._json(qb_importer.status())
+            return
+
         if path == "/api/qb/prefs":
             try:
                 raw_p = QB_CLIENT.call("/api/v2/app/preferences")
@@ -13757,6 +13774,31 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/qb/fix_iface":
             try:
                 self._json(brush.fix_qb_iface())
+            except Exception as exc:      # noqa: BLE001
+                self._err(exc)
+            return
+
+        if parsed.path == "/api/qb/import/run":
+            try:
+                items = payload.get("items") if isinstance(payload.get("items"), list) else []
+                allow_relocate = bool(payload.get("allow_relocate", True))
+
+                def _on_import_done():
+                    _sub_status_cache_clear()
+                    try:
+                        organizer.backfill_hashes()
+                    except Exception:      # noqa: BLE001
+                        pass
+
+                self._json(qb_importer.start_import(
+                    QB_CLIENT,
+                    items,
+                    allow_relocate=allow_relocate,
+                    qb_url=QB_URL,
+                    host_disk_roots=HOST_DISK_ROOTS,
+                    to_host_path_fn=to_host_path,
+                    on_done_fn=_on_import_done,
+                ))
             except Exception as exc:      # noqa: BLE001
                 self._err(exc)
             return

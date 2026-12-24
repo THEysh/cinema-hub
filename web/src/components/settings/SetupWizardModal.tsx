@@ -27,6 +27,7 @@ import { Badge } from '@/components/ui/badge'
 import { DirPickerModal } from '@/components/settings/DirPickerModal'
 import { DiskRootsPanel } from '@/components/settings/DiskRootsPanel'
 import { MteamGuideModal } from '@/components/shared/MteamGuideModal'
+import { QbImportModal } from '@/components/admin/QbImportModal'
 
 interface SetupWizardModalProps {
   open: boolean
@@ -48,6 +49,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
   const qc = useQueryClient()
   const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, enabled: open, staleTime: 60_000 })
   const [step, setStep] = useState(0)
+  const [qbImportOpen, setQbImportOpen] = useState(false)
   const [mode, setMode] = useState<'fullstack' | 'existing'>('fullstack')
   const [form, setForm] = useState<Record<string, string>>({})
   const [touched, setTouched] = useState<Record<string, boolean>>({})
@@ -567,6 +569,17 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   </Button>
                 </div>
               )}
+              {testRes.qb?.ok && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/25 bg-sky-500/[0.08] px-3 py-2 text-xs text-sky-100">
+                  <span>
+                    之前用 qB 已经下载过很多老电影/剧集？可一键扫描并以同盘硬链接无损导入片库（0 断种、0 双倍空间）。
+                  </span>
+                  <Button size="xs" variant="secondary" onClick={() => setQbImportOpen(true)}>
+                    <Download className="h-3 w-3" />
+                    导入 qB 存量
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -890,6 +903,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
           }
         }}
       />
+      <QbImportModal open={qbImportOpen} onClose={() => setQbImportOpen(false)} />
     </>
   )
 }
