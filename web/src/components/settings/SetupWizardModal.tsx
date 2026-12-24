@@ -576,7 +576,7 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                   </span>
                   <Button size="xs" variant="secondary" onClick={() => setQbImportOpen(true)}>
                     <Download className="h-3 w-3" />
-                    导入 qB 存量
+                    从 qB 导入不存在于影视库的资源
                   </Button>
                 </div>
               )}

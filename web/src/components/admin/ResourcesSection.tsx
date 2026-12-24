@@ -481,10 +481,6 @@ export function ResourcesSection() {
             一键换链去重 ({copiesCnt})
           </Button>
         )}
-        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setImportOpen(true)}>
-          <ArchiveRestore className="h-3.5 w-3.5" />
-          导入 qB 存量
-        </Button>
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => runAsync('同步 qB 种子', () => api.resourceSync('qb', true))}>
           同步 qB
         </Button>
@@ -494,7 +490,7 @@ export function ResourcesSection() {
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => runAsync('检查 PT 做种', () => api.resourceSync('pt', true))}>
           检查 PT
         </Button>
-        <Button size="sm" variant="ghost" disabled={bankMut.isPending} onClick={() => bankMut.mutate()}>
+        <Button size="sm" variant="secondary" disabled={bankMut.isPending} onClick={() => bankMut.mutate()}>
           同步种子仓库
         </Button>
         <Button
@@ -533,6 +529,14 @@ export function ResourcesSection() {
             清理幽灵 ({ghostTotal})
           </Button>
         )}
+      </div>
+
+      {/* Standalone Row: Import qB torrents not yet in library */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setImportOpen(true)}>
+          <ArchiveRestore className="h-3.5 w-3.5 text-sky-400" />
+          从 qB 导入不存在于影视库的资源
+        </Button>
       </div>
 
       {/* Status Pills */}

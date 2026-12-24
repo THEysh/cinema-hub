@@ -15,6 +15,7 @@ import {
   Sparkles,
   Star,
   X,
+  Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -27,6 +28,7 @@ import {
   type TmdbItem,
 } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
+import { buildTvFullCoverCombo } from '@/lib/smartPick'
 import { useOwnedStatus } from '@/lib/ownedStatus'
 import {
   computeSelectionCoverage,
@@ -127,9 +129,13 @@ export function SearchPage() {
   const [fCat, setFCat] = useState('all')
   const [fSrc, setFSrc] = useState('')
   const [fEp, setFEp] = useState<number | null>(null)
+  const [resFilter, setResFilter] = useState<'any' | '4K' | '1080P'>('any')
+  const [specHdr, setSpecHdr] = useState(false)
+  const [specDv, setSpecDv] = useState(false)
+  const [specRemux, setSpecRemux] = useState(false)
+  const [specFps60, setSpecFps60] = useState(false)
   const [onlyFree, setOnlyFree] = useState(false)
   const [onlySub, setOnlySub] = useState(false)
-  const [only4k, setOnly4k] = useState(false)
   const [onlyUnowned, setOnlyUnowned] = useState(false)
   const { matchTorrent, matchGroup } = useOwnedStatus()
   const [refine, setRefine] = useState('')
@@ -357,14 +363,30 @@ export function SearchPage() {
     return map
   }, [rows, wantRng])
 
+  const matchesSpecFilters = useCallback(
+    (r: SearchRow) => {
+      if (onlyFree && !r.free) return false
+      if (onlySub && !r.sub_zh && !r.sub_label) return false
+      if (resFilter !== 'any' || specHdr || specDv || specRemux || specFps60) {
+        const pt = parseTorrentTags(r.title)
+        if (resFilter === '4K' && pt.res !== '4K') return false
+        if (resFilter === '1080P' && pt.res !== '1080p') return false
+        if (specHdr && !pt.hdr) return false
+        if (specDv && pt.hdr !== 'DV') return false
+        if (specRemux && pt.source !== 'REMUX') return false
+        if (specFps60 && !/\b(60fps|60p|50fps|hfr)\b/i.test(r.title || '')) return false
+      }
+      return true
+    },
+    [onlyFree, onlySub, resFilter, specHdr, specDv, specRemux, specFps60],
+  )
+
   const visibleRows = useMemo(() => {
     const rq = refine.trim().toLowerCase()
     const list = rows.filter((r) => {
       if (fCat !== 'all' && (r.cat_key || 'other') !== fCat) return false
       if (fSrc && r.source !== fSrc) return false
-      if (onlyFree && !r.free) return false
-      if (onlySub && !r.sub_zh && !r.sub_label) return false
-      if (only4k && parseTorrentTags(r.title).res !== '4K') return false
+      if (!matchesSpecFilters(r)) return false
       if (fEp != null) {
         const a = r.hit_lo ?? r.ep_start
         const b = r.hit_hi ?? r.ep_end ?? a
@@ -388,7 +410,7 @@ export function SearchPage() {
       }
       return (b.score || 0) - (a.score || 0) || (b.seeders || 0) - (a.seeders || 0)
     })
-  }, [rows, fCat, fSrc, fEp, onlyFree, onlySub, only4k, refine, sortBy])
+  }, [rows, fCat, fSrc, fEp, matchesSpecFilters, refine, sortBy])
 
   // Original-style hybrid grouping: >=2 same show+season collapse into a ShowGroup;
   // movies & singletons stay flat in natural relevance order!
@@ -458,7 +480,7 @@ export function SearchPage() {
   // Reset progressive render window when filters or sort change
   useEffect(() => {
     setRenderLimit(20)
-  }, [fCat, fSrc, fEp, onlyFree, onlySub, only4k, onlyUnowned, refine, sortBy])
+  }, [fCat, fSrc, fEp, resFilter, specHdr, specDv, specRemux, specFps60, onlyFree, onlySub, onlyUnowned, refine, sortBy])
 
   const displayedUnits = useMemo(
     () => renderUnits.slice(0, renderLimit),
@@ -570,17 +592,50 @@ export function SearchPage() {
   )
   const hasIntent = searchIntent.wantSeason != null || searchIntent.wantRng != null
 
+  // 指定集数时，按当前已筛选的规格标签自动计算「去重凑齐组合」（复用发现页算法）
+  const intentCombo = useMemo(() => {
+    if (!wantRng || !visibleRows.length) return null
+    const extras: string[] = []
+    if (specHdr) extras.push('HDR')
+    if (specDv) extras.push('DV')
+    if (specRemux) extras.push('REMUX')
+    if (specFps60) extras.push('60fps')
+    if (onlyFree) extras.push('free')
+    if (onlySub) extras.push('sub')
+    return buildTvFullCoverCombo(
+      visibleRows,
+      {
+        title: activeQ,
+        kind: 'tv',
+        season: searchIntent.wantSeason ?? null,
+        epRng: wantRng,
+      },
+      {
+        res: resFilter,
+        extras,
+        customTags: [],
+        autoPushExact: false,
+        sources: [],
+      },
+    )
+  }, [wantRng, visibleRows, activeQ, searchIntent.wantSeason, resFilter, specHdr, specDv, specRemux, specFps60, onlyFree, onlySub])
+
   const defaultTagsForGroup = useCallback(
     (g: ShowGroup): string[] => {
       const base = new Set<string>(searchIntent.wantTags || [])
-      if (only4k) base.add('4K')
+      if (resFilter === '4K') base.add('4K')
+      if (resFilter === '1080P') base.add('1080P')
+      if (specHdr) base.add('HDR')
+      if (specDv) base.add('DV')
+      if (specRemux) base.add('REMUX')
+      if (specFps60) base.add('60fps')
       if (onlyFree) base.add('free')
       if (onlySub) base.add('sub')
       // Only auto-activate tags that actually exist in this group
       const avail = new Set(extractGroupFacets(g.rows).map((f) => f.id))
       return Array.from(base).filter((t) => avail.has(t))
     },
-    [searchIntent.wantTags, only4k, onlyFree, onlySub],
+    [searchIntent.wantTags, resFilter, specHdr, specDv, specRemux, specFps60, onlyFree, onlySub],
   )
 
   const applyGroupIntentPick = useCallback(
@@ -1260,6 +1315,59 @@ export function SearchPage() {
                 })}
               </div>
             )}
+
+            {wantRng && intentCombo && intentCombo.rows.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-400/30 bg-[#0B1222]/85 px-3.5 py-2.5">
+                <div className="min-w-0 space-y-0.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-blue-100">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                    <span>
+                      一键凑齐第 {wantRng[0] === wantRng[1] ? wantRng[0] : `${wantRng[0]}–${wantRng[1]}`} 集（去重组合：
+                      <b className="tnum text-white">{intentCombo.rows.length}</b> 条 · 覆盖{' '}
+                      <b className="tnum text-emerald-300">{intentCombo.coveredEps}</b> 集）
+                    </span>
+                    {intentCombo.totalBytes > 0 && (
+                      <span className="tnum text-[11px] text-slate-400">· {fmtBytes(intentCombo.totalBytes)}</span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    覆盖 {intentCombo.rangeText}（
+                    {intentCombo.packCount > 0 ? `${intentCombo.packCount} 个合集包` : ''}
+                    {intentCombo.packCount > 0 && intentCombo.singleCount > 0 ? ' + ' : ''}
+                    {intentCombo.singleCount > 0 ? `${intentCombo.singleCount} 个单集` : ''}
+                    ，已按当前规格标签精选做种最多并自动剔除重复集）
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {intentCombo.rows.length === 1 && intentCombo.packCount === 1 && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        const r = intentCombo.rows[0]
+                        setParseTarget({
+                          url: r.url,
+                          title: r.title,
+                          cat_key: r.cat_key,
+                          cat_path: r.cat_path,
+                          meta: metaMap[r.title],
+                        })
+                      }}
+                    >
+                      <ListChecks className="h-3.5 w-3.5" />
+                      解析仅下 {wantRng[0] === wantRng[1] ? `E${wantRng[0]}` : `${wantRng[0]}–${wantRng[1]}集`}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    onClick={() => setSaveRows(intentCombo.rows)}
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    一键下载目标集 ({intentCombo.rows.length}条)
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1285,6 +1393,59 @@ export function SearchPage() {
 
           <div className="h-4 w-px bg-white/10 hidden sm:block" />
 
+          {/* 分辨率单选（对齐发现页偏好规格） */}
+          <div className="flex flex-wrap items-center gap-1">
+            {(
+              [
+                ['any', '不限'],
+                ['4K', '4K'],
+                ['1080P', '1080P'],
+              ] as const
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setResFilter(val)}
+                className={cn(
+                  'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                  resFilter === val
+                    ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
+                    : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                )}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="h-4 w-px bg-white/10 hidden sm:block" />
+
+          {/* 画质/规格多选 */}
+          {(
+            [
+              ['HDR', specHdr, () => setSpecHdr((v) => !v)],
+              ['DV', specDv, () => setSpecDv((v) => !v)],
+              ['REMUX', specRemux, () => setSpecRemux((v) => !v)],
+              ['60fps', specFps60, () => setSpecFps60((v) => !v)],
+            ] as const
+          ).map(([lbl, on, toggle]) => (
+            <button
+              key={lbl}
+              type="button"
+              onClick={toggle}
+              className={cn(
+                'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                on
+                  ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+              )}
+            >
+              {lbl}
+            </button>
+          ))}
+
+          <div className="h-4 w-px bg-white/10 hidden sm:block" />
+
           <button
             type="button"
             onClick={() => setOnlyFree((v) => !v)}
@@ -1295,7 +1456,7 @@ export function SearchPage() {
                 : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
             )}
           >
-            仅免费
+            {onlyFree ? '✓ 免费' : '免费'}
           </button>
           <button
             type="button"
@@ -1307,19 +1468,7 @@ export function SearchPage() {
                 : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
             )}
           >
-            仅中字
-          </button>
-          <button
-            type="button"
-            onClick={() => setOnly4k((v) => !v)}
-            className={cn(
-              'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-              only4k
-                ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
-                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-            )}
-          >
-            仅 4K
+            {onlySub ? '✓ 中字' : '中字'}
           </button>
           <button
             type="button"

@@ -204,7 +204,7 @@ export function QbImportModal({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Download className="h-4 w-4 text-sky-400" />
-              <h2 className="text-base font-semibold text-white">从 qBittorrent 导入存量资源</h2>
+              <h2 className="text-base font-semibold text-white">从 qB 导入不存在于影视库的资源</h2>
               <Badge variant="muted">0 断种 · 0 双倍空间</Badge>
             </div>
             <p className="mt-1 text-xs text-slate-400">
