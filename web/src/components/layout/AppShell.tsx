@@ -12,6 +12,7 @@ import {
   Film,
   Flame,
   HardDrive,
+  Lock,
   PlayCircle,
   Search,
   Sparkles,
@@ -26,6 +27,7 @@ import { useAppStore } from '@/store/app'
 import { DownloadDrawer } from '@/components/downloads/DownloadDrawer'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { RatioGuardModal } from '@/components/shared/RatioGuardModal'
+import { useTier } from '@/components/shared/TierProvider'
 import { Badge } from '@/components/ui/badge'
 
 const NAV_ITEMS = [
@@ -171,6 +173,41 @@ export function AppShell() {
   const dlSpeed = brushStQ.data?.qb?.dl_speed || 0
   const activeCount = jobs.filter((j) => !(typeof j.done === 'boolean' ? j.done : (j.progress || 0) >= 99.99)).length
   const scope = pingQ.data?.scope
+  const { pinEnabled, adultAllowed, unlockLeft, openUnlockModal, lockNow } = useTier()
+  const brandTapRef = useRef<{ count: number; lastTs: number; reloadTimer: number | null }>({
+    count: 0,
+    lastTs: 0,
+    reloadTimer: null,
+  })
+  const handleBrandClick = () => {
+    const now = Date.now()
+    const st = brandTapRef.current
+    if (st.reloadTimer !== null) {
+      window.clearTimeout(st.reloadTimer)
+      st.reloadTimer = null
+    }
+    if (now - st.lastTs > 2000) {
+      st.count = 0
+    }
+    st.count += 1
+    st.lastTs = now
+    if (st.count >= 5) {
+      st.count = 0
+      if (pinEnabled && adultAllowed) {
+        void lockNow()
+      } else {
+        openUnlockModal()
+      }
+      return
+    }
+    st.reloadTimer = window.setTimeout(() => {
+      st.reloadTimer = null
+      if (st.count === 1) {
+        window.location.reload()
+      }
+      st.count = 0
+    }, 380)
+  }
   const lanUrl = (pingQ.data?.lan_url || '').trim()
   const lanDisplay = lanUrl.replace(/^https?:\/\//i, '')
   const portalUrls = resolvePortalUrls(portalQ.data)
@@ -204,10 +241,10 @@ export function AppShell() {
     <div className="cinema-canvas min-h-screen text-slate-100 flex flex-col md:flex-row">
       {/* Desktop Cinema Sidebar */}
       <aside className="hidden md:flex md:w-[228px] md:shrink-0 md:flex-col border-r border-white/[0.06] bg-[#0B0E15]/90 backdrop-blur-xl sticky top-0 h-screen">
-        {/* Brand (click to refresh page) */}
+        {/* Brand (click to refresh page; 5 rapid taps open 6-digit PIN unlock) */}
         <button
           type="button"
-          onClick={() => window.location.reload()}
+          onClick={handleBrandClick}
           title="点击刷新当前页面"
           className="group flex w-full items-center gap-3 px-5 py-5 text-left transition-opacity hover:opacity-90 cursor-pointer"
         >
@@ -310,10 +347,10 @@ export function AppShell() {
           className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-white/[0.06] bg-[#090B10]/80 px-4 py-3 backdrop-blur-xl md:px-7"
           style={{ paddingTop: 'calc(12px + var(--safe-top))' }}
         >
-          {/* Mobile Brand (click to refresh page) */}
+          {/* Mobile Brand (click to refresh page; 5 rapid taps open 6-digit PIN unlock) */}
           <button
             type="button"
-            onClick={() => window.location.reload()}
+            onClick={handleBrandClick}
             title="点击刷新当前页面"
             className="group flex items-center gap-2 md:hidden cursor-pointer"
           >
@@ -336,8 +373,24 @@ export function AppShell() {
             </kbd>
           </button>
 
-          {/* Right controls: Mobile quick links + Scope + Global Download Drawer Pill */}
+          {/* Right controls: Mobile quick links + L2 Quick Lock + Scope + Global Download Drawer Pill */}
           <div className="ml-auto flex items-center gap-2">
+            {pinEnabled && adultAllowed && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await lockNow()
+                  if (location.pathname === '/library' && location.search.includes('sec=adult')) {
+                    navigate('/library', { replace: true })
+                  }
+                }}
+                title={`L2 完整模式已解锁${unlockLeft > 0 ? `（剩约 ${Math.max(1, Math.ceil(unlockLeft / 60))} 分钟）` : ''}，点击立即落锁回 L1 纯净模式`}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 cursor-pointer"
+              >
+                <Lock className="h-3.5 w-3.5 text-amber-300" />
+                <span className="hidden sm:inline">落锁</span>
+              </button>
+            )}
             <a
               href={apiUrl('/stream/')}
               target="_blank"

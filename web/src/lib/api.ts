@@ -9,6 +9,7 @@ import { brushApi } from './api/brush'
 import { mteamCardsApi } from './api/cards'
 import { notifyApi } from './api/notify'
 import { qbImportApi } from './api/qbImport'
+import { tierApi } from './api/tier'
 
 export {
   getApiBase,
@@ -54,6 +55,8 @@ export type {
   NotifyStatusResp,
   NotifyTestResp,
 } from './api/notify'
+
+export type { TierStatusResp } from './api/tier'
 
 export type {
   QbImportItem,
@@ -824,6 +827,7 @@ export const api = {
   ...qbImportApi,
   ...mteamCardsApi,
   ...notifyApi,
+  ...tierApi,
   sources: () => apiFetch<SourcesResp>('/api/sources'),
   categories: () => apiFetch<CategoriesResp>('/api/categories'),
   library: () => apiFetch<LibraryResp>('/api/library'),

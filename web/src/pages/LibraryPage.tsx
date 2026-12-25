@@ -13,6 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { LibraryDetailModal } from '@/components/library/LibraryDetailModal'
 import { AdultFolderBrowser } from '@/components/library/AdultFolderBrowser'
 import { AdultMovieWall } from '@/components/library/AdultMovieWall'
+import { useTier } from '@/components/shared/TierProvider'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 
@@ -29,9 +30,11 @@ export function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const qc = useQueryClient()
 
+  const { adultAllowed } = useTier()
   // Completely isolated spaces: TMDB Media Library vs Adult Zone (Poster Wall + Directory Browser)
   // Synced with URL searchParams so iOS left-edge swipe back & browser back step cleanly through levels!
-  const section: 'media' | 'adult' = searchParams.get('sec') === 'adult' ? 'adult' : 'media'
+  const rawSection: 'media' | 'adult' = searchParams.get('sec') === 'adult' ? 'adult' : 'media'
+  const section: 'media' | 'adult' = adultAllowed ? rawSection : 'media'
   const adultView: 'wall' | 'fs' = searchParams.get('view') === 'fs' ? 'fs' : 'wall'
   const adultActress = searchParams.get('actress') || ''
   const adultRel = searchParams.get('rel') || ''
@@ -302,19 +305,21 @@ export function LibraryPage() {
               <Film className="h-3.5 w-3.5" />
               影视图书 ({mediaGroups.length})
             </button>
-            <button
-              type="button"
-              onClick={() => setSection('adult')}
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer',
-                section === 'adult'
-                  ? 'bg-rose-600 text-white shadow'
-                  : 'text-slate-400 hover:text-rose-200',
-              )}
-            >
-              <Lock className="h-3.5 w-3.5" />
-              成人区
-            </button>
+            {adultAllowed && (
+              <button
+                type="button"
+                onClick={() => setSection('adult')}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+                  section === 'adult'
+                    ? 'bg-rose-600 text-white shadow'
+                    : 'text-slate-400 hover:text-rose-200',
+                )}
+              >
+                <Lock className="h-3.5 w-3.5" />
+                成人区
+              </button>
+            )}
           </div>
 
           <Button

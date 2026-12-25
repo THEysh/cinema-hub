@@ -28,12 +28,12 @@ jobs:
       - name: Static check (undefined names & unused symbols on modular files)
         run: |
           ruff check --select F821,F822,F823 tools/
-          ruff check --select F401,F821,F822,F823,F841 tools/atomic_io.py tools/qb_client.py tools/mteam_api.py tools/tmdb_client.py tools/notifier.py tools/routes/*.py tools/qb_importer.py tools/mteam_cards.py
+          ruff check --select F401,F821,F822,F823,F841 tools/atomic_io.py tools/qb_client.py tools/mteam_api.py tools/tmdb_client.py tools/notifier.py tools/tier_guard.py tools/routes/*.py tools/qb_importer.py tools/mteam_cards.py
 
       - name: Syntax check & Unit tests
         run: |
-          python -m py_compile tools/atomic_io.py tools/qb_client.py tools/mteam_api.py tools/tmdb_client.py tools/notifier.py tools/routes/*.py tools/server.py tools/streamer.py tools/organizer.py tools/brush.py tools/subscribe.py tools/file_vault.py tools/seedguard.py tools/disk_manager.py tools/resource_ledger.py tools/resource_sync.py tools/settings_store.py tools/updater.py tools/qb_importer.py tools/mteam_cards.py tools/mteam_login.py tools/pt_sites/*.py tools/streamerlib/*.py
-          python -m unittest tools/tests/test_http_smoke.py tools/tests/test_notifier.py tools/tests/test_subscribe.py tools/tests/test_brush_engine.py tools/tests/test_brush_free_guard.py tools/tests/test_mteam_cards.py tools/tests/test_jav_meta.py tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py tools/tests/test_stream_split.py tools/tests/test_settings_store.py tools/tests/test_pt_sites.py tools/tests/test_updater.py tools/tests/test_qb_importer.py tools/tests/test_stability_fixes.py
+          python -m py_compile tools/atomic_io.py tools/qb_client.py tools/mteam_api.py tools/tmdb_client.py tools/notifier.py tools/tier_guard.py tools/routes/*.py tools/server.py tools/streamer.py tools/organizer.py tools/brush.py tools/subscribe.py tools/file_vault.py tools/seedguard.py tools/disk_manager.py tools/resource_ledger.py tools/resource_sync.py tools/settings_store.py tools/updater.py tools/qb_importer.py tools/mteam_cards.py tools/mteam_login.py tools/pt_sites/*.py tools/streamerlib/*.py
+          python -m unittest tools/tests/test_http_smoke.py tools/tests/test_notifier.py tools/tests/test_tier_guard.py tools/tests/test_subscribe.py tools/tests/test_brush_engine.py tools/tests/test_brush_free_guard.py tools/tests/test_mteam_cards.py tools/tests/test_jav_meta.py tools/tests/test_file_vault.py tools/tests/test_resource_sync.py tools/tests/test_disk_manager.py tools/tests/test_stream_split.py tools/tests/test_settings_store.py tools/tests/test_pt_sites.py tools/tests/test_updater.py tools/tests/test_qb_importer.py tools/tests/test_stability_fixes.py
           python tools/tests/test_hls.py
           python tools/tests/test_stream_playopts.py
 

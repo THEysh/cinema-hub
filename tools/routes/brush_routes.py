@@ -1,6 +1,14 @@
 # -*- coding: utf-8 -*-
 """刷流中心（/api/brush/*）HTTP GET & POST 路由处理器。"""
 
+import tier_guard
+
+
+def _is_adult_brush_row(row) -> bool:
+    if not isinstance(row, dict):
+        return False
+    return str(row.get("mode") or "").lower() == "adult" or str(row.get("cat") or row.get("keep_cat") or "").lower() == "adult"
+
 
 def handle_get(handler, path, qs, srv) -> bool:
     """处理 /api/brush/* 的 GET 请求；命中返回 True，否则 False。"""
@@ -30,6 +38,12 @@ def handle_get(handler, path, qs, srv) -> bool:
                 st["mteam_login"] = srv.mteam_login.status()
             except Exception:  # noqa: BLE001
                 pass
+            if not tier_guard.adult_allowed_for_handler(handler):
+                st = dict(st)
+                if isinstance(st.get("items"), list):
+                    st["items"] = [r for r in st["items"] if not _is_adult_brush_row(r)]
+                if isinstance(st.get("keeps"), list):
+                    st["keeps"] = [r for r in st["keeps"] if not _is_adult_brush_row(r)]
             handler._json(st)
         except Exception as exc:  # noqa: BLE001
             handler._err(exc)
@@ -40,6 +54,8 @@ def handle_get(handler, path, qs, srv) -> bool:
             _force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
             _all = (qs.get("all") or [""])[0] in ("1", "true", "yes")
             rows = srv.brush.candidates(force=_force, include_all=_all)
+            if not tier_guard.adult_allowed_for_handler(handler):
+                rows = [r for r in rows if not _is_adult_brush_row(r)]
             left, level = srv.mteam_throttle_state()
             if left > 0 and not rows:
                 handler._json(
@@ -83,6 +99,9 @@ def handle_post(handler, path, payload, srv) -> bool:
     """处理 /api/brush/* 的 POST 请求；命中返回 True，否则 False。"""
     if path == "/api/brush/candidates/more":
         mode = (payload.get("mode") or "normal").strip()
+        if mode == "adult" and not tier_guard.adult_allowed_for_handler(handler):
+            handler._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+            return True
         res = srv.brush.candidates_more(mode)
         handler._json(res, 200 if res.get("ok") else 400)
         return True

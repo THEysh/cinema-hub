@@ -9401,6 +9401,17 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if path.startswith("/api/tier/"):
+            from routes import tier_routes
+            if tier_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
+
+        if path.startswith("/api/adult/"):
+            import tier_guard
+            if not tier_guard.adult_allowed_for_handler(self):
+                self._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+                return
+
         # 边下边播：登录态在这一行之前已经校验过（streamer 自己没有任何鉴权），
         # 这是并进 finder 最大的收益，不能挪到 _guard 前面去。
         if is_stream_path(path):
@@ -9516,6 +9527,8 @@ class Handler(BaseHTTPRequestHandler):
                 ip_jf = "http://%s:%d" % (host_fmt, HOST_PORT_JELLYFIN)
             pub_jf = custom_jf or public_from_host(raw_host, proto) or ip_jf
             pub_qb = custom_qb or public_from_host(raw_host, proto, LINK_SWAP_QB)
+            import tier_guard
+            _tstate = tier_guard.tier_state_for_handler(self)
             self._json({"jellyfin": HOST_PORT_JELLYFIN,
                         "qbittorrent": HOST_PORT_QB,
                         "streamer": HOST_PORT_STREAMER,
@@ -9524,7 +9537,12 @@ class Handler(BaseHTTPRequestHandler):
                         "scope_src": client_scope_detail(self)[1],
                         "stream_same": STREAM_VIA_FINDER,
                         "scope": scope, "ip": client_ip(self),
-                        "auth": _auth_mode()})
+                        "auth": _auth_mode(),
+                        "tier": _tstate["tier"],
+                        "pin_enabled": _tstate["pin_enabled"],
+                        "adult_allowed": _tstate["adult_allowed"],
+                        "adult_unlock_left": _tstate["unlock_left"],
+                        "unlock_minutes": _tstate["unlock_minutes"]})
             return
 
         if path == "/api/uiver":
@@ -9537,12 +9555,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/qb/import/preview":
             try:
-                self._json(qb_importer.preview(
+                import tier_guard
+                rep = qb_importer.preview(
                     QB_CLIENT,
                     qb_url=QB_URL,
                     host_disk_roots=HOST_DISK_ROOTS,
                     to_host_path_fn=to_host_path,
-                ))
+                )
+                if isinstance(rep, dict) and not tier_guard.adult_allowed_for_handler(self):
+                    if isinstance(rep.get("items"), list):
+                        rep = dict(rep)
+                        rep["items"] = [it for it in rep["items"] if str(it.get("suggested_cat") or "") != "adult"]
+                self._json(rep)
             except Exception as exc:      # noqa: BLE001
                 self._err(exc)
             return
@@ -9632,14 +9656,29 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sources":
+            import tier_guard
             items = PT_REGISTRY.list_sources()
+            if not tier_guard.adult_allowed_for_handler(self):
+                items = [
+                    i for i in items
+                    if not i.get("adult") and "adult" not in str(i.get("id") or "").lower()
+                ]
             self._json({"sources": [i["name"] for i in items], "items": items,
                         "mteam": bool(MTEAM_API_KEY),
                         "guard": {"proxy_ok": None, "detail": "", "paused": []}})
             return
 
         if path == "/api/subs":
-            self._json(subscribe.list_subs())
+            import tier_guard
+            subs_out = subscribe.list_subs()
+            if isinstance(subs_out, dict) and not tier_guard.adult_allowed_for_handler(self):
+                if isinstance(subs_out.get("items"), list):
+                    subs_out = dict(subs_out)
+                    subs_out["items"] = [
+                        s for s in subs_out["items"]
+                        if not s.get("adult") and str(s.get("cat") or s.get("kind") or "").lower() != "adult"
+                    ]
+            self._json(subs_out)
             return
 
         if path == "/api/subs/status":
@@ -10480,6 +10519,12 @@ class Handler(BaseHTTPRequestHandler):
                         return
                 finally:
                     pool.shutdown(wait=False)
+                import tier_guard
+                if not tier_guard.adult_allowed_for_handler(self):
+                    results = [
+                        r for r in results
+                        if not r.get("adult") and str(r.get("cat_key") or "").lower() != "adult"
+                    ]
                 self._json({"query": q, "count": len(results),
                             "results": results, "errors": errors,
                             "resolved": resolved,
@@ -10498,6 +10543,11 @@ class Handler(BaseHTTPRequestHandler):
             only = None
             if raw_src and raw_src != "all":
                 only = [x for x in raw_src.split(",") if x.strip()]
+            import tier_guard
+            if not tier_guard.adult_allowed_for_handler(self) and only:
+                only = [x for x in only if "adult" not in x.lower()]
+                if not only:
+                    only = None
             tmdb_id = (qs.get("tmdb_id") or qs.get("tmdb") or [""])[0].strip() or None
             kind = (qs.get("kind") or [""])[0].strip() or None
             self._stream_search(q, only, tmdb_id=tmdb_id, kind=kind)
@@ -10513,10 +10563,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/jobs":
             try:
+                import tier_guard
+                jobs = jobs_payload()
+                if not tier_guard.adult_allowed_for_handler(self):
+                    jobs = [
+                        j for j in jobs
+                        if not j.get("adult")
+                        and str(j.get("cat") or j.get("kind") or "").lower() != "adult"
+                        and "/adult/" not in str(j.get("save_path") or "").replace("\\", "/").lower()
+                    ]
                 # organizer：主循环健康（哪一段一直失败 / 多久没跑过一轮）。
                 # 放在这里而不是只在 /api/ping，是因为这个接口本来就 3 秒轮询一次，
                 # 页面不用为「扫描是不是停了」额外发请求。
-                self._json({"jobs": jobs_payload(), "total": _JOBS_TOTAL["n"], "qbtotal": _JOBS_TOTAL.get("qb", 0),
+                self._json({"jobs": jobs, "total": _JOBS_TOTAL["n"], "qbtotal": _JOBS_TOTAL.get("qb", 0),
                             "organizer": organizer.loop_health()})
             except Exception as exc:
                 self._json({"jobs": [], "error": f"{type(exc).__name__}: {exc}"})
@@ -10647,9 +10706,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/library":
             # 入库页：记录聚成卡片（见 library_payload）。
-            # adult=0 时不发成人条目 —— 「隐藏成人」是数据层隐藏，不是 CSS。
+            # adult=0 或 L1 纯净模式时不发成人条目 —— 「隐藏成人」是数据层隐藏，不是 CSS。
             try:
+                import tier_guard
                 adult = (qs.get("adult") or ["1"])[0] not in ("0", "false", "no")
+                adult = adult and tier_guard.adult_allowed_for_handler(self)
                 self._json(library_payload(include_adult=adult))
             except Exception as exc:            # noqa: BLE001
                 self._json({"ok": False, "groups": [], "total": 0, "records": 0,
@@ -11463,6 +11524,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(out, code)
             return
 
+        if parsed.path.startswith("/api/tier/"):
+            from routes import tier_routes
+            if tier_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
+
+        if parsed.path.startswith("/api/adult/"):
+            import tier_guard
+            if not tier_guard.adult_allowed_for_handler(self):
+                self._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+                return
+
         if parsed.path.startswith("/api/brush/"):
             from routes import brush_routes
             if brush_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
@@ -11576,6 +11648,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/settings":
             try:
+                import tier_guard
+                if tier_guard.is_pin_enabled() and not tier_guard.adult_allowed_for_handler(self):
+                    _protected = {"adult_pin", "adult_unlock_minutes", "adult_dir", "adult_default_sub", "jav_scrape"}
+                    _inc = payload.get("values") if isinstance(payload.get("values"), dict) else payload
+                    _clr = set(payload.get("clear_secrets") or [])
+                    if any(k in _inc and str(_inc.get(k) or "").strip() != "" for k in _protected) or (_clr & _protected):
+                        self._json({"ok": False, "error": "当前处于纯净模式，请先解锁 L2 后再修改分级或成人区设置"}, 403)
+                        return
                 snap = settings_store.update_settings(payload, STATE_DIR)
                 settings_store.apply_to_runtime(sys.modules[__name__], organizer, STATE_DIR)
                 snap["auth_mode"] = _auth_mode()

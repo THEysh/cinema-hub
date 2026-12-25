@@ -18,6 +18,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
 import { parseTorrentTags } from '@/lib/torrentTags'
 import { posterUrl, type BrushCandidate, type MetaItem, type SearchRow } from '@/lib/api'
+import { useTier } from '@/components/shared/TierProvider'
 
 export type BrushCandidateRow = BrushCandidate & { _inBrush?: boolean }
 
@@ -118,6 +119,7 @@ export const BrushCandidatePool = memo(function BrushCandidatePool({
   onParseFiles,
   onAddBrush,
 }: BrushCandidatePoolProps) {
+  const { adultAllowed } = useTier()
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -141,7 +143,9 @@ export const BrushCandidatePool = memo(function BrushCandidatePool({
             )}
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
-            综合区自动识别 TMDB 海报与评分，成人区仅识别番号（JavBus），无番号资源原样展示
+            {adultAllowed
+              ? '综合区自动识别 TMDB 海报与评分，成人区仅识别番号（JavBus），无番号资源原样展示'
+              : '自动识别 TMDB 海报与评分，优先展示高性价比免费候选种'}
           </p>
         </div>
 
@@ -169,27 +173,28 @@ export const BrushCandidatePool = memo(function BrushCandidatePool({
             </button>
           </div>
 
-          {(
-            [
-              { id: 'all', label: '全部分区' },
-              { id: 'normal', label: '综合' },
-              { id: 'adult', label: '成人' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => onModeFilterChange(f.id)}
-              className={cn(
-                'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-                modeFilter === f.id
-                  ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-              )}
-            >
-              {f.label}
-            </button>
-          ))}
+          {adultAllowed &&
+            (
+              [
+                { id: 'all', label: '全部分区' },
+                { id: 'normal', label: '综合' },
+                { id: 'adult', label: '成人' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => onModeFilterChange(f.id)}
+                className={cn(
+                  'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                  modeFilter === f.id
+                    ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                    : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
 
           <button
             type="button"
@@ -230,7 +235,7 @@ export const BrushCandidatePool = memo(function BrushCandidatePool({
             仅 4K
           </button>
 
-          {modeFilter === 'adult' &&
+          {adultAllowed && modeFilter === 'adult' &&
             (['all', '有码', '无码', 'H-动漫', '写真'] as const).map((sc) => (
               <button
                 key={`ac-${sc}`}
@@ -581,7 +586,7 @@ export const BrushCandidatePool = memo(function BrushCandidatePool({
                 加载综合区更早一页（已加载 {pages?.normal || 1} 页）
               </Button>
             )}
-            {(modeFilter === 'all' || modeFilter === 'adult') && (
+            {adultAllowed && (modeFilter === 'all' || modeFilter === 'adult') && (
               <Button
                 size="sm"
                 variant="outline"

@@ -30,6 +30,7 @@ import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
 import { MteamGuideModal } from '@/components/shared/MteamGuideModal'
 import { VersionUpdateCard } from '@/components/admin/VersionUpdateCard'
 import { NotifySettingsCard } from '@/components/admin/NotifySettingsCard'
+import { useTier } from '@/components/shared/TierProvider'
 
 type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'mteam_login'
 
@@ -42,6 +43,7 @@ function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
 
 export function SettingsSection() {
   const qc = useQueryClient()
+  const { adultAllowed, pinEnabled } = useTier()
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 30_000 })
   const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, staleTime: 60_000 })
 
@@ -188,6 +190,7 @@ export function SettingsSection() {
         qc.invalidateQueries({ queryKey: ['ping'] }),
         qc.invalidateQueries({ queryKey: ['portal'] }),
         qc.invalidateQueries({ queryKey: ['sources'] }),
+        qc.invalidateQueries({ queryKey: ['tier-status'] }),
       ])
       setDirty(false)
       setTouched({})
@@ -599,26 +602,28 @@ export function SettingsSection() {
             </p>
           </div>
 
-          <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-200">成人番号刮削（JavBus）</span>
-              <button
-                type="button"
-                onClick={() => setVal('jav_scrape', (form.jav_scrape || '1') === '1' ? '0' : '1')}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
-                  (form.jav_scrape || '1') === '1'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                    : 'border-white/15 bg-white/[0.04] text-slate-400',
-                )}
-              >
-                {(form.jav_scrape || '1') === '1' ? '已开启' : '已关闭'}
-              </button>
+          {adultAllowed && (
+            <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-200">成人番号刮削（JavBus）</span>
+                <button
+                  type="button"
+                  onClick={() => setVal('jav_scrape', (form.jav_scrape || '1') === '1' ? '0' : '1')}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                    (form.jav_scrape || '1') === '1'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-white/15 bg-white/[0.04] text-slate-400',
+                  )}
+                >
+                  {(form.jav_scrape || '1') === '1' ? '已开启' : '已关闭'}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                识别种子名里的番号（如 SSIS-001）并刮削片名/演员/封面；关闭后番号不再刮削，回落到普通片名识别。
+              </p>
             </div>
-            <p className="text-[11px] text-slate-500">
-              识别种子名里的番号（如 SSIS-001）并刮削片名/演员/封面；关闭后番号不再刮削，回落到普通片名识别。
-            </p>
-          </div>
+          )}
         </section>
 
         {/* Card 4: Storage Disks & Admin Auth */}
@@ -658,6 +663,48 @@ export function SettingsSection() {
             <p className="text-[11px] text-slate-500">
               账号和密码需同时填写或同时清空；修改后系统会自动续签当前浏览器登录态。
             </p>
+          </div>
+
+          <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white">内容分级锁（6 位 PIN 码）</span>
+              <Badge variant={pinEnabled ? 'primary' : 'muted'}>
+                {pinEnabled ? (adultAllowed ? 'L2 已解锁' : 'L1 纯净模式') : '未开启'}
+              </Badge>
+            </div>
+            {pinEnabled && !adultAllowed ? (
+              <p className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3 py-2 text-[11px] text-slate-400">
+                当前处于纯净模式，PIN 码设置已受保护；请先通过快捷键（Alt+Shift+L）或连点左上角图标 5 次解锁后再修改。
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    {renderSecretInput(
+                      'adult_pin',
+                      '6 位数字 PIN 码（留空 = 关闭分级）',
+                      '输入 6 位纯数字，如 123456',
+                    )}
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">无操作自动落锁时长</label>
+                    <select
+                      value={form.adult_unlock_minutes || '30'}
+                      onChange={(e) => setVal('adult_unlock_minutes', e.target.value)}
+                      className="h-9 w-full rounded-xl border border-white/[0.1] bg-[#0B0E16] px-3 text-xs text-slate-100 outline-none focus:border-blue-500/60"
+                    >
+                      <option value="15">15 分钟</option>
+                      <option value="30">30 分钟（推荐）</option>
+                      <option value="60">60 分钟</option>
+                      <option value="120">120 分钟</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  开启后所有新会话默认进入 L1 纯净模式（前后端彻底隐藏成人内容）；按 <kbd className="rounded border border-white/15 px-1 font-mono text-[10px]">Alt+Shift+L</kbd> 或 2 秒内连点左上角图标 5 次可弹出 6 位 PIN 码临时解锁 L2，关闭浏览器或超时自动落锁。
+                </p>
+              </>
+            )}
           </div>
         </section>
       </div>

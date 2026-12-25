@@ -5,6 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { Toaster } from 'sonner'
 import { AppShell } from '@/components/layout/AppShell'
 import { PushQueuePanel } from '@/components/shared/PushQueuePanel'
+import { TierProvider } from '@/components/shared/TierProvider'
 
 const DiscoverPage = lazy(() => import('@/pages/DiscoverPage').then((m) => ({ default: m.DiscoverPage })))
 const SearchPage = lazy(() => import('@/pages/SearchPage').then((m) => ({ default: m.SearchPage })))
@@ -35,22 +36,24 @@ const queryClient = new QueryClient({
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <HashRouter>
-        <Suspense fallback={<RouteFallback />}>
-          <Routes>
-            <Route element={<AppShell />}>
-              <Route index element={<Navigate to="/discover" replace />} />
-              <Route path="/discover" element={<DiscoverPage />} />
-              <Route path="/search" element={<SearchPage />} />
-              <Route path="/subscriptions" element={<SubscriptionsPage />} />
-              <Route path="/library" element={<LibraryPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="*" element={<Navigate to="/discover" replace />} />
-            </Route>
-          </Routes>
-        </Suspense>
-      </HashRouter>
-      <PushQueuePanel />
+      <TierProvider>
+        <HashRouter>
+          <Suspense fallback={<RouteFallback />}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route index element={<Navigate to="/discover" replace />} />
+                <Route path="/discover" element={<DiscoverPage />} />
+                <Route path="/search" element={<SearchPage />} />
+                <Route path="/subscriptions" element={<SubscriptionsPage />} />
+                <Route path="/library" element={<LibraryPage />} />
+                <Route path="/admin" element={<AdminPage />} />
+                <Route path="*" element={<Navigate to="/discover" replace />} />
+              </Route>
+            </Routes>
+          </Suspense>
+        </HashRouter>
+        <PushQueuePanel />
+      </TierProvider>
       <Toaster
         theme="dark"
         position="bottom-right"

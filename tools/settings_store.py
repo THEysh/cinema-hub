@@ -75,6 +75,9 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("notify_on_ratio_block", "NOTIFY_ON_RATIO_BLOCK", "1", False, "str"),
     ("notify_on_throttle", "NOTIFY_ON_THROTTLE", "1", False, "str"),
     ("notify_on_daily_ul_cap", "NOTIFY_ON_DAILY_UL_CAP", "1", False, "str"),
+    # 8. 内容分级锁（6 位数字 PIN 码，L1 纯净模式 ↔ L2 完整模式）
+    ("adult_pin", "ADULT_PIN", "", True, "str"),
+    ("adult_unlock_minutes", "ADULT_UNLOCK_MINUTES", "30", False, "str"),
 ]
 
 FIELD_MAP = {k: (env, default, secret, kind) for k, env, default, secret, kind in FIELD_SPECS}
@@ -348,6 +351,17 @@ def update_settings(
             s = _validate_data_subdir(key, s)
         elif key == "adult_default_sub":
             s = s.strip("/")
+        elif key == "adult_pin":
+            if s and (len(s) != 6 or not s.isdigit()):
+                raise ValueError("分级 PIN 码必须是 6 位纯数字")
+        elif key == "adult_unlock_minutes":
+            try:
+                mins = int(s or "30")
+            except ValueError:
+                raise ValueError("自动落锁时长必须是数字（分钟）")
+            if mins < 5 or mins > 240:
+                raise ValueError("自动落锁时长需在 5 ~ 240 分钟之间")
+            s = str(mins)
         saved[key] = s
 
     # 校验管理员认证完整性：防止只填用户名或只填密码导致整个服务进入 503 broken 状态
