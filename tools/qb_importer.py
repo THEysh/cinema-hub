@@ -365,7 +365,7 @@ def _bind_hash_for_rec(rec, h):
         with organizer._lock:
             org = (organizer._state or {}).get("organized") or {}
             changed = False
-            for k, v in org.items():
+            for _k, v in org.items():
                 if v is rec or (isinstance(v, dict) and v.get("src") == rec.get("src") and not v.get("hash")):
                     v["hash"] = h
                     changed = True

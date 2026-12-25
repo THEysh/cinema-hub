@@ -1,132 +1,45 @@
 /**
- * Unified API client for Finder backend.
- * Designed for same-origin Web/PWA AND future Capacitor mobile apps
- * (supports configurable server Base URL + optional Bearer token).
+ * Unified API client for Finder backend (barrel module).
+ * Core HTTP transport & domain modules live in `./api/*` so new features stay modular
+ * while all existing `@/lib/api` imports remain 100% backwards compatible.
  */
 
-const LS_BASE = 'finder.v2.baseUrl'
-const LS_TOKEN = 'finder.v2.token'
+import { apiDelete, apiFetch, apiPatch, apiPost, apiUrl } from './api/core'
+import { mteamCardsApi } from './api/cards'
+import { qbImportApi } from './api/qbImport'
 
-export function getApiBase(): string {
-  try {
-    return (localStorage.getItem(LS_BASE) || '').replace(/\/+$/, '')
-  } catch {
-    return ''
-  }
-}
+export {
+  getApiBase,
+  setApiBase,
+  getAuthToken,
+  apiUrl,
+  ApiError,
+  apiFetch,
+  apiPost,
+  apiPatch,
+  apiDelete,
+} from './api/core'
 
-export function setApiBase(url: string) {
-  try {
-    const clean = url.trim().replace(/\/+$/, '')
-    if (clean) localStorage.setItem(LS_BASE, clean)
-    else localStorage.removeItem(LS_BASE)
-  } catch {
-    // ignore
-  }
-}
+export type {
+  MteamCardOverviewResp,
+  MteamCardMarketRow,
+  MteamCardMarketResp,
+  MteamCardInventoryRow,
+  MteamCardInventoryResp,
+  MteamCardOrderbookResp,
+  MteamCardOrderRow,
+  MteamCardMyOrdersResp,
+  MteamCardRarityFloorItem,
+  MteamCardRarityFloorResp,
+  MteamCardBatchJob,
+} from './api/cards'
 
-export function getAuthToken(): string {
-  try {
-    return localStorage.getItem(LS_TOKEN) || ''
-  } catch {
-    return ''
-  }
-}
-
-export function apiUrl(path: string): string {
-  const base = getApiBase()
-  const p = path.startsWith('/') ? path : `/${path}`
-  return `${base}${p}`
-}
-
-export class ApiError extends Error {
-  status: number
-  data: unknown
-  constructor(message: string, status: number, data?: unknown) {
-    super(message)
-    this.status = status
-    this.data = data
-  }
-}
-
-export async function apiFetch<T = unknown>(
-  path: string,
-  init: RequestInit = {},
-): Promise<T> {
-  const headers = new Headers(init.headers)
-  if (!headers.has('Accept')) headers.set('Accept', 'application/json')
-  const tok = getAuthToken()
-  if (tok && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${tok}`)
-  }
-
-  const res = await fetch(apiUrl(path), {
-    credentials: 'same-origin',
-    ...init,
-    headers,
-  })
-
-  if (res.status === 401) {
-    // Redirect to existing server login page on Web
-    if (!getApiBase() && typeof window !== 'undefined') {
-      window.location.href = '/login'
-    }
-    throw new ApiError('未登录或登录已过期', 401)
-  }
-
-  const ct = res.headers.get('content-type') || ''
-  let data: unknown
-  if (res.status === 204) {
-    data = null
-  } else if (ct.includes('application/json')) {
-    const raw = await res.text()
-    try {
-      data = raw ? JSON.parse(raw) : null
-    } catch {
-      throw new ApiError(`响应 JSON 解析失败 (${res.status})`, res.status, raw)
-    }
-  } else {
-    data = await res.text()
-  }
-
-  if (!res.ok) {
-    let msg = `请求失败 (${res.status})`
-    if (typeof data === 'object' && data) {
-      const obj = data as { error?: unknown; msg?: unknown; message?: unknown }
-      const raw = obj.error || obj.msg || obj.message
-      if (raw) msg = String(raw)
-    }
-    throw new ApiError(msg, res.status, data)
-  }
-
-  return data as T
-}
-
-export async function apiPost<T = unknown>(
-  path: string,
-  body?: unknown,
-): Promise<T> {
-  return apiFetch<T>(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: body === undefined ? '{}' : JSON.stringify(body),
-  })
-}
-
-export async function apiPatch<T = unknown>(
-  path: string,
-  body?: unknown,
-): Promise<T> {
-  return apiFetch<T>(path, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: body === undefined ? '{}' : JSON.stringify(body),
-  })
-}
-
-export async function apiDelete<T = unknown>(path: string): Promise<T> {
-  return apiFetch<T>(path, { method: 'DELETE' })
-}
+export type {
+  QbImportItem,
+  QbImportGroup,
+  QbImportPreviewResp,
+  QbImportStatusResp,
+} from './api/qbImport'
 
 /* -------------------- Typed Backend DTOs -------------------- */
 
@@ -990,147 +903,6 @@ export interface BrushQbTuneResp {
   error?: string
 }
 
-export interface MteamCardOverviewResp {
-  ok: boolean
-  balance?: number
-  stats?: {
-    open_orders: number
-    active_variants: number
-    vol_24h: number
-    vol_24h_amount: number
-    fee_burned_24h: number
-  }
-  batch?: MteamCardBatchJob
-  error?: string
-}
-
-export interface MteamCardMarketRow {
-  filmId: string
-  rarity: string
-  provenance: string
-  filmName: string
-  title: string
-  year: string
-  poster: string
-  lowestAsk: number | null
-  highestBid: number | null
-  last: number | null
-  chg24h: number
-  vol24h: number
-  spark7d?: number[]
-}
-
-export interface MteamCardMarketResp {
-  ok: boolean
-  page: number
-  size: number
-  total: number
-  totalPages: number
-  summary?: {
-    minAsk: number | null
-    maxAsk: number | null
-    avgAsk: number | null
-    pricedCount: number
-  }
-  rows: MteamCardMarketRow[]
-  error?: string
-}
-
-export interface MteamCardInventoryRow {
-  cardId: number
-  filmId: string
-  filmName: string
-  title: string
-  year: string
-  rarity: string
-  provenance: string
-  serial: string
-  poster: string
-  torrentId: string
-  currentSeeders: number
-  createdDate: string
-  tradeLockUntil: string
-  locked: boolean
-}
-
-export interface MteamCardInventoryResp {
-  ok: boolean
-  page: number
-  size: number
-  total: number
-  totalPages: number
-  rows: MteamCardInventoryRow[]
-  error?: string
-}
-
-export interface MteamCardOrderbookResp {
-  ok: boolean
-  filmId: string
-  rarity: string
-  provenance: string
-  lowestAsk: number | null
-  highestBid: number | null
-  asks: Array<{ price: number; qty: number; orderCount: number }>
-  bids: Array<{ price: number; qty: number; orderCount: number }>
-  recentTrades: Array<{ price: number; qty: number; time: string }>
-  error?: string
-}
-
-export interface MteamCardOrderRow {
-  orderId: number
-  cardId: number
-  filmId: string
-  filmName: string
-  title: string
-  year: string
-  rarity: string
-  provenance: string
-  price: number
-  qty: number
-  side: string
-  status: string
-  poster: string
-  createdDate: string
-  filledAt: string
-  cancelledAt: string
-}
-
-export interface MteamCardMyOrdersResp {
-  ok: boolean
-  page: number
-  size: number
-  total: number
-  totalPages: number
-  rows: MteamCardOrderRow[]
-  error?: string
-}
-
-export interface MteamCardRarityFloorItem {
-  rarity: string
-  floorAsk?: number | null
-  floorFilm?: string
-  error?: string
-}
-
-export interface MteamCardRarityFloorResp {
-  ok: boolean
-  rarities: Record<string, MteamCardRarityFloorItem>
-  error?: string
-}
-
-export interface MteamCardBatchJob {
-  state: 'idle' | 'running' | 'done' | 'stopped' | 'error' | string
-  job_type?: 'sell' | 'reprice' | string
-  total: number
-  done: number
-  ok_count: number
-  fail_count: number
-  current: string
-  results: Array<{ cardId: number; name: string; netPrice: number; ok: boolean; error: string }>
-  stop_requested?: boolean
-  error?: string
-}
-
 export interface BrushCandidate {
   tid: string
   name: string
@@ -1179,69 +951,6 @@ export interface QbPrefs {
   pex: boolean
   lsd: boolean
   incomplete_files_ext: boolean
-}
-
-export interface QbImportItem {
-  hash: string
-  name: string
-  size: number
-  save_path: string
-  content_path: string
-  host_path: string
-  group_dir: string
-  status: 'ready' | 'same_drive_relocate' | 'cross_disk'
-  disk_id: string
-  disk_label: string
-  relocate_target_host: string
-  suggested_cat: 'movies' | 'tv' | 'adult'
-  qb_category: string
-  tags: string
-}
-
-export interface QbImportGroup {
-  dir: string
-  status: 'ready' | 'same_drive_relocate' | 'cross_disk'
-  count: number
-  size: number
-  disk_id: string
-  disk_label: string
-}
-
-export interface QbImportPreviewResp {
-  ok: boolean
-  error?: string
-  total_completed?: number
-  already_imported?: number
-  skipped_brush?: number
-  skipped_non_video?: number
-  items?: QbImportItem[]
-  summary?: {
-    ready: number
-    same_drive_relocate: number
-    cross_disk: number
-  }
-  groups?: QbImportGroup[]
-}
-
-export interface QbImportStatusResp {
-  running: boolean
-  job_id: string
-  started_at: number
-  finished_at: number
-  total: number
-  done: number
-  ok_count: number
-  skip_count: number
-  fail_count: number
-  current_name: string
-  results: Array<{
-    hash: string
-    name: string
-    cat: string
-    status: 'ok' | 'skip' | 'fail'
-    msg: string
-  }>
-  error: string
 }
 
 export const api = {
@@ -1394,13 +1103,7 @@ export const api = {
       '/api/qb/fix_iface',
       {},
     ),
-  qbImportPreview: () => apiFetch<QbImportPreviewResp>('/api/qb/import/preview'),
-  qbImportStatus: () => apiFetch<QbImportStatusResp>('/api/qb/import/status'),
-  qbImportRun: (items: Array<{ hash: string; cat: string }>, allow_relocate = true) =>
-    apiPost<{ ok: boolean; job_id?: string; total?: number; error?: string }>('/api/qb/import/run', {
-      items,
-      allow_relocate,
-    }),
+  ...qbImportApi,
   brushCandidates: (force = false, includeAll = true) => {
     const sp = new URLSearchParams()
     if (force) sp.set('force', '1')
@@ -1454,95 +1157,7 @@ export const api = {
   mteamLoginNow: () => apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/login', {}),
   mteamSubmitCode: (code: string) =>
     apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/login/code', { code }),
-  mteamCardsOverview: (force = false) =>
-    apiFetch<MteamCardOverviewResp>(`/api/mteam/cards/overview${force ? '?force=1' : ''}`),
-  mteamCardsMarket: (p: {
-    page?: number
-    size?: number
-    rarity?: string
-    keyword?: string
-    sort?: string
-    force?: boolean
-  }) => {
-    const q = new URLSearchParams()
-    if (p.page) q.set('page', String(p.page))
-    if (p.size) q.set('size', String(p.size))
-    if (p.rarity) q.set('rarity', p.rarity)
-    if (p.keyword) q.set('keyword', p.keyword)
-    if (p.sort) q.set('sort', p.sort)
-    if (p.force) q.set('force', '1')
-    return apiFetch<MteamCardMarketResp>(`/api/mteam/cards/market?${q.toString()}`)
-  },
-  mteamCardsInventory: (p: {
-    page?: number
-    size?: number
-    rarity?: string
-    keyword?: string
-    only_tradeable?: boolean
-    force?: boolean
-  }) => {
-    const q = new URLSearchParams()
-    if (p.page) q.set('page', String(p.page))
-    if (p.size) q.set('size', String(p.size))
-    if (p.rarity) q.set('rarity', p.rarity)
-    if (p.keyword) q.set('keyword', p.keyword)
-    if (p.only_tradeable) q.set('only_tradeable', '1')
-    if (p.force) q.set('force', '1')
-    return apiFetch<MteamCardInventoryResp>(`/api/mteam/cards/inventory?${q.toString()}`)
-  },
-  mteamCardsOrderbook: (filmId: string, rarity: string, provenance = 'real', force = false) => {
-    const q = new URLSearchParams({ filmId, rarity, provenance })
-    if (force) q.set('force', '1')
-    return apiFetch<MteamCardOrderbookResp>(`/api/mteam/cards/orderbook?${q.toString()}`)
-  },
-  mteamCardsMyOrders: (page = 1, size = 50, force = false) => {
-    const q = new URLSearchParams({ page: String(page), size: String(size) })
-    if (force) q.set('force', '1')
-    return apiFetch<MteamCardMyOrdersResp>(`/api/mteam/cards/myorders?${q.toString()}`)
-  },
-  mteamCardsSell: (cardId: number, netPrice: number) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/cards/sell', { cardId, netPrice }),
-  mteamCardsSellBatch: (
-    items: Array<{
-      cardId: number
-      netPrice?: number
-      pricingMode?: 'fixed' | 'rarity_floor'
-      undercut?: number
-      filmId?: string
-      rarity?: string
-      provenance?: string
-      name?: string
-    }>,
-    undercut = 0,
-  ) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string; batch?: MteamCardBatchJob }>('/api/mteam/cards/sell-batch', {
-      items,
-      undercut,
-    }),
-  mteamCardsRepriceBatch: (
-    orders: Array<{
-      orderId: number
-      cardId?: number
-      filmId?: string
-      rarity?: string
-      price?: number
-      targetPrice?: number
-      name?: string
-    }>,
-    undercut = 0,
-  ) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string; batch?: MteamCardBatchJob }>('/api/mteam/cards/reprice-batch', {
-      orders,
-      undercut,
-    }),
-  mteamCardsRarityFloors: (force = false) =>
-    apiFetch<MteamCardRarityFloorResp>(`/api/mteam/cards/rarity-avg${force ? '?force=1' : ''}`),
-  mteamCardsBatchStatus: () => apiFetch<{ ok: boolean; batch: MteamCardBatchJob }>('/api/mteam/cards/batch-status'),
-  mteamCardsBatchStop: () => apiPost<{ ok: boolean; msg?: string }>('/api/mteam/cards/batch-stop', {}),
-  mteamCardsBuy: (body: { filmId: string; rarity: string; provenance?: string; price: number; orderId?: number }) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/cards/buy', body),
-  mteamCardsCancel: (orderId: number) =>
-    apiPost<{ ok: boolean; msg?: string; error?: string }>('/api/mteam/cards/cancel', { orderId }),
+  ...mteamCardsApi,
   sources: () => apiFetch<SourcesResp>('/api/sources'),
   categories: () => apiFetch<CategoriesResp>('/api/categories'),
   library: () => apiFetch<LibraryResp>('/api/library'),

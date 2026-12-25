@@ -151,11 +151,8 @@ def _norm_imdb(val):
 
 
 def _atomic_json(path, obj):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    import atomic_io
+    atomic_io.atomic_write_json(path, obj, indent=2)
 
 
 def _read_json(path, default):

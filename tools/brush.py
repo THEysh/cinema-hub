@@ -222,18 +222,10 @@ def configure(qb, search, torrent, throttle=None, detail=None):
 
 # ---------------------------------------------------------------- 持久化
 def _atomic_json(path, obj):
-    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    import atomic_io
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        atomic_io.atomic_write_json(path, obj, indent=1)
     except Exception as exc:      # noqa: BLE001
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
         print(f"[brush] 写状态失败：{type(exc).__name__}: {exc}", flush=True)
 
 

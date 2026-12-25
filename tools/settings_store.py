@@ -185,7 +185,8 @@ def _save_raw(data: Dict[str, Any], override_state_dir: Optional[str] = None) ->
                 os.chmod(tmp, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, path)
+            import atomic_io
+            atomic_io.atomic_replace(tmp, path)
         except Exception:
             try:
                 if os.path.exists(tmp):
