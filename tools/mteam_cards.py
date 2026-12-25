@@ -99,6 +99,9 @@ def _get_hosts() -> List[str]:
     return hosts
 
 
+_SWR_INFLIGHT: set = set()
+
+
 def _cache_get(key: str, ttl: float) -> Any:
     now = time.time()
     with _LOCK:
@@ -106,6 +109,34 @@ def _cache_get(key: str, ttl: float) -> Any:
         if hit and (now - hit[0]) < ttl:
             return hit[1]
     return None
+
+
+def _cache_get_any(key: str) -> Any:
+    """无视 TTL 取缓存旧值（供 Stale-While-Revalidate 秒回）。"""
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit:
+            return hit[1]
+    return None
+
+
+def _swr_kick(key: str, fn) -> None:
+    """后台单飞异步刷新，避免并发重复打站方接口。"""
+    with _LOCK:
+        if key in _SWR_INFLIGHT:
+            return
+        _SWR_INFLIGHT.add(key)
+
+    def _run():
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with _LOCK:
+                _SWR_INFLIGHT.discard(key)
+
+    threading.Thread(target=_run, name=f"card-swr-{key[:16]}", daemon=True).start()
 
 
 def _cache_set(key: str, val: Any) -> None:
@@ -220,12 +251,16 @@ def _to_float(v: Any, default: float = 0.0) -> float:
 # ---------------------------------------------------------------- 查价与看板（只读）
 
 def get_overview(force: bool = False) -> Dict[str, Any]:
-    """返回魔力/宝石余额 + 市场全局统计。"""
+    """返回魔力/宝石余额 + 市场全局统计（缓存过期时 SWR 秒回旧值 + 后台静默刷新）。"""
     ck = "overview"
     if not force:
         hit = _cache_get(ck, 20.0)
         if hit is not None:
             return hit
+        stale = _cache_get_any(ck)
+        if stale is not None:
+            _swr_kick(ck, lambda: get_overview(force=True))
+            return {**stale, "batch": get_batch_status()}
 
     bal_resp = _post_card_api("/pt-card/gem/balance", {})
     bal_data = bal_resp.get("data") or {}
@@ -529,14 +564,24 @@ def get_rarity_floors(
     out_map: Dict[str, Any] = {}
     for rar in want:
         f_ck = f"rfloor:{rar}"
-        f_hit = None if force else _cache_get(f_ck, 120.0)
-        if f_hit is not None:
-            out_map[rar] = {
-                "rarity": rar,
-                "floorAsk": f_hit.get("floorAsk"),
-                "floorFilm": str(f_hit.get("floorFilm") or ""),
-            }
-            continue
+        if not force:
+            f_hit = _cache_get(f_ck, 180.0)
+            if f_hit is not None:
+                out_map[rar] = {
+                    "rarity": rar,
+                    "floorAsk": f_hit.get("floorAsk"),
+                    "floorFilm": str(f_hit.get("floorFilm") or ""),
+                }
+                continue
+            f_stale = _cache_get_any(f_ck)
+            if f_stale is not None:
+                _swr_kick(f_ck, lambda _r=rar: get_rarity_floors([_r], force=True))
+                out_map[rar] = {
+                    "rarity": rar,
+                    "floorAsk": f_stale.get("floorAsk"),
+                    "floorFilm": str(f_stale.get("floorFilm") or ""),
+                }
+                continue
 
         floor_ask: Optional[int] = None
         floor_film = ""

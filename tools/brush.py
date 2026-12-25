@@ -1351,6 +1351,10 @@ def _decorate_candidates(rows):
     return out
 
 
+_CAND_SWR_LOCK = threading.Lock()
+_CAND_SWR_BUSY = False
+
+
 def candidates(force=False, include_all=False):
     """拉最新免费种并打分排序（综合/成人两个分区**轮流**真查）。
 
@@ -1361,9 +1365,28 @@ def candidates(force=False, include_all=False):
     include_all=True：额外保留同一批缓存里的全部活跃免费种（`strict=False`），方便用户挑免费好片观看，
     零额外站方请求。
     """
+    global _CAND_SWR_BUSY
     now = time.time()
     cache_slot = _LAST_CAND_ALL if include_all else _LAST_CAND
-    if not force and cache_slot["rows"] and now - cache_slot["ts"] < 60:
+    if not force and cache_slot["rows"]:
+        if now - cache_slot["ts"] < 60:
+            return _decorate_candidates(cache_slot["rows"])
+        # Stale-While-Revalidate：有旧候选池时立即秒回，后台单飞刷新避免切进刷流中心卡顿 5 秒
+        with _CAND_SWR_LOCK:
+            if not _CAND_SWR_BUSY:
+                _CAND_SWR_BUSY = True
+
+                def _bg_cand():
+                    global _CAND_SWR_BUSY
+                    try:
+                        candidates(force=True, include_all=include_all)
+                    except Exception:      # noqa: BLE001
+                        pass
+                    finally:
+                        with _CAND_SWR_LOCK:
+                            _CAND_SWR_BUSY = False
+
+                threading.Thread(target=_bg_cand, name="brush-cand-swr", daemon=True).start()
         return _decorate_candidates(cache_slot["rows"])
     if not _search:
         return []

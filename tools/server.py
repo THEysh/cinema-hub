@@ -3122,18 +3122,33 @@ def _sub_add_torrent(payload):
 _MT_ACC = {"ts": 0.0, "data": {}}
 
 
+_MT_ACC_SWR_LOCK = threading.Lock()
+_MT_ACC_SWR_BUSY = False
+
+
 def mteam_account(max_age=120):
-    """账号总账（上传量/下载量/分享率/魔力/等级/警告状态）。默认缓存 2 分钟。
-
-    刷流页必须显示这个的原因：本地 qB 的分享率和站内账号的分享率是**两回事**
-    （实测本地累计上传 45GB / 全局分享率 0.06，而账号是 11.7TB / 114）。
-    要把「刷流有没有用」讲清楚，只能看站方数字。
-
-    ★ 缓存不能太长：页面 60 秒轮询一次，缓存 5 分钟等于「10.7TB」这张卡
-    两分钟里纹丝不动，用户会以为刷流停了。2 分钟是可读性和站方请求量的折中。
-    """
+    """账号总账（上传量/下载量/分享率/魔力/等级/警告状态）。默认缓存 2 分钟，过期时采用 SWR 旧值秒回+后台刷新。"""
+    global _MT_ACC_SWR_BUSY
     now = time.time()
     if _MT_ACC["data"] and now - _MT_ACC["ts"] < max_age:
+        return _MT_ACC["data"]
+    if _MT_ACC["data"] and max_age > 0:
+        # Stale-While-Revalidate：有旧数据时 1ms 秒回前端，后台单飞线程异步拉最新，杜绝切页卡顿 3~5 秒
+        with _MT_ACC_SWR_LOCK:
+            if not _MT_ACC_SWR_BUSY:
+                _MT_ACC_SWR_BUSY = True
+
+                def _bg_acc():
+                    global _MT_ACC_SWR_BUSY
+                    try:
+                        mteam_account(max_age=0)
+                    except Exception:      # noqa: BLE001
+                        pass
+                    finally:
+                        with _MT_ACC_SWR_LOCK:
+                            _MT_ACC_SWR_BUSY = False
+
+                threading.Thread(target=_bg_acc, name="mteam-acc-swr", daemon=True).start()
         return _MT_ACC["data"]
     if not MTEAM_API_KEY:
         return {"error": "未配置 MTEAM_API_KEY"}
@@ -8909,6 +8924,7 @@ class QB:
             items = json.loads(raw or "[]")
         except ValueError:
             items = []
+        self._last_jobs_raw_total = len(items) if isinstance(items, list) else 0
         out = []
         for t in items:
             tags = [x.strip() for x in (t.get("tags") or "").split(",")]
@@ -9566,16 +9582,14 @@ def jobs_payload():
         if cached is not None and now - _JOBS_CACHE["at"] < _JOBS_TTL:
             return cached
     jobs = QB_CLIENT.jobs()
-    # 界面「qB 里共 N 个」要的是真实总数（含刷流种）。jobs() 已经滤掉了刷流种，
-    # 所以借 torrents_payload 那份 qbtotal（同一进程内 3 秒缓存，几乎白拿）。
-    try:
-        if _TOR_LIST.get("qbtotal") and time.time() - float(_TOR_LIST.get("at") or 0) < _TOR_TTL + 3:
-            _JOBS_TOTAL["qb"] = int(_TOR_LIST["qbtotal"])
-        else:
-            _r = QB_CLIENT.call("/api/v2/torrents/info")
-            _d = json.loads(_r) if isinstance(_r, str) else (_r or [])
-            _JOBS_TOTAL["qb"] = len(_d) if isinstance(_d, list) and _d else len(jobs or [])
-    except Exception:
+    # 界面「qB 里共 N 个」要的是真实总数（含刷流种）。直接复用刚才 QB_CLIENT.jobs()
+    # 拉回的原始列表长度，避免同一请求里重复再打一次全量 /api/v2/torrents/info。
+    raw_tot = getattr(QB_CLIENT, "_last_jobs_raw_total", None)
+    if isinstance(raw_tot, int) and raw_tot >= len(jobs or []):
+        _JOBS_TOTAL["qb"] = raw_tot
+    elif _TOR_LIST.get("qbtotal") and time.time() - float(_TOR_LIST.get("at") or 0) < _TOR_TTL + 3:
+        _JOBS_TOTAL["qb"] = int(_TOR_LIST["qbtotal"])
+    else:
         _JOBS_TOTAL["qb"] = len(jobs or [])
     # ★ 已入库的种子正常不该出现在「下载进度」里：几十个做种中的种子
     #   会把真正在下的挤掉（以前列表只留 30 条）。

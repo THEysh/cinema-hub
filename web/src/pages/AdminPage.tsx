@@ -1,16 +1,52 @@
-import { useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Flame, HardDrive, Layers, ShieldCheck, Sliders } from 'lucide-react'
+import { Flame, HardDrive, Layers, Loader2, ShieldCheck, Sliders } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { DisksSection } from '@/components/admin/DisksSection'
-import { ResourcesSection } from '@/components/admin/ResourcesSection'
-import { BrushSection } from '@/components/admin/BrushSection'
-import { MteamCardsSection } from '@/components/admin/MteamCardsSection'
-import { SettingsSection } from '@/components/admin/SettingsSection'
+
+const DisksSection = lazy(() => import('@/components/admin/DisksSection').then((m) => ({ default: m.DisksSection })))
+const ResourcesSection = lazy(() =>
+  import('@/components/admin/ResourcesSection').then((m) => ({ default: m.ResourcesSection })),
+)
+const BrushSection = lazy(() => import('@/components/admin/BrushSection').then((m) => ({ default: m.BrushSection })))
+const MteamCardsSection = lazy(() =>
+  import('@/components/admin/MteamCardsSection').then((m) => ({ default: m.MteamCardsSection })),
+)
+const SettingsSection = lazy(() =>
+  import('@/components/admin/SettingsSection').then((m) => ({ default: m.SettingsSection })),
+)
+
+type AdminTab = 'disks' | 'resources' | 'brush' | 'cards' | 'settings'
+const VALID_TABS: readonly AdminTab[] = ['disks', 'resources', 'brush', 'cards', 'settings']
+
+function SectionFallback() {
+  return (
+    <div className="flex items-center justify-center gap-2 rounded-2xl border border-white/[0.06] bg-[#111520]/60 py-16 text-xs text-slate-400">
+      <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+      正在加载模块…
+    </div>
+  )
+}
 
 export function AdminPage() {
-  const [tab, setTab] = useState<'disks' | 'resources' | 'brush' | 'cards' | 'settings'>('disks')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const urlTab = searchParams.get('tab') as AdminTab | null
+  const [tab, setTab] = useState<AdminTab>(() => (urlTab && VALID_TABS.includes(urlTab) ? urlTab : 'disks'))
+
+  useEffect(() => {
+    if (urlTab && VALID_TABS.includes(urlTab) && urlTab !== tab) {
+      setTab(urlTab)
+    }
+  }, [urlTab, tab])
+
+  const switchTab = (next: AdminTab) => {
+    setTab(next)
+    const sp = new URLSearchParams(searchParams)
+    sp.set('tab', next)
+    setSearchParams(sp, { replace: true })
+  }
+
   const smartQ = useQuery({ queryKey: ['smart'], queryFn: api.smart, staleTime: 60_000 })
   const verQ = useQuery({ queryKey: ['system-version'], queryFn: () => api.systemVersion(true), staleTime: 30 * 60_000 })
   const resQ = useQuery({
@@ -34,10 +70,10 @@ export function AdminPage() {
         </div>
 
         {/* Clean segmented tabs */}
-        <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111520] p-1">
+        <div className="inline-flex flex-wrap rounded-xl border border-white/[0.08] bg-[#111520] p-1">
           <button
             type="button"
-            onClick={() => setTab('disks')}
+            onClick={() => switchTab('disks')}
             className={cn(
               'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'disks' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
@@ -49,7 +85,7 @@ export function AdminPage() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('resources')}
+            onClick={() => switchTab('resources')}
             className={cn(
               'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'resources' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
@@ -65,7 +101,7 @@ export function AdminPage() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('brush')}
+            onClick={() => switchTab('brush')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'brush' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
@@ -76,7 +112,7 @@ export function AdminPage() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('cards')}
+            onClick={() => switchTab('cards')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'cards' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
@@ -87,7 +123,7 @@ export function AdminPage() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('settings')}
+            onClick={() => switchTab('settings')}
             className={cn(
               'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'settings' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
@@ -100,11 +136,13 @@ export function AdminPage() {
         </div>
       </div>
 
-      {tab === 'disks' && <DisksSection />}
-      {tab === 'resources' && <ResourcesSection />}
-      {tab === 'brush' && <BrushSection />}
-      {tab === 'cards' && <MteamCardsSection />}
-      {tab === 'settings' && <SettingsSection />}
+      <Suspense fallback={<SectionFallback />}>
+        {tab === 'disks' && <DisksSection />}
+        {tab === 'resources' && <ResourcesSection />}
+        {tab === 'brush' && <BrushSection />}
+        {tab === 'cards' && <MteamCardsSection />}
+        {tab === 'settings' && <SettingsSection />}
+      </Suspense>
     </div>
   )
 }
