@@ -575,6 +575,20 @@ def get_rarity_floors(
 
 # ---------------------------------------------------------------- 快捷买卖与撤单（写操作）
 
+# 馒头卡市挂卖接口 /pt-card/market/sell 接收的是「卖家到手净价 netPrice」，
+# 站方会在此基础上加收 5% 交易手续费作为市场挂牌标价（lowestAsk / myorders.price = ceil(netPrice * 1.05)）。
+_MARKET_FEE_NUM = 105
+_MARKET_FEE_DEN = 100
+
+
+def ask_to_net_price(target_ask: int) -> int:
+    """将期望的市场挂牌标价（含 5% 手续费）反推为 /market/sell 所需的卖家净价 netPrice。"""
+    ask = _to_int(target_ask, 0)
+    if ask <= 1:
+        return 1
+    return max(1, (ask * _MARKET_FEE_DEN) // _MARKET_FEE_NUM)
+
+
 def _guard_write_rate() -> None:
     global _LAST_WRITE_TS
     with _LOCK:
@@ -690,7 +704,8 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
                         floor_p = _to_int(rarity_avg_cache.get(rar), 0)
                         if floor_p < 1:
                             raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价，已跳过")
-                        price = max(1, floor_p - undercut)
+                        target_ask = max(1, floor_p - undercut)
+                        price = ask_to_net_price(target_ask)
                     else:
                         raise ValueError("未指定有效售价")
 
@@ -887,29 +902,30 @@ def _batch_reprice_worker(orders: List[Dict[str, Any]], undercut: int = 0) -> No
         rar = str(od.get("rarity") or "").upper()
         fid = str(od.get("filmId") or "")
         cur_price = _to_int(od.get("price"), 0)
-        target_price = _to_int(od.get("targetPrice"), 0)
+        target_ask = _to_int(od.get("targetPrice"), 0)
         cancelled = False
 
         max_attempts = 1 + len(_BATCH_RETRY_DELAYS)
         for attempt in range(max_attempts):
             try:
-                if target_price < 1:
+                if target_ask < 1:
                     if rar not in floor_cache:
                         r_res = get_rarity_floors([rar], force=True)
                         floor_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
                     floor_p = _to_int(floor_cache.get(rar), 0)
                     if floor_p < 1:
                         raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价")
-                    target_price = max(1, floor_p - max(0, undercut))
+                    target_ask = max(1, floor_p - max(0, undercut))
 
-                if cur_price > 0 and cur_price <= target_price and not cancelled:
+                if cur_price > 0 and cur_price <= target_ask and not cancelled:
                     entry = {
                         "cardId": cid,
                         "orderId": oid,
                         "name": label,
-                        "netPrice": cur_price,
+                        "netPrice": ask_to_net_price(cur_price),
+                        "listedPrice": cur_price,
                         "ok": True,
-                        "error": f"当前价 {cur_price} 已 ≤ 目标价 {target_price}，无需降价",
+                        "error": f"当前标价 {cur_price} 已 ≤ 目标价 {target_ask}，无需降价",
                     }
                     with _LOCK:
                         _BATCH_JOB["ok_count"] += 1
@@ -929,12 +945,14 @@ def _batch_reprice_worker(orders: List[Dict[str, Any]], undercut: int = 0) -> No
                 if cid <= 0:
                     raise ValueError("已撤单，但未能自动匹配到对应卡片 ID，请在「我的背包」手动重挂")
 
-                sell_card(cid, target_price, bypass_cooldown=True)
+                net_price = ask_to_net_price(target_ask)
+                sell_card(cid, net_price, bypass_cooldown=True)
                 entry = {
                     "cardId": cid,
                     "orderId": oid,
                     "name": label,
-                    "netPrice": target_price,
+                    "netPrice": net_price,
+                    "listedPrice": target_ask,
                     "ok": True,
                     "error": "",
                 }
@@ -959,7 +977,8 @@ def _batch_reprice_worker(orders: List[Dict[str, Any]], undercut: int = 0) -> No
                     "cardId": cid,
                     "orderId": oid,
                     "name": label,
-                    "netPrice": target_price,
+                    "netPrice": ask_to_net_price(target_ask) if target_ask > 0 else 0,
+                    "listedPrice": target_ask,
                     "ok": False,
                     "error": err_s,
                 }

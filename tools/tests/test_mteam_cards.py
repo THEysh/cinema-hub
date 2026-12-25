@@ -195,12 +195,19 @@ class TestMteamCards(unittest.TestCase):
                 self.assertEqual(st["state"], "done")
                 self.assertEqual(st["ok_count"], 1)
                 self.assertEqual(len(sell_calls), 1)
-                self.assertEqual(sell_calls[0]["netPrice"], 3859)
+                self.assertEqual(sell_calls[0]["netPrice"], mc.ask_to_net_price(3859))
                 self.assertEqual(list_calls, ["N", "UR"])
         finally:
             mc._BATCH_DELAY_SEC = old_delay
 
     def test_batch_sell_undercut_and_batch_reprice(self):
+        # 验证 5% 市场手续费反推净价精度
+        self.assertEqual(mc.ask_to_net_price(1575), 1500)
+        self.assertEqual(mc.ask_to_net_price(1574), 1499)
+        self.assertEqual(mc.ask_to_net_price(4043), 3850)
+        self.assertEqual(mc.ask_to_net_price(1525), 1452)
+        self.assertEqual(mc.ask_to_net_price(1), 1)
+
         sell_calls = []
         cancel_calls = []
 
@@ -224,7 +231,7 @@ class TestMteamCards(unittest.TestCase):
         mc._REPRICE_STEP_SEC = 0.01
         try:
             with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
-                # 1. 一键卖卡：R 卡最低价 1575 减 50 = 1525；N 卡最低价 30 减 50 兜底 = 1
+                # 1. 一键卖卡：R 卡最低价 1575 减 50 = 目标挂牌价 1525 → 扣 5% 手续费反推净价 1452；N 卡 30-50 兜底净价 1
                 r = mc.start_batch_sell(
                     [
                         {"cardId": 601, "rarity": "R", "pricingMode": "rarity_floor", "name": "R卡测试"},
@@ -239,9 +246,9 @@ class TestMteamCards(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertEqual(mc.get_batch_status()["state"], "done")
-                self.assertEqual([c["netPrice"] for c in sell_calls], [1525, 1])
+                self.assertEqual([c["netPrice"] for c in sell_calls], [1452, 1])
 
-                # 2. 挂单中一键降价：order 701 (1650 > 1525) 撤单重挂 1525；order 702 (1500 <= 1525) 自动跳过不撤单
+                # 2. 挂单中一键降价：order 701 (1650 > 1525) 撤单并按反推净价 1452 重挂（挂牌价 = 1525）；order 702 (1500 <= 1525) 自动跳过
                 sell_calls.clear()
                 cancel_calls.clear()
                 r2 = mc.start_batch_reprice(
@@ -263,7 +270,7 @@ class TestMteamCards(unittest.TestCase):
                 self.assertEqual(len(cancel_calls), 1)
                 self.assertEqual(cancel_calls[0]["orderId"], 701)
                 self.assertEqual(len(sell_calls), 1)
-                self.assertEqual(sell_calls[0], {"cardId": 801, "netPrice": 1525})
+                self.assertEqual(sell_calls[0], {"cardId": 801, "netPrice": 1452})
         finally:
             mc._BATCH_DELAY_SEC = old_delay
             mc._REPRICE_STEP_SEC = old_step

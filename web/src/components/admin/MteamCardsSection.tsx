@@ -435,6 +435,9 @@ export function MteamCardsSection() {
     return out
   }, [openSellOrders, rarityMap, repriceUndercutNum])
 
+  // 站方 /market/sell 接收卖家到手净价（加收 5% 交易手续费后成为市场挂牌价）
+  const askToNetPrice = (ask: number) => Math.max(1, Math.floor((ask * 100) / 105))
+
   const handleSmartSingleSell = (row: MteamCardInventoryRow) => {
     const manual = Math.round(Number(sellPrices[row.cardId] || 0))
     if (manual >= 1) {
@@ -454,17 +457,18 @@ export function MteamCardsSection() {
       toast.warning(`当前市场暂无「${row.rarity} 卡」在售挂单，请手动输入售价或先点「刷新行情」`)
       return
     }
-    const target = Math.max(1, rInfo.floorAsk - sellUndercutNum)
+    const targetAsk = Math.max(1, rInfo.floorAsk - sellUndercutNum)
+    const netPrice = askToNetPrice(targetAsk)
     setConfirmAct({
       kind: 'sell',
       cardId: row.cardId,
       rarity: row.rarity,
       filmName: row.filmName,
-      netPrice: target,
+      netPrice,
       pricingLabel:
         sellUndercutNum > 0
-          ? `${row.rarity} 卡最低价 ${rInfo.floorAsk.toLocaleString()} - ${sellUndercutNum}`
-          : `${row.rarity} 卡当前在售最低价（地板价）`,
+          ? `目标挂牌价 ${targetAsk.toLocaleString()}（最低价 -${sellUndercutNum}，扣 5% 手续费后净价 ${netPrice.toLocaleString()}）`
+          : `目标挂牌价 ${targetAsk.toLocaleString()}（扣 5% 手续费后净价 ${netPrice.toLocaleString()}）`,
     })
   }
 
@@ -509,9 +513,10 @@ export function MteamCardsSection() {
           toast.warning(`「${r.rarity} 卡」地板价尚未加载或市场无挂单，请先刷新行情或填写自定义售价`)
           return
         }
+        const targetAsk = Math.max(1, floor - sellUndercutNum)
         items.push({
           cardId: r.cardId,
-          netPrice: Math.max(1, floor - sellUndercutNum),
+          netPrice: askToNetPrice(targetAsk),
           pricingMode: 'rarity_floor',
           filmId: r.filmId,
           rarity: r.rarity,
