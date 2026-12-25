@@ -4577,6 +4577,16 @@ def _daily_ul_tick(now=None, qb_ov=None):
                 f"今日全机上传已达 {tb / (1024.0 ** 3):.1f}/{limit_gb} GB 上限，"
                 f"已自动将 qB 全局上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复"
             )
+            try:
+                import notifier
+                notifier.send(
+                    "daily_ul_cap",
+                    "刷流每日上传已达上限",
+                    f"今日全机上传已达 {tb / (1024.0 ** 3):.1f} / {limit_gb} GB，已自动限速至 1 KB/s 保种不掉时魔，明日 00:00 恢复。",
+                    cooldown=21600,
+                )
+            except Exception:      # noqa: BLE001
+                pass
         return _daily_ul_view(now_ts)
 
     if need_recap:

@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.8.0`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.9.0`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -123,6 +123,7 @@
 | `v2.7.23`           | 修复馒头卡市一键卖卡与一键降价未扣除站方 **5% 交易手续费**导致挂牌价虚高 5%（例如目标 `1,574` 被站方加 5% 挂成 `1,653`）的核心 Bug：新增 `ask_to_net_price()`（`floor(目标挂牌价 × 100 / 105)`）精准反推卖家净价提交，确保最终市场挂牌价严格对齐目标价 |
 | `v2.7.24`           | 全链路秒开性能专项优化：馒头卡市 `overview`/`rarity-avg`、刷流中心 `candidates` 与 `mteam/account` 全面升级为 SWR（旧缓存 1ms 秒回 + 后台单飞静默刷新）；消除 `/api/jobs` 重复全量拉取 qB 种子列表的冗余 RPC；前端全路由与管理中心 5 大子 Tab 全面启用 `React.lazy` 按需拆包（首屏主包大幅瘦身）并补齐 `/admin?tab=...` URL 参数同步 |
 | `v2.8.0`            | 架构模块化与工程稳健性大升级（阶段 1~4）：新增统一原子写盘模块 `tools/atomic_io.py`（带 Windows/9P 写锁退避重试，接入 `brush`/`settings_store`/`subscribe`/`mteam_api`）与端到端 HTTP 冒烟测试 `test_http_smoke.py`；前端拆出 `BrushQbTunePanel.tsx` 与 `React.memo` 隔离的 `BrushCandidatePool.tsx`（避免 5s 刷流状态轮询重绘候选池）并将 `api.ts` 按领域拆分为 `api/core.ts`、`api/cards.ts`、`api/qbImport.ts`；后端从 `server.py` 零回归抽离 `tools/qb_client.py`（909 行）与 `tools/mteam_api.py`（680 行），`server.py` 净瘦身 1,530 行；CI 增补新模块 `ruff` 静态门禁与端到端 HTTP 冒烟测试 |
+| `v2.9.0`            | A+B+C 全面演进升级：① **后端深度模块化（路线 A）**：从 `server.py` 抽离 `tools/tmdb_client.py`（284 行）并建立 `tools/routes/` 路由包（`brush_routes.py`、`cards_routes.py`、`notify_routes.py`），`server.py` 累计瘦身超 2,000 行；② **前端持续瘦身（路线 B）**：从 `BrushSection.tsx` 拆出 `React.memo` 化的 `BrushSpeedChart.tsx`，从 `api.ts` 拆出 `api/brush.ts` 与 `api/notify.ts`；③ **多通道消息通知推送（路线 C）**：新增零依赖异步推送引擎 `tools/notifier.py`（支持 Telegram Bot、Bark、企业微信/钉钉/飞书/通用 Webhook、Server酱/PushPlus），覆盖新片入库、低分享率防封拦截、馒头限流告警与每日上传达上限四大事件（内置防刷屏冷却），系统设置页新增「消息通知推送」配置卡片与一键「发送测试消息」按钮 |
 
 ---
 

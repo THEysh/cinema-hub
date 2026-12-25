@@ -64,6 +64,17 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("streamer_url", "STREAM_INTERNAL", "http://streamer:8900", False, "url"),
     # 6. 字幕补全（OpenSubtitles）
     ("os_api_key", "OS_API_KEY", "", True, "str"),
+    # 7. 多通道消息通知推送（Telegram / Bark / Webhook / Server酱）
+    ("notify_tg_bot_token", "NOTIFY_TG_BOT_TOKEN", "", True, "str"),
+    ("notify_tg_chat_id", "NOTIFY_TG_CHAT_ID", "", False, "str"),
+    ("notify_tg_api_base", "NOTIFY_TG_API_BASE", "", False, "url"),
+    ("notify_bark_url", "NOTIFY_BARK_URL", "", True, "url"),
+    ("notify_webhook_url", "NOTIFY_WEBHOOK_URL", "", True, "url"),
+    ("notify_sckey", "NOTIFY_SCKEY", "", True, "str"),
+    ("notify_on_organize", "NOTIFY_ON_ORGANIZE", "1", False, "str"),
+    ("notify_on_ratio_block", "NOTIFY_ON_RATIO_BLOCK", "1", False, "str"),
+    ("notify_on_throttle", "NOTIFY_ON_THROTTLE", "1", False, "str"),
+    ("notify_on_daily_ul_cap", "NOTIFY_ON_DAILY_UL_CAP", "1", False, "str"),
 ]
 
 FIELD_MAP = {k: (env, default, secret, kind) for k, env, default, secret, kind in FIELD_SPECS}

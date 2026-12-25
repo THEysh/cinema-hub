@@ -16,13 +16,14 @@ COPY tools/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY tools/*.py tools/sw.js tools/VERSION /app/
+COPY tools/routes /app/routes
 COPY tools/pt_sites /app/pt_sites
 COPY tools/streamerlib /app/streamerlib
 COPY tools/static /app/static
 COPY --from=web-builder /tools/web-dist /app/web-dist
 
 # APP_VERSION 放在所有 COPY 之后，避免每次发版破坏前面 60MB+ 依赖层缓存
-ARG APP_VERSION=2.8.0
+ARG APP_VERSION=2.9.0
 ENV APP_VERSION=${APP_VERSION}
 
 EXPOSE 8899

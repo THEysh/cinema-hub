@@ -544,7 +544,7 @@ def _mteam_get_ip(ip, host, path, ctx, per, abort=None):
         if abort is not None and abort.is_set():
             raise RuntimeError(f"{ip} 已被更快的 IP 抢先，未发请求")
         head = [f"GET {path} HTTP/1.1", f"Host: {host}",
-                f"User-Agent: {UA}", "Accept: */*",
+                f"User-Agent: {_rt.UA}", "Accept: */*",
                 "Accept-Encoding: identity", "Connection: close"]
         tls.sendall(("\r\n".join(head) + "\r\n\r\n").encode())
         buf = _rt.pt_read_http_response(tls, max_bytes=64 * 1024 * 1024)
@@ -659,6 +659,16 @@ def _mteam_call_once(path, payload=None, form=None, timeout=12):
             _throttle_save()
             print(f"[find-helper] 馒头限流第 {_mteam_throttle_level} 次命中，"
                   f"本地静默 {int(cool)}s（站方原文：{msg}）", flush=True)
+            try:
+                import notifier
+                notifier.send(
+                    "throttle",
+                    "馒头接口触发限流",
+                    f"连续第 {_mteam_throttle_level} 次命中限流，本地已静默 {_human_sec(cool)}。\n站方提示：{msg}",
+                    cooldown=1800,
+                )
+            except Exception:      # noqa: BLE001
+                pass
             raise MteamThrottled(
                 f"馒头接口限流（连续第 {_mteam_throttle_level} 次），"
                 f"本地暂停请求 {_human_sec(cool)}")

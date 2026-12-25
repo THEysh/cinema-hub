@@ -808,7 +808,22 @@ def set_seed_aligner(fn):
 
 def _align_seed_after_organize(rec):
     """入库后把 qB 的落点对齐一次（后台线程，失败绝不影响入库）。"""
-    if not _seed_aligner or not isinstance(rec, dict) or not rec.get("ok"):
+    if not isinstance(rec, dict) or not rec.get("ok"):
+        return
+    try:
+        import notifier
+        title = str(rec.get("title") or os.path.basename(str(rec.get("src") or "")) or "新资源")
+        year = f" ({rec.get('year')})" if rec.get("year") else ""
+        kind = {"movie": "电影", "tv": "剧集", "adult": "成人"}.get(str(rec.get("kind") or ""), "影视")
+        n_files = len(rec.get("files") or [])
+        notifier.send(
+            "organize",
+            f"新片入库：{title}{year}",
+            f"分类：{kind}" + (f" · 入库 {n_files} 个文件" if n_files else ""),
+        )
+    except Exception:                              # noqa: BLE001
+        pass
+    if not _seed_aligner:
         return
     def _run():
         # ★ 线程里的异常不会传回调用方，Python 只会往 stderr 甩一段 traceback

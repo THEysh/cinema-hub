@@ -2425,15 +2425,21 @@ def _check_mteam_ratio_guard(tid, is_free_hint=None):
                 return None
         except Exception:      # noqa: BLE001
             pass
+    msg = (
+        f"当前馒头分享率 {cur_ratio:.2f} 低于防封号保护线 {min_ratio:.2f}，"
+        "已禁止下载收费资源（免费种与刷流不受影响）"
+    )
+    try:
+        import notifier
+        notifier.send("ratio_block", "低分享率防封号拦截", msg, cooldown=600)
+    except Exception:      # noqa: BLE001
+        pass
     return {
         "ok": False,
         "code": "ratio_guard_blocked",
         "ratio": round(cur_ratio, 3),
         "min_ratio": round(min_ratio, 2),
-        "error": (
-            f"当前馒头分享率 {cur_ratio:.2f} 低于防封号保护线 {min_ratio:.2f}，"
-            "已禁止下载收费资源（免费种与刷流不受影响）"
-        ),
+        "error": msg,
     }
 
 
@@ -2815,268 +2821,22 @@ if not organizer.TMDB_API_KEY:
     print("[find-helper] 未配置 TMDB_API_KEY：海报/简介识别会全部失败", flush=True)
 
 
-def _tmdb_key():
-    """当前该用的 key（每次现读：轮换会改 organizer.TMDB_API_KEY）。"""
-    return organizer.TMDB_API_KEY
+# TMDB 多语言片名识别与查询已抽离至 tools/tmdb_client.py
+import tmdb_client as _tmdb_client
+_tmdb_client.bind_runtime(sys.modules[__name__])
+_tmdb_key = _tmdb_client._tmdb_key
+CJK = _tmdb_client.CJK
+has_cjk = _tmdb_client.has_cjk
+_sim = _tmdb_client._sim
+tmdb_lookup = _tmdb_client.tmdb_lookup
+_TMDB_POOL = _tmdb_client._TMDB_POOL
+_WARM_POOL = _tmdb_client._WARM_POOL
+_WARM_ON = _tmdb_client._WARM_ON
+_tmdb_pool_json = _tmdb_client._tmdb_pool_json
+_tmdb_get = _tmdb_client._tmdb_get
+_tmdb_multi = _tmdb_client._tmdb_multi
 
 
-CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-
-
-def has_cjk(text):
-    return bool(CJK.search(text or ""))
-
-
-def _sim(a, b):
-    """两个名字的相似度，0~1（归一化后比较）。"""
-    a, b = _norm(a), _norm(b)
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    if a in b or b in a:
-        return 0.92
-    return difflib.SequenceMatcher(None, a, b).ratio()
-
-
-# TMDB 查询走固定小线程池：双语搜索 + 几个详情请求互相独立，串行会让详情卡
-# 等上 10 秒，并行后基本等于单次请求的耗时。
-# ★ 4 个 worker 不够用（2026-11-03 实测）：单个 meta_lookup 一次要占 4~5 个任务
-#   （alts 1 + 中英双语 search 2 + 详情 1~2），池子只有 4 个 → 自己跟自己抢；
-#   而 warm_top_meta 还会一次丢 6 个 meta_lookup（≈30 个任务）进来。
-#   实测冷请求 无主之地 3.1s / 沙丘 13.4s，大半时间是在排队而不是在等网络。
-#   这些都是纯网络等待任务，16 个线程毫无压力；底层 organizer 只有 8 条
-#   keep-alive 连接，借不到就新建、用完即关，不会把 TMDB 打爆。
-_TMDB_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="tmdb")
-
-# 后台预热池：搜索一回来就把 Top 命中片的识别结果算好塞进缓存，
-# 用户点开详情卡时直接命中缓存、秒出海报/简介，不用再现场等 TMDB。
-_WARM_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="warm")
-# 预热开关：TMDB 共享 key 有频率上限，极端情况下可设 FINDER_WARM=0 关掉。
-_WARM_ON = os.environ.get("FINDER_WARM", "1") not in ("0", "false", "no")
-
-
-def tmdb_lookup(q, timeout=12, retries=3, year_hint=None, need_ja=True, probe=None):
-    """返回最佳匹配：{zh, en, ja, year, kind, tmdb_id, overview, vote_average}；失败返回 None。
-
-    timeout/retries 可调：流式搜索里 TMDB 只用来补英/日文扩展词，不该为它等太久。
-
-    ja 通过 alternative_titles 的 JP 别名获取，供日文源（Nyaa）检索，
-    能命中大量以日文原名命名的生肉/字幕资源。
-
-    不再盲取 results[0]：先按与查询词的相似度挑条目，相似度过低直接放弃。
-    否则像「空枪」这种 TMDB 数据里英文名只有一个字母的片子，会拿 "V"
-    去搜出一堆 VisionQuest，把真正相关的结果全冲掉。
-
-    year_hint：片名解析出的年份，用于在候选里优先挑同年的（同名电影/剧集区分）。
-
-    中英双语各搜一次再按 (media_type, id) 合并后才打分，这点很关键：
-    TMDB 上 original_language=zh 的条目（国产剧/国漫、如「凡人修仙传」），
-    无论 language 参数是 zh-CN 还是 en-US，name/original_name 回来的都可能是中文，
-    而英文源给出的种子名是 "A Record of a Mortal's Journey to Immortality"。
-    只搜单一语言时二者归一化了毫无重叠、相似度为 0，会被当成「不相关」直接放弃
-    ——这就是「海报/简介识别不出来」的主因。
-    """
-    base = f"https://{TMDB_DOMAIN}/3"
-    # 阶段 1：中英双语搜索并行发出，再合并结果
-    search_futs = {lang: _TMDB_POOL.submit(_tmdb_multi, q, lang, timeout, retries)
-                   for lang in ("en-US", "zh-CN")}
-    merged, answered = {}, False
-    zh_results = []                 # zh-CN 原始结果，用来出「不是这部？」候选
-    for lang, fut in search_futs.items():
-        try:
-            res = fut.result()
-        except Exception:       # noqa: BLE001
-            res = None
-        if res is None:
-            continue
-        answered = True
-        if lang == "zh-CN":
-            zh_results = res
-        for r in res[:10]:
-            mt = r.get("media_type")
-            if mt not in ("movie", "tv") or not r.get("id"):
-                continue
-            slot = merged.setdefault((mt, r["id"]), {"item": r, "names": [], "by_lang": {}})
-            slot["by_lang"].setdefault(lang, r)
-            for f in ("title", "name", "original_title", "original_name"):
-                v = (r.get(f) or "").strip()
-                if v and v not in slot["names"]:
-                    slot["names"].append(v)
-    if not answered:            # 两种语言都请求失败
-        # probe 用来把「网络失败」和「确实没有这部片」区分开：前者绝不能写进
-        # 负缓存，否则一次跨境抖动就让这个片名永久钉成「未识别」（见 meta_lookup）。
-        # 这里**只**标 answered，不动 definitive —— 同一片名会连查几轮，
-        # 后面某一轮网络抖一下不该抹掉前面已经拿到的结论。
-        if probe is not None:
-            probe["answered"] = False
-        return None
-
-    if probe is not None:
-        probe["answered"] = True     # 网络通了，后面的 Conclusion 都算「有结论」
-        probe["definitive"] = True
-    best, best_sim, best_slot = None, 0.0, {}
-    for slot in merged.values():
-        r = slot["item"]
-        s = max((_sim(q, n) for n in slot["names"]), default=0.0)
-        # 年份匹配的候选额外加分，确保同名片能选对年份
-        if year_hint:
-            ry = (r.get("release_date") or r.get("first_air_date") or "")[:4]
-            if ry == year_hint:
-                s += 0.2
-        if s > best_sim:
-            best, best_sim, best_slot = r, s, slot
-    if not best or best_sim < 0.55:
-        return None
-
-    tmdb_id, kind = best.get("id"), best.get("media_type")
-    # 标题按来源语言挑：zh-CN 那次命中就直接用它的名字，省掉一次详情请求
-    zh_item = best_slot.get("by_lang", {}).get("zh-CN") or {}
-    en_item = best_slot.get("by_lang", {}).get("en-US") or {}
-    zh = zh_item.get("title") or zh_item.get("name") or best.get("title") or best.get("name") or q
-    en = (en_item.get("title") or en_item.get("name")
-          or best.get("original_title") or best.get("original_name") or "")
-    ja = ""
-    year = (best.get("release_date") or best.get("first_air_date") or "")[:4]
-    overview = best.get("overview") or ""
-    vote_average = best.get("vote_average")
-    # ★ 用 w342 而非 w200：和发现页列表（organizer 里同用 w342）共用同一个
-    #   _POSTER_CACHE key。以前是 w200，同一张海报在发现页缓存过，搜索卡还要
-    #   再拉一遍 —— 尺寸不同 = 缓存完全不复用。多 16KB 换「第二次秒出」值得。
-    poster = (f"https://image.tmdb.org/t/p/w342{best['poster_path']}"
-              if best.get("poster_path") else "")
-    seasons = episodes = None
-
-    # 阶段 2：详情请求并行（都只依赖 tmdb_id：中文详情、英文名、日文别名）
-    # need_ja 为 False 时（详情卡场景）省掉 alternative_titles 这一次请求。
-    #
-    # ★ 中文详情不是无条件要的：搜索结果已经带了 title/overview/poster/
-    #   vote_average/media_type，详情卡要展示的字段一个不缺；详情只多出
-    #   「剧集的季集数」和「zh-CN 没命中时的中文名」。以前无条件请求，
-    #   等于每点开一张卡都白付一个跨境往返（0.5s 起，网络差时 2~3s）。
-    jobs = {}
-    if kind == "tv" or not zh_item.get("title") or not overview:
-        jobs["zh"] = _TMDB_POOL.submit(
-            _tmdb_get, f"{kind}/{tmdb_id}?language=zh-CN", timeout)
-    if not en or has_cjk(en):
-        jobs["en"] = _TMDB_POOL.submit(
-            _tmdb_get, f"{kind}/{tmdb_id}?language=en-US", timeout)
-    if need_ja:
-        jobs["ja"] = _TMDB_POOL.submit(
-            _tmdb_get, f"{kind}/{tmdb_id}/alternative_titles", timeout)
-
-    def _done(k):
-        fut = jobs.get(k)
-        if fut is None:
-            return None
-        try:
-            return fut.result()
-        except Exception:       # noqa: BLE001
-            return None
-
-    alt = _done("zh")
-    if alt:
-        zh = alt.get("title") or alt.get("name") or zh
-        overview = alt.get("overview") or overview
-        if not poster and alt.get("poster_path"):
-            poster = f"https://image.tmdb.org/t/p/w342{alt['poster_path']}"
-        if kind == "tv":
-            seasons = alt.get("number_of_seasons")
-            episodes = alt.get("number_of_episodes")
-    alt_en = _done("en")
-    if alt_en:                  # 原名可能仍是中文（国产片），需要有英文检索别名
-        en = alt_en.get("title") or alt_en.get("name") or en
-    at = _done("ja")
-    for t in ((at or {}).get("titles") or (at or {}).get("results") or []):
-        if t.get("iso_3166_1") == "JP" and t.get("title"):
-            ja = t["title"]
-            break
-
-    # 「不是这部？」的候选直接复用上面 zh-CN 那次搜索的结果。
-    # ★ 以前详情卡另外发一次 _meta_alts()，查询词和语言跟这里**一模一样**，
-    #   纯重复请求；一次 meta_lookup 因此要打 3 个 search/multi，
-    #   而总耗时取决于最慢那个 —— 白付了 1/3 的等待。
-    cands = []
-    for r in zh_results[:8]:
-        if r.get("media_type") not in ("movie", "tv"):
-            continue
-        _z = r.get("title") or r.get("name") or ""
-        if not _z:
-            continue
-        cands.append({
-            "tmdb_id": r.get("id"),
-            "kind": r.get("media_type"),
-            "title": _z,
-            "year": (r.get("release_date") or r.get("first_air_date") or "")[:4],
-            "poster": (f"https://image.tmdb.org/t/p/w200{r['poster_path']}"
-                       if r.get("poster_path") else ""),
-        })
-        if len(cands) >= 4:
-            break
-
-    return {"zh": zh, "en": en or zh, "ja": ja, "year": year,
-            "overview": overview, "vote_average": vote_average,
-            "kind": "movie" if kind == "movie" else "tv",
-            "tmdb_id": tmdb_id, "poster": poster,
-            "seasons": seasons, "episodes": episodes,
-            "candidates": cands}
-
-
-# ★ 详情卡为什么慢（2026-11-03 实测定位）：
-#   发现页走 organizer._tmdb_get_json（8 条 keep-alive + gzip），单请求 ~0.5s；
-#   而这一段原来用 fetch(opener=TMDB_OPENER)，urllib 不复用连接，**每次请求都重新
-#   TCP+TLS 握手**，单请求 2.6s。详情卡一次要打 4~5 个 TMDB 请求（alts 1 + 双语搜索 2
-#   + 详情 1~2），冷启动实测 无主之地 3.1s / 沙丘 13.4s / 奥本海默 5.3s。
-#   同一条 TMDB 链路不该有两套速度，统一到 organizer 的池子。
-def _tmdb_pool_json(path, timeout, retries=1):
-    """把 "tv/123?language=zh-CN" 这类 path 交给 organizer 的连接池通道取 JSON。
-
-    organizer 不可用时（未配 key）返回 None，调用方自行降级。
-    """
-    try:
-        if not organizer.TMDB_API_KEY:
-            return None
-        p, _, qs = path.partition("?")
-        params = dict(urllib.parse.parse_qsl(qs)) if qs else {}
-        d, _err = organizer._tmdb_get_json(
-            p + "?" + organizer._tmdb_qs(params),
-            timeout=timeout, retries=max(1, retries))
-        return d if isinstance(d, dict) else None
-    except Exception:           # noqa: BLE001 —— 池子这条路不通就交给上层降级
-        return None
-
-
-def _tmdb_get(path, timeout, retries=1):
-    """TMDB 单个 GET（path 形如 "tv/123?language=zh-CN"）；失败返回 None。"""
-    d = _tmdb_pool_json(path, timeout, retries)
-    if d is not None:
-        return d
-    # 兜底：organizer 通道不可用时仍走原 urllib（慢但能通）
-    sep = "&" if "?" in path else "?"
-    url = f"https://{TMDB_DOMAIN}/3/{path}{sep}api_key={_tmdb_key()}"
-    try:
-        return json.loads(fetch(url, timeout=timeout, retries=retries,
-                                opener=TMDB_OPENER).decode("utf-8", "ignore"))
-    except Exception:           # noqa: BLE001
-        return None
-
-
-def _tmdb_multi(q, lang, timeout, retries):
-    """search/multi 单次请求；网络失败返回 None（区别于「搜到了但 0 条」）。"""
-    d = _tmdb_pool_json(
-        "search/multi?" + urllib.parse.urlencode(
-            {"query": q, "language": lang, "include_adult": "false"}),
-        timeout, retries)
-    if d is not None:
-        return d.get("results") or []
-    url = (f"https://{TMDB_DOMAIN}/3/search/multi?api_key={_tmdb_key()}&language={lang}"
-           f"&include_adult=false&query={urllib.parse.quote(q)}")
-    try:
-        data = json.loads(fetch(url, timeout=timeout, retries=retries,
-                                opener=TMDB_OPENER).decode("utf-8", "ignore"))
-    except Exception:           # noqa: BLE001
-        return None
-    return data.get("results") or []
 
 
 # ---------------------------------------------------------------- 种子名解析（详情卡用）
@@ -10391,66 +10151,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(out)
             return
 
-        if path == "/api/brush/netcheck":
-            try:
-                _force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(brush.netcheck(force=_force))
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
-        if path == "/api/brush/qb-tune":
-            try:
-                self._json(brush.qb_tune_inspect())
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
-        if path == "/api/brush/status":
-            try:
-                st = brush.status()
-                # 「过去 10 分钟真实发了几个馒头请求」—— 排查限流时说数，不靠猜。
-                # 正常情况刷流一轮只该有 1 个请求（分区交替），明显更多就说明
-                # 又有地方在放大请求了。
-                try:
-                    st["mteam_req"] = mteam_req_stats()
-                except Exception:      # noqa: BLE001
-                    pass
-                # 馒头保活登录的状态（见 tools/mteam_login.py）：卡片随刷流页
-                # 一起刷新，省掉页面再开一条轮询。纯内存读，不打网络。
-                try:
-                    st["mteam_login"] = mteam_login.status()
-                except Exception:      # noqa: BLE001
-                    pass
-                self._json(st)
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
-        if path == "/api/brush/candidates":
-            # 候选池：默认复用 brush 内部的 60 秒缓存（切页秒开），只有显式带 ?force=1
-            # （用户手动点「刷新」）才跳过打分缓存重算；带 ?all=1 时保留同批缓存里的全部免费种。
-            try:
-                _force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                _all = (qs.get("all") or [""])[0] in ("1", "true", "yes")
-                rows = brush.candidates(force=_force, include_all=_all)
-                left, level = mteam_throttle_state()
-                if left > 0 and not rows:
-                    self._json({"rows": [], "error": "馒头限流中",
-                                "retry_after": int(round(left)),
-                                "level": level}, 429)
-                    return
-                strict_cnt = sum(1 for r in rows if r.get("strict", True))
-                self._json({"rows": rows, "count": len(rows), "strict_count": strict_cnt,
-                            "pages": brush.pages_loaded()})
-            except MteamThrottled as exc:
-                left, level = mteam_throttle_state()
-                self._json({"rows": [], "error": str(exc),
-                            "retry_after": int(round(left)),
-                            "level": level}, 429)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"rows": [], "error": f"{type(exc).__name__}: {exc}"}, 502)
-            return
+        if path.startswith("/api/brush/"):
+            from routes import brush_routes
+            if brush_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
 
         if path == "/api/mteam/account":
             try:
@@ -10467,83 +10171,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
-        if path == "/api/mteam/cards/overview":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_overview(force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
+        if path.startswith("/api/mteam/cards/"):
+            from routes import cards_routes
+            if cards_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
 
-        if path == "/api/mteam/cards/inventory":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                page = int((qs.get("page") or ["1"])[0] or 1)
-                size = int((qs.get("size") or ["50"])[0] or 50)
-                rarity = (qs.get("rarity") or [""])[0]
-                kw = (qs.get("keyword") or [""])[0]
-                only_tr = (qs.get("only_tradeable") or [""])[0] in ("1", "true", "yes")
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_inventory(page=page, size=size, rarity=rarity, keyword=kw, only_tradeable=only_tr, force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if path == "/api/mteam/cards/market":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                page = int((qs.get("page") or ["1"])[0] or 1)
-                size = int((qs.get("size") or ["50"])[0] or 50)
-                rarity = (qs.get("rarity") or [""])[0]
-                kw = (qs.get("keyword") or [""])[0]
-                sort = (qs.get("sort") or [""])[0]
-                side = (qs.get("side") or [""])[0]
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_market(page=page, size=size, rarity=rarity, keyword=kw, sort=sort, side=side, force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if path == "/api/mteam/cards/orderbook":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                fid = (qs.get("filmId") or [""])[0]
-                rar = (qs.get("rarity") or [""])[0]
-                prov = (qs.get("provenance") or ["real"])[0] or "real"
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_orderbook(fid, rar, prov, force=force))
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if path == "/api/mteam/cards/myorders":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                page = int((qs.get("page") or ["1"])[0] or 1)
-                size = int((qs.get("size") or ["50"])[0] or 50)
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_my_orders(page=page, size=size, force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if path == "/api/mteam/cards/batch-status":
-            self._json({"ok": True, "batch": mteam_cards.get_batch_status()})
-            return
-
-        if path == "/api/mteam/cards/rarity-avg":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                raw_r = (qs.get("rarities") or [""])[0]
-                rars = [x.strip().upper() for x in raw_r.split(",") if x.strip()] if raw_r else None
-                force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
-                self._json(mteam_cards.get_rarity_floors(rarities=rars, force=force))
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
+        if path.startswith("/api/notify/"):
+            from routes import notify_routes
+            if notify_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
 
         if path == "/api/hot":
             # 热门页的单个榜单。前端每个板块一次请求、滚到才拉（见 loadHotBoard），
@@ -11827,11 +11463,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(out, code)
             return
 
-        if parsed.path == "/api/brush/candidates/more":
-            mode = (payload.get("mode") or "normal").strip()
-            res = brush.candidates_more(mode)
-            self._json(res, 200 if res.get("ok") else 400)
-            return
+        if parsed.path.startswith("/api/brush/"):
+            from routes import brush_routes
+            if brush_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
+
+        if parsed.path.startswith("/api/mteam/cards/"):
+            from routes import cards_routes
+            if cards_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
+
+        if parsed.path.startswith("/api/notify/"):
+            from routes import notify_routes
+            if notify_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
 
         if parsed.path == "/api/subs/dryrun":
             self._json(subscribe.dryrun_preview(payload))
@@ -12321,21 +11966,6 @@ class Handler(BaseHTTPRequestHandler):
                             "error": f"{type(exc).__name__}: {exc}"}, 502)
             return
 
-        if parsed.path == "/api/brush/netcheck":
-            try:
-                self._json(brush.netcheck(force=True))
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
-        if parsed.path == "/api/brush/qb-tune":
-            try:
-                keys = payload.get("keys") if isinstance(payload.get("keys"), list) else None
-                self._json(brush.qb_tune_apply(keys=keys))
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
         if parsed.path == "/api/qb/fix_iface":
             try:
                 self._json(brush.fix_qb_iface())
@@ -12368,38 +11998,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
             return
 
-        if parsed.path == "/api/brush/config":
-            # 前端既可能发 {"config": {...}} 也可能直接发扁平对象，两种都收
-            patch = payload.get("config") if isinstance(payload.get("config"), dict) \
-                else payload
-            self._json(brush.set_config(patch))
-            return
-
-        if parsed.path == "/api/brush/add":
-            # disk/subdir 可选：不传就是老行为（按配额自动挑盘）。
-            ok, msg = brush.add(str(payload.get("tid") or "").strip(), by="manual",
-                                disk=payload.get("disk"),
-                                subdir=str(payload.get("subdir") or ""))
-            self._json({"ok": ok, "msg": msg, "error": "" if ok else msg},
-                       200 if ok else 400)
-            return
-
-        if parsed.path == "/api/brush/drop":
-            ok, msg = brush.drop(str(payload.get("hash") or "").strip())
-            self._json({"ok": ok, "msg": msg, "error": "" if ok else msg},
-                       200 if ok else 400)
-            return
-
-        if parsed.path == "/api/brush/keep":
-            # 保留（下完自动转正入库）：{hash, cat} 标记；{hash, off:true} 取消。
-            h = str(payload.get("hash") or "").strip()
-            if payload.get("off"):
-                code, out = brush.keep_unmark(h)
-            else:
-                code, out = brush.keep_mark(h, payload.get("cat"))
-            self._json(out, code)
-            return
-
         if parsed.path == "/api/mteam/login":
             # 手动「立即登录」。真登录走后台线程（馒头慢的时候一个请求要十几秒，
             # 不能让页面按钮一直转圈）；结果由 status 轮询刷出来。
@@ -12419,94 +12017,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(exc)
                 return
             self._json(res, 200 if res.get("ok") else 400)
-            return
-
-        if parsed.path == "/api/mteam/cards/sell":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.sell_card(payload.get("cardId"), payload.get("netPrice"))
-                self._json(res)
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if parsed.path == "/api/mteam/cards/sell-batch":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.start_batch_sell(
-                    payload.get("items") or [],
-                    undercut=payload.get("undercut", 0),
-                )
-                self._json(res)
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 409)
-            return
-
-        if parsed.path == "/api/mteam/cards/reprice-batch":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.start_batch_reprice(
-                    payload.get("orders") or [],
-                    undercut=payload.get("undercut", 0),
-                )
-                self._json(res)
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 409)
-            return
-
-        if parsed.path == "/api/mteam/cards/batch-stop":
-            self._json(mteam_cards.stop_batch_sell())
-            return
-
-        if parsed.path == "/api/mteam/cards/buy":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.buy_card(
-                    payload.get("filmId"),
-                    payload.get("rarity"),
-                    payload.get("price"),
-                    provenance=payload.get("provenance") or "real",
-                    order_id=payload.get("orderId") or 0,
-                )
-                self._json(res)
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if parsed.path == "/api/mteam/cards/cancel":
-            try:
-                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.cancel_order(payload.get("orderId"))
-                self._json(res)
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-            except Exception as exc:      # noqa: BLE001
-                self._json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if parsed.path == "/api/brush/clean":
-            try:
-                n = brush.clean()
-                self._json({"ok": True, "acted": n, "status": brush.status()})
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
-            return
-
-        # 对账 + 清残留。dry=true 只报告不动手（前端先给用户看清单再确认）。
-        if parsed.path == "/api/brush/gc":
-            try:
-                rep = brush.gc(dry=bool(payload.get("dry", True)))
-                self._json(dict(rep, ok=not rep.get("error")))
-            except Exception as exc:      # noqa: BLE001
-                self._err(exc)
             return
 
         # ---------------------------------------------------------- 种子守护

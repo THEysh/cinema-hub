@@ -143,6 +143,13 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(ov.get("ok"))
 
+    def test_notify_status_smoke(self):
+        code, st = self._get_json("/api/notify/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(st.get("ok"))
+        self.assertIn("channels", st)
+        self.assertIn("events", st)
+
 
 if __name__ == "__main__":
     unittest.main()

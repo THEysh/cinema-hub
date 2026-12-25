@@ -29,6 +29,7 @@ import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
 import { QbSettingsCard } from '@/components/shared/QbSettingsCard'
 import { MteamGuideModal } from '@/components/shared/MteamGuideModal'
 import { VersionUpdateCard } from '@/components/admin/VersionUpdateCard'
+import { NotifySettingsCard } from '@/components/admin/NotifySettingsCard'
 
 type TestTarget = 'qb' | 'jellyfin' | 'tmdb' | 'mteam' | 'mteam_login'
 
@@ -663,6 +664,13 @@ export function SettingsSection() {
 
       {/* qBittorrent Download Speed, Queue & PT Settings (synced with Brush Center) */}
       <QbSettingsCard />
+
+      {/* Multi-Channel Push Notification Settings */}
+      <NotifySettingsCard
+        form={form}
+        setVal={setVal}
+        renderSecretInput={renderSecretInput}
+      />
 
       {dirty && (
         <div className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-blue-500/35 bg-[#111520]/95 px-4 py-3 shadow-2xl backdrop-blur-md">
