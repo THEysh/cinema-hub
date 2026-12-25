@@ -134,17 +134,24 @@ export function MteamCardsSection() {
   const [obTradePrice, setObTradePrice] = useState('')
   // Unified dark ConfirmDialog state (replaces all native window.confirm calls)
   const [confirmAct, setConfirmAct] = useState<CardConfirmState | null>(null)
+  // Manual refresh triggers backend force=1 to bypass server TTL cache
+  const forceMapRef = useRef<Record<string, boolean>>({})
+  const takeForce = (key: string) => {
+    const v = Boolean(forceMapRef.current[key])
+    if (v) delete forceMapRef.current[key]
+    return v
+  }
 
   const overviewQ = useQuery({
     queryKey: ['mteam-cards-overview'],
-    queryFn: () => api.mteamCardsOverview(false),
+    queryFn: () => api.mteamCardsOverview(takeForce('overview')),
     staleTime: 20_000,
     retry: false,
   })
 
   const rarityFloorQ = useQuery({
     queryKey: ['mteam-cards-rarity-floors'],
-    queryFn: () => api.mteamCardsRarityFloors(false),
+    queryFn: () => api.mteamCardsRarityFloors(takeForce('rarity')),
     enabled: view === 'inventory' || view === 'orders',
     staleTime: 120_000,
     retry: false,
@@ -159,6 +166,7 @@ export function MteamCardsSection() {
         rarity,
         keyword: keyword.trim(),
         only_tradeable: onlyTradeable,
+        force: takeForce('inventory'),
       }),
     enabled: view === 'inventory',
     staleTime: 10_000,
@@ -174,6 +182,7 @@ export function MteamCardsSection() {
         rarity,
         keyword: keyword.trim(),
         sort: marketSort,
+        force: takeForce('market'),
       }),
     enabled: view === 'market',
     staleTime: 20_000,
@@ -182,7 +191,7 @@ export function MteamCardsSection() {
 
   const ordersQ = useQuery({
     queryKey: ['mteam-cards-orders', page],
-    queryFn: () => api.mteamCardsMyOrders(page, 50),
+    queryFn: () => api.mteamCardsMyOrders(page, 50, takeForce('orders')),
     enabled: view === 'orders',
     staleTime: 10_000,
     retry: false,
@@ -212,15 +221,29 @@ export function MteamCardsSection() {
   useEffect(() => {
     const cur = batchJob?.state
     if (prevBatchStateRef.current === 'running' && cur && cur !== 'running') {
+      forceMapRef.current.overview = true
+      forceMapRef.current.inventory = true
+      forceMapRef.current.orders = true
+      forceMapRef.current.market = true
+      forceMapRef.current.rarity = true
       void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
       void qc.invalidateQueries({ queryKey: ['mteam-cards-inventory'] })
       void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-market'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-floors'] })
     }
     prevBatchStateRef.current = cur
   }, [batchJob?.state, qc])
   const rarityMap = rarityFloorQ.data?.rarities || {}
 
-  const refreshCurrent = (includeRarity = true) => {
+  const refreshCurrent = (includeRarity = true, forceBackend = false) => {
+    if (forceBackend) {
+      forceMapRef.current.overview = true
+      forceMapRef.current.inventory = true
+      forceMapRef.current.market = true
+      forceMapRef.current.orders = true
+      if (includeRarity) forceMapRef.current.rarity = true
+    }
     void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
     void qc.invalidateQueries({ queryKey: ['mteam-cards-batch'] })
     if (view === 'inventory') {
@@ -230,7 +253,12 @@ export function MteamCardsSection() {
       }
     }
     if (view === 'market') void qc.invalidateQueries({ queryKey: ['mteam-cards-market'] })
-    if (view === 'orders') void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
+    if (view === 'orders') {
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
+      if (includeRarity) {
+        void qc.invalidateQueries({ queryKey: ['mteam-cards-rarity-floors'] })
+      }
+    }
   }
 
   const sellMut = useMutation({
@@ -511,16 +539,30 @@ export function MteamCardsSection() {
     })
   }
 
+  const isRefreshing =
+    overviewQ.isFetching ||
+    (view === 'inventory' && invQ.isFetching) ||
+    (view === 'market' && mktQ.isFetching) ||
+    (view === 'orders' && ordersQ.isFetching)
+
   const errMsg =
     overviewQ.data?.ok === false
       ? overviewQ.data.error
-      : view === 'inventory' && invQ.data?.ok === false
-        ? invQ.data.error
-        : view === 'market' && mktQ.data?.ok === false
-          ? mktQ.data.error
-          : view === 'orders' && ordersQ.data?.ok === false
-            ? ordersQ.data.error
-            : ''
+      : overviewQ.error instanceof Error
+        ? overviewQ.error.message
+        : view === 'inventory' && invQ.data?.ok === false
+          ? invQ.data.error
+          : view === 'inventory' && invQ.error instanceof Error
+            ? invQ.error.message
+            : view === 'market' && mktQ.data?.ok === false
+              ? mktQ.data.error
+              : view === 'market' && mktQ.error instanceof Error
+                ? mktQ.error.message
+                : view === 'orders' && ordersQ.data?.ok === false
+                  ? ordersQ.data.error
+                  : view === 'orders' && ordersQ.error instanceof Error
+                    ? ordersQ.error.message
+                    : ''
 
   return (
     <div className="space-y-4">
@@ -560,14 +602,14 @@ export function MteamCardsSection() {
         </div>
         <div className="flex items-center gap-2">
           <Badge variant="ok">复用 M-Team API Key · 免额外配置</Badge>
-          <Button size="sm" variant="secondary" onClick={() => refreshCurrent(true)}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新行情
+          <Button size="sm" variant="secondary" disabled={isRefreshing} onClick={() => refreshCurrent(true, true)}>
+            <RefreshCw className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin')} />
+            {isRefreshing ? '刷新中…' : '刷新行情'}
           </Button>
         </div>
       </div>
 
-      {/* Batch Sell Live Progress Banner */}
+      {/* Batch Sell / Reprice Live Progress Banner */}
       {batchJob && batchJob.state !== 'idle' && (
         <div
           className={cn(
@@ -584,12 +626,12 @@ export function MteamCardsSection() {
               {batchJob.state === 'running' && <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />}
               <span className="font-semibold">
                 {batchJob.state === 'running'
-                  ? `正在安全串行挂卖（${batchJob.done}/${batchJob.total}）：${batchJob.current}`
+                  ? `正在安全串行${batchJob.job_type === 'reprice' ? '一键降价' : '挂卖'}（${batchJob.done}/${batchJob.total}）：${batchJob.current}`
                   : batchJob.state === 'stopped'
-                    ? `已手动停止批量挂卖（已完成 ${batchJob.done}/${batchJob.total}）`
+                    ? `已手动停止${batchJob.job_type === 'reprice' ? '一键降价' : '批量挂卖'}（已完成 ${batchJob.done}/${batchJob.total}）`
                     : batchJob.state === 'error'
-                      ? batchJob.error || '批量挂卖已熔断停止'
-                      : `批量挂卖完成：成功 ${batchJob.ok_count} 张，跳过/失败 ${batchJob.fail_count} 张`}
+                      ? batchJob.error || '批量任务已熔断停止'
+                      : `${batchJob.job_type === 'reprice' ? '一键降价' : '批量挂卖'}完成：成功 ${batchJob.ok_count} 笔，失败 ${batchJob.fail_count} 笔`}
               </span>
             </div>
             {batchJob.state === 'running' && (

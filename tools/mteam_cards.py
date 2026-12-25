@@ -596,7 +596,7 @@ def sell_card(card_id: int, net_price: int, bypass_cooldown: bool = False) -> Di
     if not bypass_cooldown:
         _guard_write_rate()
     resp = _post_card_api("/pt-card/market/sell", {"cardId": cid, "netPrice": price})
-    _cache_invalidate_prefix("inv:", "myo:", "overview", "ob:")
+    _cache_invalidate_prefix("inv:", "myo:", "overview", "ob:", "market:", "rfloor:")
     return {
         "ok": True,
         "cardId": cid,
@@ -637,7 +637,7 @@ def cancel_order(order_id: int, bypass_cooldown: bool = False) -> Dict[str, Any]
     if not bypass_cooldown:
         _guard_write_rate()
     resp = _post_card_api("/pt-card/market/cancel", {"orderId": oid})
-    _cache_invalidate_prefix("inv:", "myo:", "overview", "ob:")
+    _cache_invalidate_prefix("inv:", "myo:", "overview", "ob:", "market:", "rfloor:")
     return {
         "ok": True,
         "orderId": oid,

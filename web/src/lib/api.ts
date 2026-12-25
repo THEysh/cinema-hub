@@ -1120,6 +1120,7 @@ export interface MteamCardRarityFloorResp {
 
 export interface MteamCardBatchJob {
   state: 'idle' | 'running' | 'done' | 'stopped' | 'error' | string
+  job_type?: 'sell' | 'reprice' | string
   total: number
   done: number
   ok_count: number
