@@ -13920,7 +13920,24 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/mteam/cards/sell-batch":
             try:
                 mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
-                res = mteam_cards.start_batch_sell(payload.get("items") or [])
+                res = mteam_cards.start_batch_sell(
+                    payload.get("items") or [],
+                    undercut=payload.get("undercut", 0),
+                )
+                self._json(res)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:      # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 409)
+            return
+
+        if parsed.path == "/api/mteam/cards/reprice-batch":
+            try:
+                mteam_cards.configure(key_getter=lambda: MTEAM_API_KEY, hosts_getter=lambda: MTEAM_HOSTS)
+                res = mteam_cards.start_batch_reprice(
+                    payload.get("orders") or [],
+                    undercut=payload.get("undercut", 0),
+                )
                 self._json(res)
             except ValueError as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)

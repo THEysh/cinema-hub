@@ -95,6 +95,20 @@ type CardConfirmState =
       filmName: string
       price: number
     }
+  | {
+      kind: 'batch_reprice'
+      orders: Array<{
+        orderId: number
+        cardId: number
+        filmId: string
+        rarity: string
+        price: number
+        targetPrice: number
+        name: string
+      }>
+      undercut: number
+      modeDesc: string
+    }
 
 export function MteamCardsSection() {
   const qc = useQueryClient()
@@ -111,6 +125,10 @@ export function MteamCardsSection() {
   const [selectedIds, setSelectedIds] = useState<Record<number, true>>({})
   // Optional unified fixed override for batch sell
   const [batchFixedPrice, setBatchFixedPrice] = useState('')
+  // Undercut below rarity floor for one-click sell (默认 0)
+  const [sellUndercut, setSellUndercut] = useState('0')
+  // Undercut below rarity floor for one-click reprice on open sell orders (默认 0)
+  const [repriceUndercut, setRepriceUndercut] = useState('0')
   // Orderbook modal target
   const [obTarget, setObTarget] = useState<OrderbookTarget | null>(null)
   const [obTradePrice, setObTradePrice] = useState('')
@@ -127,7 +145,7 @@ export function MteamCardsSection() {
   const rarityFloorQ = useQuery({
     queryKey: ['mteam-cards-rarity-floors'],
     queryFn: () => api.mteamCardsRarityFloors(false),
-    enabled: view === 'inventory',
+    enabled: view === 'inventory' || view === 'orders',
     staleTime: 120_000,
     retry: false,
   })
@@ -232,17 +250,19 @@ export function MteamCardsSection() {
   })
 
   const batchSellMut = useMutation({
-    mutationFn: (
+    mutationFn: (payload: {
       items: Array<{
         cardId: number
         netPrice?: number
         pricingMode?: 'fixed' | 'rarity_floor'
+        undercut?: number
         filmId?: string
         rarity?: string
         provenance?: string
         name?: string
-      }>,
-    ) => api.mteamCardsSellBatch(items),
+      }>
+      undercut: number
+    }) => api.mteamCardsSellBatch(payload.items, payload.undercut),
     onSuccess: (r) => {
       toast.success(r.msg || '已启动安全串行批量挂卖')
       setSelectedIds({})
@@ -250,6 +270,28 @@ export function MteamCardsSection() {
       void qc.invalidateQueries({ queryKey: ['mteam-cards-batch'] })
     },
     onError: (e: Error) => toast.error(e.message || '启动批量挂卖失败'),
+  })
+
+  const repriceBatchMut = useMutation({
+    mutationFn: (payload: {
+      orders: Array<{
+        orderId: number
+        cardId?: number
+        filmId?: string
+        rarity?: string
+        price?: number
+        targetPrice?: number
+        name?: string
+      }>
+      undercut: number
+    }) => api.mteamCardsRepriceBatch(payload.orders, payload.undercut),
+    onSuccess: (r) => {
+      toast.success(r.msg || '已启动一键降价')
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-overview'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-batch'] })
+      void qc.invalidateQueries({ queryKey: ['mteam-cards-orders'] })
+    },
+    onError: (e: Error) => toast.error(e.message || '启动一键降价失败'),
   })
 
   const stopBatchMut = useMutation({
@@ -324,6 +366,47 @@ export function MteamCardsSection() {
     setObTradePrice(t.cardId ? sellPrices[t.cardId] || '' : '')
   }
 
+  const sellUndercutNum = Math.max(0, Math.round(Number(sellUndercut) || 0))
+  const repriceUndercutNum = Math.max(0, Math.round(Number(repriceUndercut) || 0))
+
+  const openSellOrders = useMemo(
+    () =>
+      orderRows.filter((o) => {
+        const st = o.status.toLowerCase()
+        return o.side === 'sell' && (st === 'open' || st === 'active')
+      }),
+    [orderRows],
+  )
+
+  const needRepriceOrders = useMemo(() => {
+    const out: Array<{
+      orderId: number
+      cardId: number
+      filmId: string
+      rarity: string
+      price: number
+      targetPrice: number
+      name: string
+    }> = []
+    for (const o of openSellOrders) {
+      const floor = rarityMap[o.rarity]?.floorAsk || 0
+      if (floor < 1) continue
+      const target = Math.max(1, floor - repriceUndercutNum)
+      if (o.price > target) {
+        out.push({
+          orderId: o.orderId,
+          cardId: o.cardId,
+          filmId: o.filmId,
+          rarity: o.rarity,
+          price: o.price,
+          targetPrice: target,
+          name: `${o.rarity} · ${o.filmName}`,
+        })
+      }
+    }
+    return out
+  }, [openSellOrders, rarityMap, repriceUndercutNum])
+
   const handleSmartSingleSell = (row: MteamCardInventoryRow) => {
     const manual = Math.round(Number(sellPrices[row.cardId] || 0))
     if (manual >= 1) {
@@ -343,13 +426,17 @@ export function MteamCardsSection() {
       toast.warning(`当前市场暂无「${row.rarity} 卡」在售挂单，请手动输入售价或先点「刷新行情」`)
       return
     }
+    const target = Math.max(1, rInfo.floorAsk - sellUndercutNum)
     setConfirmAct({
       kind: 'sell',
       cardId: row.cardId,
       rarity: row.rarity,
       filmName: row.filmName,
-      netPrice: rInfo.floorAsk,
-      pricingLabel: `${row.rarity} 卡当前在售最低价（地板价）`,
+      netPrice: target,
+      pricingLabel:
+        sellUndercutNum > 0
+          ? `${row.rarity} 卡最低价 ${rInfo.floorAsk.toLocaleString()} - ${sellUndercutNum}`
+          : `${row.rarity} 卡当前在售最低价（地板价）`,
     })
   }
 
@@ -396,7 +483,7 @@ export function MteamCardsSection() {
         }
         items.push({
           cardId: r.cardId,
-          netPrice: floor,
+          netPrice: Math.max(1, floor - sellUndercutNum),
           pricingMode: 'rarity_floor',
           filmId: r.filmId,
           rarity: r.rarity,
@@ -409,7 +496,9 @@ export function MteamCardsSection() {
     const modeDesc =
       fixedOverride >= 1
         ? `统一自定义售价 ${fixedOverride.toLocaleString()}`
-        : '按各稀有度当前市场在售最低价（地板价）'
+        : sellUndercutNum > 0
+          ? `按各稀有度当前最低价减 ${sellUndercutNum.toLocaleString()} 魔力`
+          : '按各稀有度当前市场在售最低价（地板价）'
     const highRareFloor = items.filter(
       (it) => it.pricingMode === 'rarity_floor' && ['SR', 'SSR', 'UR'].includes(it.rarity),
     )
@@ -649,25 +738,60 @@ export function MteamCardsSection() {
               <span className="text-[11px] text-slate-400">行内手填净价优先用手动价，留空默认按下方同类别地板价挂卖</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-[11px] tnum">
-              {rarityFloorQ.isLoading ? (
-                <span className="text-slate-500">正在读取各稀有度地板价…</span>
-              ) : (
-                (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
-                  const info = rarityMap[r]
-                  return (
-                    <span
-                      key={r}
-                      className="rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 px-2.5 py-1 text-slate-300"
-                    >
-                      {r} 卡最低：
-                      <strong className="text-emerald-300">
-                        {info?.floorAsk ? info.floorAsk.toLocaleString() : '无挂单'}
-                      </strong>
-                    </span>
-                  )
-                })
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] tnum">
+                {rarityFloorQ.isLoading ? (
+                  <span className="text-slate-500">正在读取各稀有度地板价…</span>
+                ) : (
+                  (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
+                    const info = rarityMap[r]
+                    const target = info?.floorAsk ? Math.max(1, info.floorAsk - sellUndercutNum) : 0
+                    return (
+                      <span
+                        key={r}
+                        className="rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 px-2.5 py-1 text-slate-300"
+                      >
+                        {r} 卡最低：
+                        <strong className="text-emerald-300">
+                          {info?.floorAsk ? info.floorAsk.toLocaleString() : '无挂单'}
+                        </strong>
+                        {info?.floorAsk && sellUndercutNum > 0 ? (
+                          <span className="ml-1 text-amber-300">→ {target.toLocaleString()}</span>
+                        ) : null}
+                      </span>
+                    )
+                  })
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400">比最低价少</span>
+                <Input
+                  type="number"
+                  min={0}
+                  step={10}
+                  value={sellUndercut}
+                  onChange={(e) => setSellUndercut(e.target.value)}
+                  className="h-7 w-20 text-xs tnum"
+                  title="所有按最低价挂卖的卡自动减少该魔力值（默认 0）"
+                />
+                <span className="text-slate-400">魔力</span>
+                {[0, 10, 50, 100].map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setSellUndercut(String(v))}
+                    className={cn(
+                      'rounded-md border px-1.5 py-0.5 text-[10px] tnum transition-colors cursor-pointer',
+                      sellUndercutNum === v
+                        ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                    )}
+                  >
+                    {v === 0 ? '原价' : `-${v}`}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Batch Select & Batch Sell Bar */}
@@ -704,7 +828,9 @@ export function MteamCardsSection() {
                     <Tag className="h-3 w-3" />
                     {batchFixedPrice
                       ? `按 ${batchFixedPrice} 批量卖 (${selectedList.length})`
-                      : `按类别最低价批量卖 (${selectedList.length})`}
+                      : sellUndercutNum > 0
+                        ? `按最低价 -${sellUndercutNum} 批量卖 (${selectedList.length})`
+                        : `按类别最低价批量卖 (${selectedList.length})`}
                   </Button>
                 </div>
               )}
@@ -917,61 +1043,200 @@ export function MteamCardsSection() {
 
         {/* View 3: My Orders */}
         {view === 'orders' && (
-          <div className="space-y-2.5">
-            {ordersQ.isLoading ? (
-              <div className="flex items-center gap-2 py-8 justify-center text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在加载我的挂单…
-              </div>
-            ) : orderRows.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-500">暂无挂单或成交记录</div>
-            ) : (
-              orderRows.map((o) => {
-                const isOpen = o.status.toLowerCase() === 'open' || o.status.toLowerCase() === 'active'
-                return (
-                  <div
-                    key={o.orderId}
-                    className="flex flex-col gap-2 rounded-xl border border-white/[0.06] bg-[#0B0E16]/70 px-3 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3"
-                  >
-                    <div className="space-y-0.5 min-w-0 sm:flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant={o.side === 'sell' ? 'warn' : 'primary'}>
-                          {o.side === 'sell' ? '卖出' : '买入'}
-                        </Badge>
-                        <Badge variant={rarityBadgeVariant(o.rarity)}>{o.rarity}</Badge>
-                        <span className="font-semibold text-slate-100 break-words">{o.filmName}</span>
-                        <Badge variant={isOpen ? 'primary' : o.status === 'filled' ? 'ok' : 'muted'}>
-                          {o.status === 'filled' ? '已成交' : isOpen ? '挂单中' : o.status}
-                        </Badge>
-                      </div>
-                      <div className="text-[11px] text-slate-400 tnum">
-                        单价 <strong className="text-amber-300">{o.price}</strong> × {o.qty} · 创建 {o.createdDate}
-                        {o.filledAt ? ` · 成交 ${o.filledAt}` : ''}
-                      </div>
-                    </div>
-                    {isOpen && (
-                      <div className="flex justify-end border-t border-white/[0.05] pt-2 sm:border-t-0 sm:pt-0 sm:shrink-0">
-                        <Button
-                          size="xs"
-                          variant="danger"
-                          disabled={cancelMut.isPending}
-                          onClick={() =>
-                            setConfirmAct({
-                              kind: 'cancel',
-                              orderId: o.orderId,
-                              filmName: o.filmName,
-                              price: o.price,
-                            })
-                          }
-                        >
-                          撤单
-                        </Button>
-                      </div>
+          <div className="space-y-3">
+            {/* One-Click Reprice Bar for Open Sell Orders */}
+            {openSellOrders.length > 0 && (
+              <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                    <Tag className="h-3.5 w-3.5 text-amber-400" />
+                    挂单中一键降价 · 同类别当前最低价
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    仅对高于目标价的在售挂单执行「撤单 → 降价重挂」，已是最优价的自动跳过
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tnum">
+                    {rarityFloorQ.isLoading ? (
+                      <span className="text-slate-500">正在读取各稀有度地板价…</span>
+                    ) : (
+                      (['N', 'R', 'SR', 'SSR', 'UR'] as const).map((r) => {
+                        const info = rarityMap[r]
+                        const target = info?.floorAsk ? Math.max(1, info.floorAsk - repriceUndercutNum) : 0
+                        return (
+                          <span
+                            key={r}
+                            className="rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 px-2 py-0.5 text-slate-300"
+                          >
+                            {r}：
+                            <strong className="text-emerald-300">
+                              {info?.floorAsk ? info.floorAsk.toLocaleString() : '-'}
+                            </strong>
+                            {info?.floorAsk && repriceUndercutNum > 0 ? (
+                              <span className="ml-1 text-amber-300">→ {target.toLocaleString()}</span>
+                            ) : null}
+                          </span>
+                        )
+                      })
                     )}
                   </div>
-                )
-              })
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-slate-400">比最低价少</span>
+                    <Input
+                      type="number"
+                      min={0}
+                      step={10}
+                      value={repriceUndercut}
+                      onChange={(e) => setRepriceUndercut(e.target.value)}
+                      className="h-7 w-20 text-xs tnum"
+                      title="降价目标为：同类别当前最低价 - 该魔力值（默认 0）"
+                    />
+                    <span className="text-slate-400">魔力</span>
+                    {[0, 10, 50, 100].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setRepriceUndercut(String(v))}
+                        className={cn(
+                          'rounded-md border px-1.5 py-0.5 text-[10px] tnum transition-colors cursor-pointer',
+                          repriceUndercutNum === v
+                            ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                            : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
+                        )}
+                      >
+                        {v === 0 ? '原价' : `-${v}`}
+                      </button>
+                    ))}
+                    <Button
+                      size="xs"
+                      disabled={
+                        needRepriceOrders.length === 0 ||
+                        repriceBatchMut.isPending ||
+                        batchJob?.state === 'running'
+                      }
+                      onClick={() =>
+                        setConfirmAct({
+                          kind: 'batch_reprice',
+                          orders: needRepriceOrders,
+                          undercut: repriceUndercutNum,
+                          modeDesc:
+                            repriceUndercutNum > 0
+                              ? `同类别当前最低价减 ${repriceUndercutNum.toLocaleString()} 魔力`
+                              : '同类别当前最低价（地板价）',
+                        })
+                      }
+                    >
+                      <Tag className="h-3 w-3" />
+                      {needRepriceOrders.length > 0
+                        ? `一键降价 (${needRepriceOrders.length} 笔)`
+                        : '全部已是最优价'}
+                    </Button>
+                  </div>
+                </div>
+              </div>
             )}
+
+            <div className="space-y-2.5">
+              {ordersQ.isLoading ? (
+                <div className="flex items-center gap-2 py-8 justify-center text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  正在加载我的挂单…
+                </div>
+              ) : orderRows.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500">暂无挂单或成交记录</div>
+              ) : (
+                orderRows.map((o) => {
+                  const isOpen = o.status.toLowerCase() === 'open' || o.status.toLowerCase() === 'active'
+                  const floorAsk = rarityMap[o.rarity]?.floorAsk || 0
+                  const targetP = floorAsk > 0 ? Math.max(1, floorAsk - repriceUndercutNum) : 0
+                  const canReprice = isOpen && o.side === 'sell' && targetP > 0 && o.price > targetP
+                  return (
+                    <div
+                      key={o.orderId}
+                      className="flex flex-col gap-2 rounded-xl border border-white/[0.06] bg-[#0B0E16]/70 px-3 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+                    >
+                      <div className="space-y-0.5 min-w-0 sm:flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={o.side === 'sell' ? 'warn' : 'primary'}>
+                            {o.side === 'sell' ? '卖出' : '买入'}
+                          </Badge>
+                          <Badge variant={rarityBadgeVariant(o.rarity)}>{o.rarity}</Badge>
+                          <span className="font-semibold text-slate-100 break-words">{o.filmName}</span>
+                          <Badge variant={isOpen ? 'primary' : o.status === 'filled' ? 'ok' : 'muted'}>
+                            {o.status === 'filled' ? '已成交' : isOpen ? '挂单中' : o.status}
+                          </Badge>
+                          {isOpen && o.side === 'sell' && targetP > 0 && (
+                            o.price > targetP ? (
+                              <Badge variant="warn" className="tnum">
+                                高于目标价 +{(o.price - targetP).toLocaleString()}
+                              </Badge>
+                            ) : (
+                              <Badge variant="ok">已是最优价</Badge>
+                            )
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 tnum">
+                          单价 <strong className="text-amber-300">{o.price}</strong> × {o.qty} · 创建 {o.createdDate}
+                          {o.filledAt ? ` · 成交 ${o.filledAt}` : ''}
+                        </div>
+                      </div>
+                      {isOpen && (
+                        <div className="flex justify-end gap-1.5 border-t border-white/[0.05] pt-2 sm:border-t-0 sm:pt-0 sm:shrink-0">
+                          {canReprice && (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              disabled={repriceBatchMut.isPending || batchJob?.state === 'running'}
+                              onClick={() =>
+                                setConfirmAct({
+                                  kind: 'batch_reprice',
+                                  orders: [
+                                    {
+                                      orderId: o.orderId,
+                                      cardId: o.cardId,
+                                      filmId: o.filmId,
+                                      rarity: o.rarity,
+                                      price: o.price,
+                                      targetPrice: targetP,
+                                      name: `${o.rarity} · ${o.filmName}`,
+                                    },
+                                  ],
+                                  undercut: repriceUndercutNum,
+                                  modeDesc:
+                                    repriceUndercutNum > 0
+                                      ? `${o.rarity} 卡最低价 ${floorAsk.toLocaleString()} - ${repriceUndercutNum} = ${targetP.toLocaleString()}`
+                                      : `${o.rarity} 卡当前最低价 ${targetP.toLocaleString()}`,
+                                })
+                              }
+                            >
+                              降价 → {targetP.toLocaleString()}
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            disabled={cancelMut.isPending}
+                            onClick={() =>
+                              setConfirmAct({
+                                kind: 'cancel',
+                                orderId: o.orderId,
+                                filmName: o.filmName,
+                                price: o.price,
+                              })
+                            }
+                          >
+                            撤单
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              )}
+            </div>
           </div>
         )}
 
@@ -1202,29 +1467,41 @@ export function MteamCardsSection() {
             ? '确认挂卖卡片'
             : confirmAct?.kind === 'batch_sell'
               ? '确认启动批量挂卖'
-              : confirmAct?.kind === 'buy'
-                ? '确认买入卡片'
-                : '确认撤销挂单'
+              : confirmAct?.kind === 'batch_reprice'
+                ? '确认一键降价重挂'
+                : confirmAct?.kind === 'buy'
+                  ? '确认买入卡片'
+                  : '确认撤销挂单'
         }
         description={
           confirmAct?.kind === 'sell'
             ? `将按「${confirmAct.pricingLabel}」提交挂单`
             : confirmAct?.kind === 'batch_sell'
               ? '后端将以每笔 3.5 秒安全串行节流执行，遇限流自动熔断'
-              : confirmAct?.kind === 'buy'
-                ? '提交后将按指定价格向市场发起买入'
-                : '撤单后该挂单将立即从市场下架'
+              : confirmAct?.kind === 'batch_reprice'
+                ? '将先撤单再按目标价安全串行重挂，遇限流自动退避重试'
+                : confirmAct?.kind === 'buy'
+                  ? '提交后将按指定价格向市场发起买入'
+                  : '撤单后该挂单将立即从市场下架'
         }
         confirmLabel={
           confirmAct?.kind === 'sell'
             ? '确认挂卖'
             : confirmAct?.kind === 'batch_sell'
               ? `开始挂卖 (${confirmAct.items.length} 张)`
-              : confirmAct?.kind === 'buy'
-                ? '确认买入'
-                : '确认撤单'
+              : confirmAct?.kind === 'batch_reprice'
+                ? `开始降价 (${confirmAct.orders.length} 笔)`
+                : confirmAct?.kind === 'buy'
+                  ? '确认买入'
+                  : '确认撤单'
         }
-        pending={sellMut.isPending || batchSellMut.isPending || buyMut.isPending || cancelMut.isPending}
+        pending={
+          sellMut.isPending ||
+          batchSellMut.isPending ||
+          repriceBatchMut.isPending ||
+          buyMut.isPending ||
+          cancelMut.isPending
+        }
         onConfirm={() => {
           if (!confirmAct) return
           if (confirmAct.kind === 'sell') {
@@ -1233,7 +1510,15 @@ export function MteamCardsSection() {
               { onSettled: () => setConfirmAct(null) },
             )
           } else if (confirmAct.kind === 'batch_sell') {
-            batchSellMut.mutate(confirmAct.items, { onSettled: () => setConfirmAct(null) })
+            batchSellMut.mutate(
+              { items: confirmAct.items, undercut: sellUndercutNum },
+              { onSettled: () => setConfirmAct(null) },
+            )
+          } else if (confirmAct.kind === 'batch_reprice') {
+            repriceBatchMut.mutate(
+              { orders: confirmAct.orders, undercut: confirmAct.undercut },
+              { onSettled: () => setConfirmAct(null) },
+            )
           } else if (confirmAct.kind === 'buy') {
             buyMut.mutate(
               {
@@ -1285,6 +1570,19 @@ export function MteamCardsSection() {
                 {confirmAct.highRareList.join(' / ')}），将按该稀有度全市场最低地板价挂卖，建议核对无误后再继续。
               </div>
             )}
+          </div>
+        )}
+
+        {confirmAct?.kind === 'batch_reprice' && (
+          <div className="rounded-2xl border border-white/[0.08] bg-[#0B0E16] p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">待降价挂单</span>
+              <span className="tnum font-semibold text-white">{confirmAct.orders.length} 笔</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">目标定价</span>
+              <span className="text-right font-medium text-amber-300">{confirmAct.modeDesc}</span>
+            </div>
           </div>
         )}
 

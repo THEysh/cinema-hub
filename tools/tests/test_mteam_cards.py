@@ -200,6 +200,74 @@ class TestMteamCards(unittest.TestCase):
         finally:
             mc._BATCH_DELAY_SEC = old_delay
 
+    def test_batch_sell_undercut_and_batch_reprice(self):
+        sell_calls = []
+        cancel_calls = []
+
+        def fake_post(path, payload=None, timeout=12.0):
+            if path == "/pt-card/market/list":
+                rar = (payload or {}).get("rarity")
+                if rar == "R":
+                    return {"code": "0", "data": {"data": [{"filmName": "沙丘", "lowestAsk": "1575"}]}}
+                return {"code": "0", "data": {"data": [{"filmName": "海贼王", "lowestAsk": "30"}]}}
+            if path == "/pt-card/market/sell":
+                sell_calls.append(dict(payload or {}))
+                return {"code": "0", "data": {"id": 9001}}
+            if path == "/pt-card/market/cancel":
+                cancel_calls.append(dict(payload or {}))
+                return {"code": "0", "data": {"ok": True}}
+            return {"code": "0", "data": {}}
+
+        old_delay = mc._BATCH_DELAY_SEC
+        old_step = mc._REPRICE_STEP_SEC
+        mc._BATCH_DELAY_SEC = 0.01
+        mc._REPRICE_STEP_SEC = 0.01
+        try:
+            with mock.patch.object(mc, "_post_card_api", side_effect=fake_post):
+                # 1. 一键卖卡：R 卡最低价 1575 减 50 = 1525；N 卡最低价 30 减 50 兜底 = 1
+                r = mc.start_batch_sell(
+                    [
+                        {"cardId": 601, "rarity": "R", "pricingMode": "rarity_floor", "name": "R卡测试"},
+                        {"cardId": 602, "rarity": "N", "pricingMode": "rarity_floor", "name": "N卡下限保护"},
+                    ],
+                    undercut=50,
+                )
+                self.assertTrue(r["ok"])
+                for _ in range(50):
+                    st = mc.get_batch_status()
+                    if st["state"] != "running":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(mc.get_batch_status()["state"], "done")
+                self.assertEqual([c["netPrice"] for c in sell_calls], [1525, 1])
+
+                # 2. 挂单中一键降价：order 701 (1650 > 1525) 撤单重挂 1525；order 702 (1500 <= 1525) 自动跳过不撤单
+                sell_calls.clear()
+                cancel_calls.clear()
+                r2 = mc.start_batch_reprice(
+                    [
+                        {"orderId": 701, "cardId": 801, "filmId": "f1", "rarity": "R", "price": 1650, "name": "高价挂单"},
+                        {"orderId": 702, "cardId": 802, "filmId": "f2", "rarity": "R", "price": 1500, "name": "已最优挂单"},
+                    ],
+                    undercut=50,
+                )
+                self.assertTrue(r2["ok"])
+                for _ in range(50):
+                    st2 = mc.get_batch_status()
+                    if st2["state"] != "running":
+                        break
+                    time.sleep(0.02)
+                st2 = mc.get_batch_status()
+                self.assertEqual(st2["state"], "done")
+                self.assertEqual(st2["ok_count"], 2)
+                self.assertEqual(len(cancel_calls), 1)
+                self.assertEqual(cancel_calls[0]["orderId"], 701)
+                self.assertEqual(len(sell_calls), 1)
+                self.assertEqual(sell_calls[0], {"cardId": 801, "netPrice": 1525})
+        finally:
+            mc._BATCH_DELAY_SEC = old_delay
+            mc._REPRICE_STEP_SEC = old_step
+
 
 if __name__ == "__main__":
     unittest.main()

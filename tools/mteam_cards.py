@@ -629,12 +629,13 @@ def buy_card(film_id: str, rarity: str, price: int, provenance: str = "real", or
     }
 
 
-def cancel_order(order_id: int) -> Dict[str, Any]:
+def cancel_order(order_id: int, bypass_cooldown: bool = False) -> Dict[str, Any]:
     """撤销我的挂单。"""
     oid = _to_int(order_id, 0)
     if oid <= 0:
         raise ValueError("orderId 无效")
-    _guard_write_rate()
+    if not bypass_cooldown:
+        _guard_write_rate()
     resp = _post_card_api("/pt-card/market/cancel", {"orderId": oid})
     _cache_invalidate_prefix("inv:", "myo:", "overview", "ob:")
     return {
@@ -676,6 +677,7 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
             _BATCH_JOB["updated_at"] = int(time.time())
         price = _to_int(it.get("netPrice"), 0)
         mode = str(it.get("pricingMode") or "fixed").strip().lower()
+        undercut = max(0, _to_int(it.get("undercut"), 0))
         max_attempts = 1 + len(_BATCH_RETRY_DELAYS)
         for attempt in range(max_attempts):
             try:
@@ -685,9 +687,10 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
                         if rar not in rarity_avg_cache:
                             r_res = get_rarity_floors([rar], force=False)
                             rarity_avg_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
-                        price = _to_int(rarity_avg_cache.get(rar), 0)
-                        if price < 1:
+                        floor_p = _to_int(rarity_avg_cache.get(rar), 0)
+                        if floor_p < 1:
                             raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价，已跳过")
+                        price = max(1, floor_p - undercut)
                     else:
                         raise ValueError("未指定有效售价")
 
@@ -770,8 +773,9 @@ def _batch_sell_worker(items: List[Dict[str, Any]]) -> None:
         _BATCH_JOB["updated_at"] = int(time.time())
 
 
-def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """启动安全串行批量挂卖（每笔间隔 3.5s，最多单批 60 张，支持固定价/同类别当前最低价）。"""
+def start_batch_sell(items: List[Dict[str, Any]], undercut: int = 0) -> Dict[str, Any]:
+    """启动安全串行批量挂卖（每笔间隔 3.5s，最多单批 60 张，支持固定价/同类别当前最低价减 X 魔力）。"""
+    global_undercut = max(0, _to_int(undercut, 0))
     clean: List[Dict[str, Any]] = []
     seen = set()
     for it in (items or []):
@@ -780,6 +784,7 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         cid = _to_int(it.get("cardId"), 0)
         price = _to_int(it.get("netPrice"), 0)
         mode = str(it.get("pricingMode") or "fixed").strip().lower()
+        it_undercut = max(0, _to_int(it.get("undercut"), global_undercut))
         if cid <= 0 or cid in seen:
             continue
         if mode == "fixed" and price < 1:
@@ -793,6 +798,7 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
             "cardId": cid,
             "netPrice": price,
             "pricingMode": mode,
+            "undercut": it_undercut,
             "filmId": str(it.get("filmId") or ""),
             "rarity": str(it.get("rarity") or "").upper(),
             "provenance": str(it.get("provenance") or "real") or "real",
@@ -806,9 +812,10 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     now = int(time.time())
     with _LOCK:
         if _BATCH_JOB["state"] == "running":
-            raise RuntimeError("已有批量挂卖任务正在执行，请等待完成或先点停止")
+            raise RuntimeError("已有批量任务正在执行，请等待完成或先点停止")
         _BATCH_JOB.update({
             "state": "running",
+            "job_type": "sell",
             "total": len(clean),
             "done": 0,
             "ok_count": 0,
@@ -824,5 +831,214 @@ def start_batch_sell(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "ok": True,
         "msg": f"已启动安全批量挂卖（共 {len(clean)} 张，每笔间隔 {_BATCH_DELAY_SEC:g} 秒）",
+        "batch": get_batch_status(),
+    }
+
+
+_REPRICE_STEP_SEC = 1.5
+
+
+def _sleep_interruptible(sec: float) -> bool:
+    """可中断睡眠；若收到停止请求返回 False，正常睡完返回 True。"""
+    slept = 0.0
+    while slept < sec:
+        with _LOCK:
+            if _BATCH_JOB["stop_requested"]:
+                _BATCH_JOB["state"] = "stopped"
+                _BATCH_JOB["current"] = ""
+                _BATCH_JOB["updated_at"] = int(time.time())
+                return False
+        step = min(0.4, sec - slept)
+        time.sleep(step)
+        slept += step
+    return True
+
+
+def _resolve_unlocked_card_id(film_id: str, rarity: str) -> int:
+    """撤单后若订单对象不含 cardId，回查背包找到同 filmId+rarity 的可交易卡片 ID。"""
+    try:
+        inv = get_inventory(page=1, size=50, rarity=rarity, force=True)
+        for r in (inv.get("rows") or []):
+            if not r.get("locked") and str(r.get("filmId") or "") == str(film_id or ""):
+                cid = _to_int(r.get("cardId"), 0)
+                if cid > 0:
+                    return cid
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def _batch_reprice_worker(orders: List[Dict[str, Any]], undercut: int = 0) -> None:
+    """串行安全降价：先查各稀有度最新地板价 → 撤单 → 短暂停顿 → 按 max(1, 地板价 - undercut) 重挂。"""
+    floor_cache: Dict[str, Optional[int]] = {}
+    for idx, od in enumerate(orders):
+        with _LOCK:
+            if _BATCH_JOB["stop_requested"]:
+                _BATCH_JOB["state"] = "stopped"
+                _BATCH_JOB["current"] = ""
+                _BATCH_JOB["updated_at"] = int(time.time())
+                return
+            label = str(od.get("name") or f"挂单 #{od['orderId']}")
+            _BATCH_JOB["current"] = label
+            _BATCH_JOB["updated_at"] = int(time.time())
+
+        oid = _to_int(od.get("orderId"), 0)
+        cid = _to_int(od.get("cardId"), 0)
+        rar = str(od.get("rarity") or "").upper()
+        fid = str(od.get("filmId") or "")
+        cur_price = _to_int(od.get("price"), 0)
+        target_price = _to_int(od.get("targetPrice"), 0)
+        cancelled = False
+
+        max_attempts = 1 + len(_BATCH_RETRY_DELAYS)
+        for attempt in range(max_attempts):
+            try:
+                if target_price < 1:
+                    if rar not in floor_cache:
+                        r_res = get_rarity_floors([rar], force=True)
+                        floor_cache[rar] = (r_res.get("rarities") or {}).get(rar, {}).get("floorAsk")
+                    floor_p = _to_int(floor_cache.get(rar), 0)
+                    if floor_p < 1:
+                        raise ValueError(f"{rar} 卡当前市场无在售挂单，无法取最低价")
+                    target_price = max(1, floor_p - max(0, undercut))
+
+                if cur_price > 0 and cur_price <= target_price and not cancelled:
+                    entry = {
+                        "cardId": cid,
+                        "orderId": oid,
+                        "name": label,
+                        "netPrice": cur_price,
+                        "ok": True,
+                        "error": f"当前价 {cur_price} 已 ≤ 目标价 {target_price}，无需降价",
+                    }
+                    with _LOCK:
+                        _BATCH_JOB["ok_count"] += 1
+                        _BATCH_JOB["done"] += 1
+                        _BATCH_JOB["results"].append(entry)
+                        _BATCH_JOB["updated_at"] = int(time.time())
+                    break
+
+                if not cancelled:
+                    cancel_order(oid, bypass_cooldown=True)
+                    cancelled = True
+                    if not _sleep_interruptible(_REPRICE_STEP_SEC):
+                        return
+
+                if cid <= 0:
+                    cid = _resolve_unlocked_card_id(fid, rar)
+                if cid <= 0:
+                    raise ValueError("已撤单，但未能自动匹配到对应卡片 ID，请在「我的背包」手动重挂")
+
+                sell_card(cid, target_price, bypass_cooldown=True)
+                entry = {
+                    "cardId": cid,
+                    "orderId": oid,
+                    "name": label,
+                    "netPrice": target_price,
+                    "ok": True,
+                    "error": "",
+                }
+                with _LOCK:
+                    _BATCH_JOB["ok_count"] += 1
+                    _BATCH_JOB["done"] += 1
+                    _BATCH_JOB["results"].append(entry)
+                    _BATCH_JOB["updated_at"] = int(time.time())
+                break
+            except Exception as exc:  # noqa: BLE001
+                err_s = str(exc)
+                if _is_rate_limit_err(err_s) and attempt < len(_BATCH_RETRY_DELAYS):
+                    wait_s = _BATCH_RETRY_DELAYS[attempt]
+                    with _LOCK:
+                        _BATCH_JOB["current"] = f"{label}（触发限流，{int(wait_s)}s 后自动重试）"
+                        _BATCH_JOB["updated_at"] = int(time.time())
+                    if not _sleep_interruptible(wait_s):
+                        return
+                    continue
+
+                entry = {
+                    "cardId": cid,
+                    "orderId": oid,
+                    "name": label,
+                    "netPrice": target_price,
+                    "ok": False,
+                    "error": err_s,
+                }
+                with _LOCK:
+                    _BATCH_JOB["fail_count"] += 1
+                    _BATCH_JOB["done"] += 1
+                    _BATCH_JOB["results"].append(entry)
+                    _BATCH_JOB["updated_at"] = int(time.time())
+                    low_err = err_s.lower()
+                    if (
+                        _is_rate_limit_err(err_s)
+                        or any(k in low_err for k in ("401", "403", "502", "503", "waf", "turnstile"))
+                    ):
+                        _BATCH_JOB["state"] = "error"
+                        _BATCH_JOB["error"] = f"已自动熔断停止：{err_s}"
+                        _BATCH_JOB["current"] = ""
+                        return
+                break
+
+        if idx + 1 < len(orders):
+            if not _sleep_interruptible(_BATCH_DELAY_SEC):
+                return
+
+    with _LOCK:
+        _BATCH_JOB["state"] = "done"
+        _BATCH_JOB["current"] = ""
+        _BATCH_JOB["updated_at"] = int(time.time())
+
+
+def start_batch_reprice(orders: List[Dict[str, Any]], undercut: int = 0) -> Dict[str, Any]:
+    """启动正在挂单卡片的一键降价任务（先撤单再按同类别最低价减 undercut 重挂）。"""
+    und = max(0, _to_int(undercut, 0))
+    clean: List[Dict[str, Any]] = []
+    seen = set()
+    for od in (orders or []):
+        if not isinstance(od, dict):
+            continue
+        oid = _to_int(od.get("orderId"), 0)
+        if oid <= 0 or oid in seen:
+            continue
+        seen.add(oid)
+        clean.append({
+            "orderId": oid,
+            "cardId": _to_int(od.get("cardId"), 0),
+            "filmId": str(od.get("filmId") or ""),
+            "rarity": str(od.get("rarity") or "").upper(),
+            "price": _to_int(od.get("price"), 0),
+            "targetPrice": _to_int(od.get("targetPrice"), 0),
+            "name": str(od.get("name") or od.get("filmName") or "")[:60],
+        })
+    if not clean:
+        raise ValueError("没有可降价的有效挂单")
+    if len(clean) > _BATCH_MAX_ITEMS:
+        raise ValueError(f"单批最多降价 {_BATCH_MAX_ITEMS} 笔挂单，请分批操作以防触发站方频控")
+
+    now = int(time.time())
+    with _LOCK:
+        if _BATCH_JOB["state"] == "running":
+            raise RuntimeError("已有批量任务正在执行，请等待完成或先点停止")
+        _BATCH_JOB.update({
+            "state": "running",
+            "job_type": "reprice",
+            "total": len(clean),
+            "done": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "current": clean[0]["name"] or f"挂单 #{clean[0]['orderId']}",
+            "results": [],
+            "stop_requested": False,
+            "started_at": now,
+            "updated_at": now,
+            "error": "",
+        })
+    threading.Thread(
+        target=_batch_reprice_worker, args=(clean, und), name="mteam-card-reprice", daemon=True
+    ).start()
+    desc = f"最低价 -{und} 魔力" if und > 0 else "同类别当前最低价"
+    return {
+        "ok": True,
+        "msg": f"已启动一键降价（共 {len(clean)} 笔，按{desc}重挂）",
         "batch": get_batch_status(),
     }

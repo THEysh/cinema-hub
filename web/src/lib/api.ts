@@ -1506,14 +1506,33 @@ export const api = {
       cardId: number
       netPrice?: number
       pricingMode?: 'fixed' | 'rarity_floor'
+      undercut?: number
       filmId?: string
       rarity?: string
       provenance?: string
       name?: string
     }>,
+    undercut = 0,
   ) =>
     apiPost<{ ok: boolean; msg?: string; error?: string; batch?: MteamCardBatchJob }>('/api/mteam/cards/sell-batch', {
       items,
+      undercut,
+    }),
+  mteamCardsRepriceBatch: (
+    orders: Array<{
+      orderId: number
+      cardId?: number
+      filmId?: string
+      rarity?: string
+      price?: number
+      targetPrice?: number
+      name?: string
+    }>,
+    undercut = 0,
+  ) =>
+    apiPost<{ ok: boolean; msg?: string; error?: string; batch?: MteamCardBatchJob }>('/api/mteam/cards/reprice-batch', {
+      orders,
+      undercut,
     }),
   mteamCardsRarityFloors: (force = false) =>
     apiFetch<MteamCardRarityFloorResp>(`/api/mteam/cards/rarity-avg${force ? '?force=1' : ''}`),
