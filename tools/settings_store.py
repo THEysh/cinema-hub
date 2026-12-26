@@ -64,10 +64,9 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("streamer_url", "STREAM_INTERNAL", "http://streamer:8900", False, "url"),
     # 6. 字幕补全（OpenSubtitles）
     ("os_api_key", "OS_API_KEY", "", True, "str"),
-    # 7. 多通道消息通知推送（PushPlus / Server酱 / 企微·钉钉·飞书 Webhook / Bark）
+    # 7. 多通道消息通知推送（企微·钉钉·飞书 Webhook / Bark）
     ("notify_bark_url", "NOTIFY_BARK_URL", "", True, "url"),
     ("notify_webhook_url", "NOTIFY_WEBHOOK_URL", "", True, "url"),
-    ("notify_sckey", "NOTIFY_SCKEY", "", True, "str"),
     ("notify_on_organize", "NOTIFY_ON_ORGANIZE", "1", False, "str"),
     ("notify_on_ratio_block", "NOTIFY_ON_RATIO_BLOCK", "1", False, "str"),
     ("notify_on_throttle", "NOTIFY_ON_THROTTLE", "1", False, "str"),
@@ -536,7 +535,6 @@ def apply_to_runtime(
     for _k, _env in (
         ("notify_bark_url", "NOTIFY_BARK_URL"),
         ("notify_webhook_url", "NOTIFY_WEBHOOK_URL"),
-        ("notify_sckey", "NOTIFY_SCKEY"),
         ("notify_on_organize", "NOTIFY_ON_ORGANIZE"),
         ("notify_on_ratio_block", "NOTIFY_ON_RATIO_BLOCK"),
         ("notify_on_throttle", "NOTIFY_ON_THROTTLE"),

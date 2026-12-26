@@ -30,7 +30,6 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
       const ov: Record<string, string> = {}
       if (form.notify_bark_url) ov.NOTIFY_BARK_URL = form.notify_bark_url
       if (form.notify_webhook_url) ov.NOTIFY_WEBHOOK_URL = form.notify_webhook_url
-      if (form.notify_sckey) ov.NOTIFY_SCKEY = form.notify_sckey
       const res = await api.notifyTest(ov)
       setTestRes(res)
       if (res.ok) {
@@ -53,7 +52,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
         <div className="flex items-center gap-2">
           <Bell className="h-4 w-4 text-sky-400" />
           <h3 className="text-sm font-semibold text-white">消息通知推送</h3>
-          <Badge variant="muted">PushPlus · Server酱 · 企微/钉钉/飞书 · Bark</Badge>
+          <Badge variant="muted">企微 / 钉钉 / 飞书 Webhook · Bark</Badge>
         </div>
         <Button size="xs" variant="secondary" disabled={testing} onClick={() => void runTest()}>
           {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
@@ -65,16 +64,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
         支持同时启用多个通道，异步后台发送不阻塞下载与刷流；留空的通道自动跳过。
       </p>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
-          {renderSecretInput(
-            'notify_sckey',
-            '微信推送（PushPlus Token / Server酱 SendKey）',
-            '直接填 32 位 PushPlus Token 或 SCT... SendKey',
-          )}
-          <p className="text-[10px] text-slate-500">自动识别 32 位 PushPlus Token 与 SCT 开头 Server酱，无需写前缀。</p>
-        </div>
-
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
           {renderSecretInput(
             'notify_webhook_url',

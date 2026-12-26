@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-"""多通道消息推送引擎（PushPlus / Server酱 / 企业微信 / 钉钉 / 飞书 / 通用 Webhook / Bark）。
+"""多通道消息推送引擎（企业微信 / 钉钉 / 飞书 / 通用 Webhook / Bark）。
 
 设计原则：
   - 零第三方依赖（纯 stdlib `urllib.request`），不增加镜像体积。
   - 默认异步后台线程发送，绝不阻塞刷流引擎、整理入库或 HTTP 主链路。
   - 内置按事件维度的冷却去重（防限流/告警刷屏）与最近 20 条推送历史。
-  - PushPlus 自动识别：支持直接填 32 位十六进制 token，也兼容 `pushplus:<token>` 前缀；
-    `SCT` 开头自动走 Server酱。
 """
 
 from __future__ import annotations
@@ -14,16 +12,13 @@ from __future__ import annotations
 import collections
 import json
 import os
-import re
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 UA = "CinemaHub-Notifier/2.8"
-_PUSHPLUS_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 _LOCK = threading.Lock()
 _COOLDOWN_AT: Dict[str, float] = {}
@@ -60,7 +55,6 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         "bark_url": _get("NOTIFY_BARK_URL").rstrip("/"),
         "webhook_url": _get("NOTIFY_WEBHOOK_URL"),
-        "sckey": _get("NOTIFY_SCKEY"),
         "events": {
             ev: _bool_env(env_k, True) for ev, env_k in EVENT_KEYS.items()
         },
@@ -70,22 +64,11 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 def active_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     c = cfg or get_config()
     out: List[str] = []
-    if c["bark_url"]:
-        out.append("bark")
     if c["webhook_url"]:
         out.append("webhook")
-    if c["sckey"]:
-        out.append("pushplus" if _is_pushplus_key(c["sckey"]) else "serverchan")
+    if c["bark_url"]:
+        out.append("bark")
     return out
-
-
-def _is_pushplus_key(key: str) -> bool:
-    s = (key or "").strip()
-    if s.lower().startswith("pushplus:"):
-        return True
-    if not s.upper().startswith("SCT") and _PUSHPLUS_HEX_RE.match(s):
-        return True
-    return False
 
 
 def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> tuple[bool, str]:
@@ -160,18 +143,6 @@ def _send_webhook(cfg: Dict[str, Any], title: str, body: str, event: str) -> tup
     return _http_post_json(url, payload)
 
 
-def _send_serverchan_or_pushplus(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
-    key = cfg["sckey"]
-    if _is_pushplus_key(key):
-        token = key.split(":", 1)[1].strip() if key.lower().startswith("pushplus:") else key.strip()
-        return _http_post_json(
-            "https://www.pushplus.plus/send",
-            {"token": token, "title": title, "content": body or title, "template": "txt"},
-        )
-    url = f"https://sctapi.ftqq.com/{urllib.parse.quote(key)}.send"
-    return _http_post_json(url, {"title": title, "desp": body or title})
-
-
 def _dispatch_sync(
     event: str,
     title: str,
@@ -186,12 +157,10 @@ def _dispatch_sync(
     results: List[Dict[str, Any]] = []
     for ch in chs:
         t0 = time.monotonic()
-        if ch == "bark":
-            ok, err = _send_bark(c, title, body)
-        elif ch == "webhook":
+        if ch == "webhook":
             ok, err = _send_webhook(c, title, body, event)
-        elif ch in ("serverchan", "pushplus"):
-            ok, err = _send_serverchan_or_pushplus(c, title, body)
+        elif ch == "bark":
+            ok, err = _send_bark(c, title, body)
         else:
             ok, err = False, f"unknown channel: {ch}"
         ms = int((time.monotonic() - t0) * 1000)

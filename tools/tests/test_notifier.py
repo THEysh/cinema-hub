@@ -57,35 +57,23 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(generic["source"], "cinema-hub")
         self.assertEqual(generic["event"], "daily_ul_cap")
 
-    def test_pushplus_auto_detect_raw_32hex_and_prefix_and_serverchan(self):
-        raw_token = "c93a1b2c3d4e5f60718293a4b5c6d7e8"
-        self.assertTrue(notifier._is_pushplus_key(raw_token))
-        self.assertTrue(notifier._is_pushplus_key("pushplus:" + raw_token))
-        self.assertFalse(notifier._is_pushplus_key("SCT1234567890abcdef1234567890abcd"))
-
-        with mock.patch.object(notifier, "_http_post_json", return_value=(True, "")) as m_post:
-            res = notifier.test_send({"NOTIFY_SCKEY": raw_token})
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["results"][0]["channel"], "pushplus")
-            self.assertEqual(m_post.call_args[0][0], "https://www.pushplus.plus/send")
-            self.assertEqual(m_post.call_args[0][1]["token"], raw_token)
-
     def test_settings_store_apply_to_runtime_syncs_notify_and_pin_env(self):
         with tempfile.TemporaryDirectory() as td:
-            tok = "c93a1b2c3d4e5f60718293a4b5c6d7e8"
-            with mock.patch.dict(os.environ, {"NOTIFY_SCKEY": "", "ADULT_PIN": ""}, clear=False):
+            hook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo123"
+            with mock.patch.dict(os.environ, {"NOTIFY_WEBHOOK_URL": "", "NOTIFY_BARK_URL": "", "ADULT_PIN": ""}, clear=False):
                 settings_store.update_settings(
-                    {"values": {"notify_sckey": tok, "adult_pin": "246810"}},
+                    {"values": {"notify_webhook_url": hook, "adult_pin": "246810"}},
                     override_state_dir=td,
                 )
                 settings_store.apply_to_runtime(None, None, override_state_dir=td)
-                self.assertEqual(os.environ.get("NOTIFY_SCKEY"), tok)
+                self.assertEqual(os.environ.get("NOTIFY_WEBHOOK_URL"), hook)
                 self.assertEqual(os.environ.get("ADULT_PIN"), "246810")
-                self.assertEqual(notifier.active_channels(), ["pushplus"])
+                self.assertEqual(notifier.active_channels(), ["webhook"])
 
     def test_send_respects_cooldown_and_event_switch(self):
         env = {
             "NOTIFY_BARK_URL": "https://api.day.app/testkey",
+            "NOTIFY_WEBHOOK_URL": "",
             "NOTIFY_ON_THROTTLE": "1",
             "NOTIFY_ON_ORGANIZE": "0",
         }
