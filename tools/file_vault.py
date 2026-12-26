@@ -1006,6 +1006,7 @@ def reconcile_all(
         if disp_name:
             patch["display_name"] = disp_name
         in_vault_now = bool(dr and _same_prefix(qb_save, vault_dir_for(dr, ih)))
+        prev_vault_path = str(item.get("vault_path") or "").strip()
         if in_vault_now:
             patch["vault_path"] = vault_dir_for(dr, ih)
         # 若原本被判 missing_files 但所有缺失文件均已「忽略」且其余文件完好，把 disk_status 归位为 ok
@@ -1014,8 +1015,9 @@ def reconcile_all(
             patch["missing_files"] = []
         ledger.patch_resource(rid, patch)
 
-        # 新下载完成且已入库的健康种子，自动无校验秒迁入 .seed_vault/<hash>/（彻底告别手动点迁入！）
-        if (apply_mode_a and auto_vault and not in_vault_now and dr
+        # 新下载完成且已入库的健康种子，首次自动无校验秒迁入 .seed_vault/<hash>/；
+        # 若该种子曾经迁入过（prev_vault_path 非空）但用户随后在 qB 手动移出了做种仓，则永久尊重用户路径不再拉回。
+        if (apply_mode_a and auto_vault and not in_vault_now and not prev_vault_path and dr
                 and qb_state in ("stalledUP", "uploading", "forcedUP")
                 and float(tor.get("progress") or 0.0) >= 0.9999
                 and any(t.get("media_path") for t in updated_tracks)):

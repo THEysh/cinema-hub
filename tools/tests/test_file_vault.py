@@ -435,6 +435,28 @@ class TestFileVaultModeA(unittest.TestCase):
             self.assertIn("/SampleCreatorA/", t["media_path"])
             self.assertGreater(t["media_ino"], 0)
 
+    def test_user_manual_qb_move_out_of_vault_not_pulled_back(self):
+        """用户在 qB 手动更改保存位置移出 .seed_vault 后，后台巡检绝不再强行拉回 .seed_vault！"""
+        self._setup_13_pack()
+        mig = fv.migrate_torrent_to_vault(self.ledger, self.ih, self.qb, [self.d1], seedguard_mod=self.sg)
+        self.assertTrue(mig["ok"])
+        vdir = fv.vault_dir_for(self.d1, self.ih)
+        self.assertEqual(self.qb.torrents[self.ih]["save_path"], vdir)
+
+        # 模拟用户在 qB 中手动「更改保存位置」移到自定义目录
+        custom_dir = os.path.join(self.d1, "downloads", "my_custom_folder")
+        os.makedirs(custom_dir, exist_ok=True)
+        os.rename(os.path.join(vdir, "SamplePack13"), os.path.join(custom_dir, "SamplePack13"))
+        self.qb.torrents[self.ih]["save_path"] = custom_dir
+        self.qb.torrents[self.ih]["content_path"] = os.path.join(custom_dir, "SamplePack13")
+
+        # 连续多次后台巡检（auto_vault=True），绝不再把种子强行拉回 .seed_vault
+        for _ in range(2):
+            res = fv.reconcile_all(self.ledger, self.qb, [self.d1], seedguard_mod=self.sg, auto_vault=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["summary"].get("auto_vaulted", 0), 0)
+            self.assertEqual(self.qb.torrents[self.ih]["save_path"], custom_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
