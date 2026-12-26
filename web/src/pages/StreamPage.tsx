@@ -437,8 +437,8 @@ export function StreamPage() {
       {/* Header Card */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-4 sm:p-5 shadow-xl shadow-black/25 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-lg shadow-blue-600/30">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-lg shadow-blue-600/30">
               <PlayCircle className="h-5 w-5" />
             </div>
             <div>
@@ -551,7 +551,7 @@ export function StreamPage() {
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 ml-auto">
+          <div className="flex w-full sm:w-auto sm:ml-auto flex-wrap items-center gap-2">
             {unplayableHiddenCount > 0 && (
               <button
                 type="button"
@@ -561,7 +561,7 @@ export function StreamPage() {
                 {showUnplayable ? '隐藏无视频任务' : `已隐藏 ${unplayableHiddenCount} 个无视频任务`}
               </button>
             )}
-            <div className="relative w-52 sm:w-64">
+            <div className="relative w-full sm:w-64">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
               <Input
                 value={keyword}

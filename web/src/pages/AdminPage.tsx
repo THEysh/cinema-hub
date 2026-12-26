@@ -69,13 +69,13 @@ export function AdminPage() {
           </p>
         </div>
 
-        {/* Clean segmented tabs */}
-        <div className="inline-flex flex-wrap rounded-xl border border-white/[0.08] bg-[#111520] p-1">
+        {/* Clean single-row scrollable segmented tabs on mobile/tablet */}
+        <div className="flex max-w-full overflow-x-auto no-scrollbar rounded-xl border border-white/[0.08] bg-[#111520] p-1">
           <button
             type="button"
             onClick={() => switchTab('disks')}
             className={cn(
-              'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'relative inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'disks' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >
@@ -87,7 +87,7 @@ export function AdminPage() {
             type="button"
             onClick={() => switchTab('resources')}
             className={cn(
-              'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'relative inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'resources' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >
@@ -103,7 +103,7 @@ export function AdminPage() {
             type="button"
             onClick={() => switchTab('brush')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'brush' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >
@@ -114,7 +114,7 @@ export function AdminPage() {
             type="button"
             onClick={() => switchTab('cards')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'cards' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >
@@ -125,7 +125,7 @@ export function AdminPage() {
             type="button"
             onClick={() => switchTab('settings')}
             className={cn(
-              'relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer',
+              'relative inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold transition-all cursor-pointer',
               tab === 'settings' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200',
             )}
           >

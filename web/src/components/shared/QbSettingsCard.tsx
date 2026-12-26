@@ -224,7 +224,7 @@ export function QbSettingsCard({ compact = false }: QbSettingsCardProps) {
           </label>
         </div>
 
-        <div className="grid grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <label className="space-y-1 text-[11px] text-slate-400">
             <span>最大同时下载</span>
             <Input

@@ -50,8 +50,8 @@ export function ModalShell({
                 ? 'h-dvh w-dvw max-h-none max-w-none rounded-none border-0 bg-black shadow-none'
                 : cn(
                     'border border-white/[0.1] bg-[#0E121C] shadow-2xl shadow-black/80',
-                    'max-h-[92vh] rounded-t-3xl animate-slide-bottom',
-                    'md:max-h-[88vh] md:rounded-3xl md:animate-fade-in',
+                    'max-h-[92dvh] rounded-t-3xl animate-slide-bottom pb-[var(--safe-bottom)]',
+                    'md:max-h-[88dvh] md:rounded-3xl md:animate-fade-in md:pb-0',
                     maxWidthClass,
                   ),
               className,

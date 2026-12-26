@@ -210,14 +210,14 @@ export function SubscriptionsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 space-y-5">
+    <div className="mx-auto max-w-6xl space-y-5">
       {/* Header Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-500/15 border border-blue-500/30 text-blue-300">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-500/15 border border-blue-500/30 text-blue-300">
             <BellRing className="h-5 w-5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5">
               <h1 className="text-xl font-bold tracking-tight text-white">订阅</h1>
               <span
@@ -234,8 +234,8 @@ export function SubscriptionsPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-44 sm:w-56">
+        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-56">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <Input
               value={query}

@@ -239,8 +239,8 @@ export function AppShell() {
 
   return (
     <div className="cinema-canvas min-h-screen text-slate-100 flex flex-col md:flex-row">
-      {/* Desktop Cinema Sidebar */}
-      <aside className="hidden md:flex md:w-[228px] md:shrink-0 md:flex-col border-r border-white/[0.06] bg-[#0B0E15]/90 backdrop-blur-xl sticky top-0 h-screen">
+      {/* Desktop / Tablet Cinema Sidebar */}
+      <aside className="hidden md:flex md:w-[196px] lg:w-[228px] md:shrink-0 md:flex-col border-r border-white/[0.06] bg-[#0B0E15]/90 backdrop-blur-xl sticky top-0 h-dvh overflow-y-auto no-scrollbar">
         {/* Brand (click to refresh page; 5 rapid taps open 6-digit PIN unlock) */}
         <button
           type="button"
@@ -348,37 +348,37 @@ export function AppShell() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Glass Top Bar */}
         <header
-          className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-white/[0.06] bg-[#090B10]/80 px-4 py-3 backdrop-blur-xl md:px-7"
-          style={{ paddingTop: 'calc(12px + var(--safe-top))' }}
+          className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-[#090B10]/85 px-3 py-2.5 backdrop-blur-xl md:gap-3 md:px-6 md:py-3 lg:px-7"
+          style={{ paddingTop: 'calc(10px + var(--safe-top))' }}
         >
           {/* Mobile Brand (click to refresh page; 5 rapid taps open 6-digit PIN unlock) */}
           <button
             type="button"
             onClick={handleBrandClick}
             title="点击刷新当前页面"
-            className="group flex items-center gap-2 md:hidden cursor-pointer"
+            className="group flex shrink-0 items-center gap-2 whitespace-nowrap md:hidden cursor-pointer min-h-[36px]"
           >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 transition-transform duration-300 group-active:rotate-180">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 transition-transform duration-300 group-active:rotate-180">
               <Sparkles className="h-3.5 w-3.5 text-white" />
             </div>
-            <span className="text-sm font-semibold text-white">cinema-hub</span>
+            <span className="text-sm font-semibold tracking-tight text-white">cinema-hub</span>
           </button>
 
           {/* Quick Search Trigger */}
           <button
             type="button"
             onClick={() => navigate('/search')}
-            className="hidden md:flex w-full max-w-md items-center gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs text-slate-400 transition-all hover:border-white/[0.16] hover:bg-white/[0.06] hover:text-slate-200 cursor-pointer"
+            className="hidden md:flex min-w-0 flex-1 max-w-md items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs text-slate-400 transition-all hover:border-white/[0.16] hover:bg-white/[0.06] hover:text-slate-200 cursor-pointer"
           >
-            <Search className="h-3.5 w-3.5 text-slate-500" />
-            <span>搜索电影、剧集、番剧或磁力资源…</span>
-            <kbd className="ml-auto rounded border border-white/[0.1] bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            <span className="truncate">搜索电影、剧集、番剧或磁力资源…</span>
+            <kbd className="ml-auto shrink-0 rounded border border-white/[0.1] bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
               /
             </kbd>
           </button>
 
           {/* Right controls: Mobile quick links + L2 Quick Lock + Scope + Global Download Drawer Pill */}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
             {pinEnabled && adultAllowed && (
               <button
                 type="button"
@@ -389,9 +389,9 @@ export function AppShell() {
                   }
                 }}
                 title="当前处于 L2 完整模式，点击立即切回 L1 纯净模式"
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 cursor-pointer"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 cursor-pointer min-h-[34px]"
               >
-                <Lock className="h-3.5 w-3.5 text-amber-300" />
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                 <span className="hidden sm:inline">落锁</span>
               </button>
             )}
@@ -399,21 +399,22 @@ export function AppShell() {
               to="/stream"
               className={({ isActive }) =>
                 cn(
-                  'inline-flex md:hidden items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px]',
+                  'inline-flex shrink-0 md:hidden items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-[11px] min-h-[34px]',
                   isActive
                     ? 'border-blue-500/40 bg-blue-500/20 text-blue-200'
                     : 'border-white/[0.09] bg-white/[0.04] text-sky-300',
                 )
               }
             >
-              边下边播
+              <PlayCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden min-[360px]:inline">边下边播</span>
             </NavLink>
             {portalUrls.jellyfin && (
               <a
                 href={portalUrls.jellyfin}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex md:hidden items-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2 py-1.5 text-[11px] text-indigo-300"
+                className="hidden min-[430px]:inline-flex md:hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/[0.09] bg-white/[0.04] px-2 py-1.5 text-[11px] text-indigo-300 min-h-[34px]"
               >
                 Jellyfin
               </a>
@@ -423,7 +424,7 @@ export function AppShell() {
                 type="button"
                 onClick={copyLanUrl}
                 title="同一 Wi-Fi / 局域网下的手机、平板或电视打开此地址即可访问（点击复制）"
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/20 bg-emerald-500/[0.08] px-2.5 py-1 text-[11px] font-medium text-emerald-200/95 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/15 cursor-pointer"
+                className="hidden xl:inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-400/20 bg-emerald-500/[0.08] px-2.5 py-1 text-[11px] font-medium text-emerald-200/95 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/15 cursor-pointer"
               >
                 <Wifi className="h-3 w-3 shrink-0 text-emerald-400" />
                 <span className="font-mono tnum tracking-tight">{lanDisplay}</span>
@@ -437,7 +438,7 @@ export function AppShell() {
             {scope && (
               <Badge
                 variant={scope === 'wan' ? 'warn' : 'muted'}
-                className="hidden sm:inline-flex"
+                className="hidden lg:inline-flex shrink-0 whitespace-nowrap"
                 title={scope === 'lan' ? '当前为局域网直连，同一 Wi-Fi 下的设备可通过左侧地址访问' : undefined}
               >
                 {scope === 'wan' ? '外网访问' : '局域网直连'}
@@ -448,17 +449,24 @@ export function AppShell() {
               type="button"
               onClick={toggleDownloads}
               className={cn(
-                'tnum flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer',
+                'tnum flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-all cursor-pointer min-h-[34px] sm:gap-2 sm:px-3',
                 activeCount > 0 || dlSpeed > 0
                   ? 'border-blue-400/35 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25'
                   : 'border-white/[0.09] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08] hover:text-white',
               )}
             >
-              <Download className={cn('h-3.5 w-3.5', dlSpeed > 0 && 'text-blue-400 animate-pulse')} />
-              <span>{dlSpeed > 0 ? fmtSpeed(dlSpeed) : '下载队列'}</span>
+              <Download className={cn('h-3.5 w-3.5 shrink-0', dlSpeed > 0 && 'text-blue-400 animate-pulse')} />
+              <span>{dlSpeed > 0 ? fmtSpeed(dlSpeed) : '下载'}</span>
               {jobs.length > 0 && (
-                <span className="rounded-md bg-white/[0.1] px-1.5 py-0.5 text-[10px] text-slate-200">
-                  {activeCount > 0 ? `${activeCount} 进行中` : jobs.length}
+                <span className="rounded-md bg-white/[0.1] px-1.5 py-0.5 text-[10px] text-slate-200 whitespace-nowrap">
+                  {activeCount > 0 ? (
+                    <>
+                      {activeCount}
+                      <span className="hidden sm:inline"> 进行中</span>
+                    </>
+                  ) : (
+                    jobs.length
+                  )}
                 </span>
               )}
             </button>
@@ -528,15 +536,15 @@ export function AppShell() {
         )}
 
         {/* Page Outlet */}
-        <main className="flex-1 px-4 py-5 pb-24 md:px-7 md:py-6 md:pb-10 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 px-3.5 py-4 pb-24 md:px-6 md:py-6 md:pb-10 lg:px-7 max-w-[1440px] w-full mx-auto">
           <Outlet />
         </main>
       </div>
 
-      {/* Mobile Bottom 4-Tab Bar (App-like PWA navigation) */}
+      {/* Mobile Bottom 5-Tab Bar (App-like PWA navigation) */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t border-white/[0.08] bg-[#0B0E16]/92 px-2 pt-2 backdrop-blur-2xl md:hidden"
-        style={{ paddingBottom: 'calc(8px + var(--safe-bottom))' }}
+        className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t border-white/[0.08] bg-[#0B0E16]/94 px-1.5 pt-1.5 backdrop-blur-2xl md:hidden"
+        style={{ paddingBottom: 'calc(6px + var(--safe-bottom))' }}
       >
         {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
           <NavLink
@@ -544,18 +552,18 @@ export function AppShell() {
             to={to}
             className={({ isActive }) =>
               cn(
-                'relative flex min-w-[64px] flex-col items-center gap-1 rounded-xl px-3 py-1 text-[11px] font-medium transition-colors',
+                'relative flex flex-1 min-w-0 min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[11px] font-medium transition-colors',
                 isActive ? 'text-blue-400' : 'text-slate-500',
               )
             }
           >
             <Icon className="h-5 w-5" />
-            <span>{label}</span>
+            <span className="truncate">{label}</span>
             {to === '/admin' && smartHasAlert && (
-              <span className="absolute right-3 top-1 h-2 w-2 rounded-full bg-red-500" />
+              <span className="absolute right-1/4 top-1.5 h-2 w-2 rounded-full bg-red-500" />
             )}
             {to === '/subscriptions' && subHasUnread && (
-              <span className="absolute right-3 top-1 h-2 w-2 rounded-full bg-red-500" />
+              <span className="absolute right-1/4 top-1.5 h-2 w-2 rounded-full bg-red-500" />
             )}
           </NavLink>
         ))}

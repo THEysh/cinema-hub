@@ -584,7 +584,7 @@ export function MteamCardsSection() {
             </div>
           </div>
           <div className="h-8 w-px bg-white/[0.08] hidden sm:block" />
-          <div className="grid grid-cols-3 gap-4 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2 text-xs">
             <div>
               <div className="text-[10px] text-slate-500">市场挂单数</div>
               <div className="tnum font-semibold text-slate-200">
@@ -677,11 +677,11 @@ export function MteamCardsSection() {
       {/* Sub-view Tabs + Filters */}
       <div className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#0B0E16] p-1 text-xs">
+          <div className="flex max-w-full overflow-x-auto no-scrollbar rounded-xl border border-white/[0.08] bg-[#0B0E16] p-1 text-xs">
             {(
               [
                 { id: 'inventory', label: '我的背包 · 一键卖卡', icon: Layers },
-                { id: 'market', label: '市场行情 · 按稀有度查价', icon: BarChart3 },
+                { id: 'market', label: '市场行情 · 查价', icon: BarChart3 },
                 { id: 'orders', label: '我的挂单与成交', icon: ShoppingBag },
               ] as const
             ).map((t) => {
@@ -695,11 +695,11 @@ export function MteamCardsSection() {
                     setPage(1)
                   }}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition-colors cursor-pointer',
+                    'inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3 py-2 sm:py-1.5 font-semibold transition-colors cursor-pointer',
                     view === t.id ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200',
                   )}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   {t.label}
                 </button>
               )

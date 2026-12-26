@@ -28,7 +28,7 @@ export function BatchActionBar({
   const allSelected = totalCount > 0 && selectedCount >= totalCount
   return (
     <div
-      className="fixed inset-x-3 bottom-4 z-40 mx-auto max-w-3xl rounded-2xl border border-white/15 bg-[#111624]/95 px-3.5 py-2.5 shadow-2xl shadow-black/80 backdrop-blur-xl"
+      className="fixed inset-x-3 bottom-[72px] md:bottom-4 z-40 mx-auto max-w-3xl rounded-2xl border border-white/15 bg-[#111624]/95 px-3.5 py-2.5 shadow-2xl shadow-black/80 backdrop-blur-xl"
       style={{ marginBottom: 'var(--safe-bottom, 0px)' }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">

@@ -324,11 +324,11 @@ export function SettingsSection() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Card 1: qBittorrent */}
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 sm:p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Download className="h-4 w-4 text-emerald-400" />
-              <h3 className="text-sm font-semibold text-white">qBittorrent 下载器</h3>
+              <Download className="h-4 w-4 shrink-0 text-emerald-400" />
+              <h3 className="text-sm font-semibold text-white whitespace-nowrap">qBittorrent 下载器</h3>
             </div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="ghost" disabled={detectingQb} onClick={() => void runDetectQb()}>
@@ -376,7 +376,7 @@ export function SettingsSection() {
                 下载。
               </p>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">用户名</label>
                 <Input value={form.qb_user || ''} onChange={(e) => setVal('qb_user', e.target.value)} placeholder="admin" />
@@ -392,11 +392,11 @@ export function SettingsSection() {
         </section>
 
         {/* Card 2: Jellyfin */}
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5 space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 sm:p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Film className="h-4 w-4 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-white">Jellyfin 媒体服务器</h3>
+              <Film className="h-4 w-4 shrink-0 text-indigo-400" />
+              <h3 className="text-sm font-semibold text-white whitespace-nowrap">Jellyfin 媒体服务器</h3>
             </div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="ghost" disabled={detectingJf} onClick={() => void runDetectJf()}>
@@ -452,7 +452,7 @@ export function SettingsSection() {
                 </a>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
                   <span>外部 / 自定义访问地址（留空则同源 IP 访问）</span>

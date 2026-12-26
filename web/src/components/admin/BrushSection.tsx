@@ -1073,7 +1073,7 @@ export function BrushSection() {
       {/* Main Dashboard Card */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-5 shadow-lg shadow-black/25 space-y-5">
         {/* Top Row: Engine Control + Account/Traffic + Keepalive */}
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,3.6fr)_minmax(0,6.4fr)_minmax(0,2fr)]">
+        <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-[minmax(0,3.6fr)_minmax(0,6.4fr)_minmax(0,2fr)]">
           {/* 1. Engine Control Card */}
           <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1.5">
@@ -1224,37 +1224,41 @@ export function BrushSection() {
 
             {acc && (
               <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
-                {/* Compact Daily Upload Cap (24h calendar day 00:00 reset) */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px]">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-slate-200">每日上传上限 (GB)</span>
-                      <span className="tnum text-slate-400">
-                        今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
-                        {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
-                      </span>
-                      {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
-                    </div>
-                    <p
-                      className="text-[10px] text-slate-500"
-                      title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复"
+                {/* Compact frameless single-row Daily Upload Cap (24h calendar day 00:00 reset) */}
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-[11px]">
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 min-w-0"
+                    title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复（0 = 不限）"
+                  >
+                    <span className="font-medium text-slate-200 whitespace-nowrap">每日上传上限</span>
+                    <span className="tnum text-slate-400 whitespace-nowrap">
+                      今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
+                      {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
+                    </span>
+                    <span
+                      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-white/15 text-[10px] text-slate-400 cursor-help"
+                      aria-label="自然日 00:00 重置，达标自动压至 1 KB/s 保时魔，0 = 不限"
                     >
-                      达标自动压至 1 KB/s 保时魔，次日 00:00 恢复（0 = 不限）
-                    </p>
+                      ?
+                    </span>
+                    {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={100000}
-                      value={dailyUploadLimitGb}
-                      onChange={(e) => {
-                        setCfgDirty(true)
-                        setDailyUploadLimitGb(e.target.value)
-                      }}
-                      placeholder="0"
-                      className="tnum h-7 w-16 px-2 text-[11px]"
-                    />
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="inline-flex items-center gap-1">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={dailyUploadLimitGb}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setDailyUploadLimitGb(e.target.value)
+                        }}
+                        placeholder="0"
+                        className="tnum h-7 w-16 px-2 text-[11px]"
+                      />
+                      <span className="text-[10px] text-slate-500">GB</span>
+                    </div>
                     {[0, 100, 200].map((gb) => (
                       <button
                         key={gb}
@@ -1286,7 +1290,7 @@ export function BrushSection() {
                   </div>
                 </div>
 
-                <div className="tnum flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <div className="tnum flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-slate-400">
                   <span>
                     本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
                   </span>

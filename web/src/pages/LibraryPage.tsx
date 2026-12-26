@@ -389,8 +389,8 @@ export function LibraryPage() {
           </div>
         )}
 
-        <div className="ml-auto flex items-center gap-2 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-56">
+        <div className="ml-auto flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative w-full sm:w-56">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <Input
               value={q}
