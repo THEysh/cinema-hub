@@ -560,8 +560,20 @@ def _http_opener(proxy: str = "") -> urllib.request.OpenerDirector:
 
 def _friendly_net_err(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
-        if exc.code in (401, 403):
-            return f"鉴权失败（HTTP {exc.code}），请检查账号密码或 API Key"
+        body = ""
+        try:
+            body = exc.read(512).decode("utf-8", "ignore").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        low = body.lower()
+        if exc.code == 403:
+            if any(k in low for k in ("banned", "封禁", "too many failed", "失败次数过多")):
+                return "本机 IP 已被 qBittorrent 临时封禁（此前认证失败次数过多），请先核对 qB 密码后再重启 qBittorrent 客户端即可立刻解封"
+            if any(k in low for k in ("host", "csrf", "unauthorized")):
+                return "qBittorrent 拒绝了跨主机访问（Host / CSRF 保护拦截），请在 qB 设置 → Web UI 关闭「启用 Host header 属性验证」或添加白名单子网"
+            return "账号密码或 API Key 不正确，请核对后重新填写"
+        if exc.code == 401:
+            return "账号密码或 API Key 不正确，请核对后重新填写"
         return f"服务端返回错误（HTTP {exc.code}）"
     if isinstance(exc, urllib.error.URLError):
         reason = str(getattr(exc, "reason", exc))
