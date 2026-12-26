@@ -86,6 +86,7 @@ class NotifierTests(unittest.TestCase):
             r1 = notifier.send("throttle", "限流", "第 1 次", sync=True, cooldown=600)
             self.assertTrue(r1["ok"])
             self.assertEqual(m_post.call_count, 1)
+            self.assertEqual(m_post.call_args[0][1].get("icon"), notifier.DEFAULT_BARK_ICON)
 
             r2 = notifier.send("throttle", "限流", "第 2 次", sync=True, cooldown=600)
             self.assertEqual(r2.get("skipped"), "cooldown")

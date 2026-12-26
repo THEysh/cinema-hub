@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 UA = "CinemaHub-Notifier/2.8"
+DEFAULT_BARK_ICON = "https://cdn.jsdelivr.net/gh/THEysh/cinema-hub@main/docs/images/app-icon-192.png"
 
 _LOCK = threading.Lock()
 _COOLDOWN_AT: Dict[str, float] = {}
@@ -109,14 +110,15 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) ->
 
 
 def _send_bark(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
-    return _http_post_json(
-        cfg["bark_url"],
-        {
-            "title": title,
-            "body": body or title,
-            "group": "CinemaHub",
-        },
-    )
+    icon = _env("NOTIFY_BARK_ICON", DEFAULT_BARK_ICON)
+    payload: Dict[str, Any] = {
+        "title": title,
+        "body": body or title,
+        "group": "CinemaHub",
+    }
+    if icon:
+        payload["icon"] = icon
+    return _http_post_json(cfg["bark_url"], payload)
 
 
 def _build_webhook_payload(url: str, title: str, body: str, event: str) -> Dict[str, Any]:

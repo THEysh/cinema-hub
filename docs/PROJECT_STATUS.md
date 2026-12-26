@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.8.3`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.8.4`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -126,6 +126,7 @@
 | `v2.8.1`            | 修复与体验打磨：① 修复 `settings_store.apply_to_runtime()` 未同步 `NOTIFY_*` 与 `ADULT_PIN` 到 `os.environ` 导致保存 PushPlus 后仍提示「未配置任何推送通道」的问题；② 支持 PushPlus 直接填 32 位 Token 自动识别（无需前缀），并移除 Telegram Bot 相关代码与界面；③ 内容分级锁新增系统设置内直接切换「L1 纯净模式 ↔ L2 完整模式」按钮，移除「无操作自动落锁时长」超时踢回机制；④ 为系统设置页密钥输入框添加 `autoComplete="new-password"`，彻底杜绝浏览器自动填充引发的 qB 403 误报 |
 | `v2.8.2`            | 优化连通性测试 403 报错提示（`settings_store._friendly_net_err`）：读取响应正文精准区分「本机 IP 已被 qBittorrent 临时封禁（请先核对密码再重启 qB 解封）」、「Host / CSRF 保护拦截」与「账号密码或 API Key 不正确」，不再笼统显示冰冷的 `HTTP 403` |
 | `v2.8.3`            | 精简消息通知推送通道：彻底移除 PushPlus / Server酱（`notify_sckey`）相关前后端代码与配置项，保留更清爽易用的「群机器人 Webhook（企微 / 钉钉 / 飞书 / 通用）」与「Bark (iOS)」双通道 |
+| `v2.8.4`            | 修复 Bark (iOS) 推送通知未显示项目图标的问题：导出 Cinema Hub 192×192 PNG 应用图标（`docs/images/app-icon-192.png`）并通过 jsDelivr CDN 随 Bark 报文自动携带 `icon` 字段（国内 iOS 直连免代理可见） |
 
 ---
 
