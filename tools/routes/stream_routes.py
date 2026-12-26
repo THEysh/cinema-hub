@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""边下边播聚合路由（/api/stream/*）：融合 streamer 实时任务、续播记录、片库元数据与 L1/L2 分级隔离。"""
+"""边下边播聚合路由（/api/stream/*）：融合 streamer 实时任务、续播记录、片库完整元数据与 L1/L2 分级隔离。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,11 @@ _RE_1080P = re.compile(r"1080[pi]", re.I)
 _RE_720P = re.compile(r"720p", re.I)
 _RE_HDR = re.compile(r"(?:hdr10\+?|hdr|dolby[\s._-]?vision|\bdv\b)", re.I)
 _HEX40 = re.compile(r"^[0-9a-f]{40}$", re.I)
+_NORM_RE = re.compile(r"[^0-9a-z\u3400-\u9fff]+", re.I)
+
+
+def _norm_key(s: str) -> str:
+    return _NORM_RE.sub("", str(s or "").lower())
 
 
 def _streamer_get_json(srv, path: str, cookie: str = "", timeout: float = 8.0):
@@ -66,6 +71,90 @@ def _ledger_map(srv) -> dict[str, dict]:
     return out
 
 
+def _library_index(srv, allow_adult: bool) -> tuple[dict[str, dict], dict[str, dict], list[tuple[str, dict]]]:
+    """从片库 SWR 缓存（<10ms）建立快速索引：by_src_norm / by_title_norm / title_list。"""
+    by_src: dict[str, dict] = {}
+    by_title: dict[str, dict] = {}
+    title_list: list[tuple[str, dict]] = []
+    lib_fn = getattr(srv, "library_payload", None)
+    if not callable(lib_fn):
+        return by_src, by_title, title_list
+    try:
+        payload = lib_fn(include_adult=allow_adult) or {}
+        groups = payload.get("groups") or []
+    except Exception:  # noqa: BLE001
+        return by_src, by_title, title_list
+
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        title = str(g.get("title") or "").strip()
+        poster = str(g.get("poster") or g.get("cover") or "").strip()
+        info = {
+            "display_title": title,
+            "year": str(g.get("year") or "").strip(),
+            "rating": g.get("vote"),
+            "overview": str(g.get("overview") or "").strip(),
+            "poster": poster,
+            "tmdb_id": str(g.get("tmdb_id") or "").strip(),
+            "media_kind": str(g.get("tmk") or ("tv" if g.get("kind") == "tv" else "movie")),
+            "jf_id": str(g.get("jf_id") or "").strip(),
+            "lib_kind": str(g.get("kind") or ""),
+        }
+        nt = _norm_key(title)
+        if nt:
+            by_title[nt] = info
+            if len(nt) >= 2:
+                title_list.append((nt, info))
+        for ent in (g.get("items") or []):
+            if not isinstance(ent, dict):
+                continue
+            for field in ("src", "target"):
+                val = str(ent.get(field) or "").strip()
+                if not val:
+                    continue
+                base = os.path.basename(val.replace("\\", "/").rstrip("/"))
+                nb = _norm_key(base)
+                if nb:
+                    by_src[nb] = info
+                # 同步索引上一级目录名（剧集包常用）
+                parent = os.path.basename(os.path.dirname(val.replace("\\", "/").rstrip("/")))
+                np = _norm_key(parent)
+                if np and len(np) >= 4:
+                    by_src.setdefault(np, info)
+    # 长的片名优先匹配，避免短词误撞
+    title_list.sort(key=lambda x: -len(x[0]))
+    return by_src, by_title, title_list
+
+
+def _match_library(
+    raw_name: str,
+    clean_title: str,
+    by_src: dict[str, dict],
+    by_title: dict[str, dict],
+    title_list: list[tuple[str, dict]],
+) -> dict:
+    """将种子名或台账标题匹配到片库条目，复用其封面、中文片名、简介与 Jellyfin ID。"""
+    n_raw = _norm_key(raw_name)
+    if n_raw and n_raw in by_src:
+        return by_src[n_raw]
+    n_clean = _norm_key(clean_title)
+    if n_clean:
+        if n_clean in by_title:
+            return by_title[n_clean]
+        if n_clean in by_src:
+            return by_src[n_clean]
+    if n_raw:
+        # 优先精确包含片库中文/英文片名（例如 "[凡人修仙传].A.Mortal's.Journey..." 包含 "凡人修仙传"）
+        for nt, info in title_list:
+            if len(nt) >= 3 and nt in n_raw:
+                return info
+            # 2 字中文片名也允许在方括号/开头命中
+            if len(nt) == 2 and any("\u4e00" <= ch <= "\u9fff" for ch in nt) and n_raw.startswith(nt):
+                return info
+    return {}
+
+
 def _meta_from_cache(srv, raw_title: str, clean_title: str = "", is_adult: bool = False) -> dict:
     """零网络阻塞地从本地 _META_CACHE / jav_meta 缓存提取封面、中文片名、年份、评分与简介。"""
     if is_adult:
@@ -90,7 +179,7 @@ def _meta_from_cache(srv, raw_title: str, clean_title: str = "", is_adult: bool 
         return {}
 
     try:
-        parsed = srv.organizer.parse_title(clean_title or raw_title) if hasattr(srv, "organizer") else {}
+        parsed = srv.parse_release(clean_title or raw_title) if hasattr(srv, "parse_release") else {}
         pt = (parsed.get("title") or clean_title or "").strip()
         py = str(parsed.get("year") or "").strip()
         if pt and hasattr(srv, "_meta_key") and hasattr(srv, "_meta_cached"):
@@ -102,18 +191,18 @@ def _meta_from_cache(srv, raw_title: str, clean_title: str = "", is_adult: bool 
                 return {
                     "display_title": match.get("zh") or match.get("en") or pt,
                     "year": str(match.get("year") or py),
-                    "rating": match.get("rating"),
+                    "rating": match.get("vote_average") or match.get("vote"),
                     "overview": str(match.get("overview") or "").strip(),
                     "poster": str(match.get("poster") or "").strip(),
-                    "tmdb_id": match.get("id"),
-                    "media_kind": match.get("kind") or "",
+                    "tmdb_id": str(match.get("tmdb_id") or match.get("id") or ""),
+                    "media_kind": match.get("kind") or "movie",
                 }
     except Exception:  # noqa: BLE001
         pass
     return {}
 
 
-def _classify_item(t: dict, ledger_rec: dict | None, adult: bool) -> tuple[str, str]:
+def _classify_item(t: dict, ledger_rec: dict | None, lib_hit: dict, adult: bool) -> tuple[str, str]:
     """返回 (group, source_label)：group ∈ ('adult', 'brush', 'library', 'downloading')。"""
     if adult:
         return "adult", "成人区"
@@ -121,6 +210,10 @@ def _classify_item(t: dict, ledger_rec: dict | None, adult: bool) -> tuple[str, 
     cat = str(t.get("category") or "").strip().lower()
     if cat == "brush" or "/brush" in sp:
         return "brush", "刷流临时"
+    if lib_hit:
+        lk = str(lib_hit.get("lib_kind") or "").lower()
+        lbl_map = {"movies": "电影 · 已入库", "tv": "剧集 · 已入库", "anime": "动漫 · 已入库"}
+        return "library", lbl_map.get(lk, "影视 · 已入库")
     if ledger_rec:
         ck = str(ledger_rec.get("cat_key") or "").lower()
         lbl_map = {"movies": "电影 · 已入库", "tv": "剧集 · 已入库", "anime": "动漫 · 已入库", "music": "音乐 · 已入库"}
@@ -133,8 +226,10 @@ def _classify_item(t: dict, ledger_rec: dict | None, adult: bool) -> tuple[str, 
 
 
 def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool) -> dict:
-    """将 streamer 原始任务 + 续播记录 + 台账/元数据缓存聚合为统一前端 DTO。"""
+    """将 streamer 原始任务 + 续播记录 + 片库完整元数据 + 台账聚合为统一前端 DTO。"""
     lmap = _ledger_map(srv)
+    by_src, by_title, title_list = _library_index(srv, allow_adult=allow_adult)
+
     items = []
     by_hash: dict[str, dict] = {}
     counts = {"all": 0, "downloading": 0, "library": 0, "brush": 0, "adult": 0}
@@ -156,9 +251,13 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
         if adult and not allow_adult:
             continue
 
-        group, source_label = _classify_item(t, lrec, adult)
         clean_title = str((lrec or {}).get("title") or "").strip()
-        meta = _meta_from_cache(srv, nm, clean_title=clean_title, is_adult=adult)
+        # 1) 优先复用「片库」完整刮削结果（封面、中文名、简介、评分、Jellyfin ID）
+        lib_hit = {} if adult else _match_library(nm, clean_title, by_src, by_title, title_list)
+        # 2) 未命中片库时回退本地 _META_CACHE / jav_meta
+        meta = lib_hit if lib_hit else _meta_from_cache(srv, nm, clean_title=clean_title, is_adult=adult)
+
+        group, source_label = _classify_item(t, lrec, lib_hit, adult)
         res, hdr = _detect_badges(nm)
 
         prog = float(t.get("progress") or 0)
@@ -184,6 +283,9 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
             "year": meta.get("year") or "",
             "rating": meta.get("rating"),
             "overview": meta.get("overview") or "",
+            "tmdb_id": meta.get("tmdb_id") or "",
+            "media_kind": meta.get("media_kind") or "",
+            "jf_id": meta.get("jf_id") or "",
             "jav_code": meta.get("jav_code") or "",
             "play_url": f"/stream/play/{h}",
         }
@@ -195,10 +297,8 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
         if group in counts:
             counts[group] += 1
 
-    # 下载中优先，其次按标题排序
     items.sort(key=lambda x: (0 if x["downloading"] else 1, -x["dlspeed"], x["display_title"].lower()))
 
-    # 构造「继续观看」列表（过滤掉已看完 >95% 或不足 5 秒的记录）
     resumes = []
     if isinstance(raw_resumes, dict):
         for k, rec in raw_resumes.items():

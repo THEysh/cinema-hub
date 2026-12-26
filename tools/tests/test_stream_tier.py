@@ -135,6 +135,60 @@ class StreamTierTests(unittest.TestCase):
             self.assertTrue(dune["hdr"])
             self.assertNotIn(".seed_vault", dune["source_label"])
 
+    def test_stream_overview_reuses_library_poster_and_metadata(self):
+        """已入库保种种子直接复用片库的封面、中文片名、简介、评分与 Jellyfin ID。"""
+        with tempfile.TemporaryDirectory() as td:
+            def fake_lib(include_adult=True):
+                return {
+                    "ok": True,
+                    "groups": [
+                        {
+                            "key": "tv:凡人修仙传",
+                            "kind": "tv",
+                            "title": "凡人修仙传",
+                            "year": "2020",
+                            "tmdb_id": "106449",
+                            "tmk": "tv",
+                            "jf_id": "jf_999",
+                            "vote": 8.6,
+                            "overview": "一个普通山村穷小子，偶然之下跨入江湖小门派。",
+                            "poster": "/api/jf/img/jf_999/Primary",
+                            "items": [],
+                        }
+                    ],
+                }
+
+            fake_srv = SimpleNamespace(
+                STATE_DIR=td,
+                resource_ledger=None,
+                organizer=None,
+                jav_meta=None,
+                library_payload=fake_lib,
+            )
+            raw_torrents = [
+                {
+                    "hash": "4" * 40,
+                    "name": "[凡人修仙传].A.Mortal's.Journey.S01.2020.2160p.WEB-DL.H265.10bit.HDR.AAC-OurTV",
+                    "progress": 1.0,
+                    "state": "uploading",
+                    "size": 185 * 1024 ** 3,
+                    "dlspeed": 0,
+                    "eta": 0,
+                    "save_path": "/data/.seed_vault/" + "4" * 40,
+                    "category": "",
+                }
+            ]
+            ov = stream_routes.build_overview(fake_srv, raw_torrents, {}, allow_adult=False)
+            self.assertEqual(len(ov["items"]), 1)
+            it = ov["items"][0]
+            self.assertEqual(it["display_title"], "凡人修仙传")
+            self.assertEqual(it["poster"], "/api/jf/img/jf_999/Primary")
+            self.assertEqual(it["year"], "2020")
+            self.assertEqual(it["rating"], 8.6)
+            self.assertEqual(it["tmdb_id"], "106449")
+            self.assertEqual(it["jf_id"], "jf_999")
+            self.assertEqual(it["source_label"], "剧集 · 已入库")
+
 
 if __name__ == "__main__":
     unittest.main()

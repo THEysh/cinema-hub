@@ -19,6 +19,9 @@ export interface StreamItem {
   year: string
   rating?: number | null
   overview: string
+  tmdb_id?: string
+  media_kind?: string
+  jf_id?: string
   jav_code: string
   play_url: string
 }

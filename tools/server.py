@@ -9516,9 +9516,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "当前处于纯净模式"}, 403)
                 return
 
+        # 边下边播首页：一律 302 跳转至主站原生 React「边下边播」页（/#/stream），
+        # 彻底封堵旧版未分级列表页，哪怕 streamer 容器未同步更新也安全返回主界面。
+        if path in ("/stream", "/stream/", "/stream/index.html"):
+            self._send(302, "", "text/plain; charset=utf-8", extra={"Location": "/#/stream"})
+            return
+
         # 边下边播：登录态在这一行之前已经校验过（streamer 自己没有任何鉴权），
         # 这是并进 finder 最大的收益，不能挪到 _guard 前面去。
         if is_stream_path(path):
+            # L1 纯净模式双重防线：即使 streamer 容器尚未更新，finder 也在反代层硬拦截成人播放路径
+            import tier_guard
+            if not tier_guard.adult_allowed_for_handler(self):
+                _hm = re.search(r"/([0-9a-f]{40})(?:/|$)", path, re.I)
+                if _hm:
+                    from streamerlib.tier import is_adult_torrent
+                    if is_adult_torrent(_hm.group(1), state_dir=STATE_DIR):
+                        self._send(403, "当前处于纯净模式，无法访问成人资源", "text/plain; charset=utf-8")
+                        return
             self._proxy_stream()
             return
 

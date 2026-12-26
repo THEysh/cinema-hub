@@ -28,6 +28,7 @@ import {
   type MetaItem,
   type StreamItem,
   type StreamPlayableResp,
+  type TmdbItem,
 } from '@/lib/api'
 import { cn, fmtBytes } from '@/lib/utils'
 import { useTier } from '@/components/shared/TierProvider'
@@ -35,6 +36,8 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { ModalShell } from '@/components/ui/ModalShell'
+import { MediaDetailModal } from '@/components/media/MediaDetailModal'
+import { JavDetailModal } from '@/components/shared/JavDetailModal'
 
 type GroupTab = 'all' | 'downloading' | 'library' | 'brush' | 'adult'
 
@@ -198,6 +201,8 @@ export function StreamPage() {
   const [keyword, setKeyword] = useState('')
   const [showUnplayable, setShowUnplayable] = useState(false)
   const [epItem, setEpItem] = useState<StreamItem | null>(null)
+  const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
+  const [javDetailCode, setJavDetailCode] = useState<string | null>(null)
 
   // 异步补全下载中/未命中缓存的 TMDB 海报与简介（与片库无缝统一）
   const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
@@ -223,27 +228,48 @@ export function StreamPage() {
   const resumes = useMemo(() => overviewQ.data?.resumes || [], [overviewQ.data])
   const counts = overviewQ.data?.counts
 
-  // 异步为无海报的非成人任务补全 TMDB 海报与中文片名
+  // 异步为无海报的非成人任务补全 TMDB 海报与中文片名（显式 jav=false，且不被 6s 轮询中断）
   useEffect(() => {
     const missing = rawItems
       .filter((it) => !it.is_adult && !it.poster && !fetchedTitlesRef.current.has(it.name))
       .map((it) => it.name)
-      .slice(0, 30)
+      .slice(0, 20)
     if (missing.length === 0) return
     for (const t of missing) fetchedTitlesRef.current.add(t)
 
-    const ac = new AbortController()
     void streamMetaBatch(
       missing,
       (title, meta) => {
-        if (meta && (meta.poster || meta.title)) {
+        if (meta && (meta.poster || meta.title || meta.tmdb_id)) {
           setMetaMap((prev) => ({ ...prev, [title]: meta }))
         }
       },
-      ac.signal,
+      undefined,
+      { jav: false },
     ).catch(() => {})
-    return () => ac.abort()
   }, [rawItems])
+
+  // L2 成人任务若缺封面，异步走 jav=true 补全番号封面
+  useEffect(() => {
+    if (!adultAllowed) return
+    const missingAdult = rawItems
+      .filter((it) => it.is_adult && !it.poster && !fetchedTitlesRef.current.has(it.name))
+      .map((it) => it.name)
+      .slice(0, 15)
+    if (missingAdult.length === 0) return
+    for (const t of missingAdult) fetchedTitlesRef.current.add(t)
+
+    void streamMetaBatch(
+      missingAdult,
+      (title, meta) => {
+        if (meta && (meta.poster || meta.title || meta.jav_code)) {
+          setMetaMap((prev) => ({ ...prev, [title]: meta }))
+        }
+      },
+      undefined,
+      { jav: true },
+    ).catch(() => {})
+  }, [rawItems, adultAllowed])
 
   // 轻探测前 16 个任务的可播状态（避免把无视频的蓝光/压缩包标成亮蓝可播）
   useEffect(() => {
@@ -283,6 +309,9 @@ export function StreamPage() {
         year: it.year || m.year || '',
         rating: it.rating ?? m.vote ?? null,
         overview: it.overview || m.overview || '',
+        tmdb_id: it.tmdb_id || (m.tmdb_id ? String(m.tmdb_id) : ''),
+        media_kind: it.media_kind || m.kind || '',
+        jav_code: it.jav_code || m.jav_code || '',
       }
     })
   }, [rawItems, metaMap])
@@ -538,7 +567,29 @@ export function StreamPage() {
                 className="group flex flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111520]/90 hover:border-white/[0.18] hover:shadow-xl hover:shadow-black/40 transition-all"
               >
                 {/* Poster / Unified Cinema Cover */}
-                <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#0B0E17]">
+                <div
+                  onClick={() => {
+                    if (it.jav_code) {
+                      setJavDetailCode(it.jav_code)
+                    } else if (it.tmdb_id) {
+                      setDetailTmdb({
+                        id: it.tmdb_id,
+                        kind: it.media_kind === 'tv' ? 'tv' : 'movie',
+                        title: it.display_title,
+                        year: it.year,
+                        poster: it.poster,
+                        vote: it.rating ?? undefined,
+                        overview: it.overview,
+                        in_lib: it.group === 'library',
+                      })
+                    }
+                  }}
+                  title={it.tmdb_id || it.jav_code ? '点击查看影片详情与简介' : undefined}
+                  className={cn(
+                    'relative aspect-[2/3] w-full overflow-hidden bg-[#0B0E17]',
+                    (it.tmdb_id || it.jav_code) && 'cursor-pointer',
+                  )}
+                >
                   {pSrc ? (
                     <img
                       src={pSrc}
@@ -702,8 +753,10 @@ export function StreamPage() {
         </div>
       )}
 
-      {/* Episode Picker Modal */}
+      {/* Episode Picker & Detail Modals */}
       <EpisodePickerModal item={epItem} onClose={() => setEpItem(null)} />
+      <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
+      <JavDetailModal code={javDetailCode} onClose={() => setJavDetailCode(null)} />
     </div>
   )
 }

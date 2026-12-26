@@ -43,12 +43,12 @@ export function TierProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient()
   const [modalOpen, setModalOpen] = useState(false)
   const [forgotMode, setForgotMode] = useState(false)
-  const [digits, setDigits] = useState<string[]>(['', '', '', '', '', ''])
+  const [pinValue, setPinValue] = useState('')
   const [adminPass, setAdminPass] = useState('')
   const [newPin, setNewPin] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [errMsg, setErrMsg] = useState('')
-  const inputRefs = useRef<Array<HTMLInputElement | null>>([])
+  const pinInputRef = useRef<HTMLInputElement | null>(null)
 
   const tierQ = useQuery({
     queryKey: ['tier-status'],
@@ -71,13 +71,13 @@ export function TierProvider({ children }: { children: ReactNode }) {
       toast.info('当前已处于 L2 完整模式，点击顶栏「落锁」或系统设置中按钮可切回 L1')
       return
     }
-    setDigits(['', '', '', '', '', ''])
+    setPinValue('')
     setAdminPass('')
     setNewPin('')
     setForgotMode(false)
     setErrMsg('')
     setModalOpen(true)
-    setTimeout(() => inputRefs.current[0]?.focus(), 50)
+    setTimeout(() => pinInputRef.current?.focus(), 60)
   }, [pinEnabled, adultAllowed])
 
   const lockNow = useCallback(async () => {
@@ -115,19 +115,19 @@ export function TierProvider({ children }: { children: ReactNode }) {
         const res = await api.tierUnlock(pin)
         if (res.ok && res.adult_allowed) {
           setModalOpen(false)
-          setDigits(['', '', '', '', '', ''])
+          setPinValue('')
           await qc.invalidateQueries()
           toast.success('已切换至 L2 完整模式（可随时手动切回 L1，关闭浏览器自动落锁）')
         } else {
           setErrMsg(res.error || 'PIN 码错误')
-          setDigits(['', '', '', '', '', ''])
-          setTimeout(() => inputRefs.current[0]?.focus(), 50)
+          setPinValue('')
+          setTimeout(() => pinInputRef.current?.focus(), 60)
         }
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error)?.message || '验证失败'
         setErrMsg(msg)
-        setDigits(['', '', '', '', '', ''])
-        setTimeout(() => inputRefs.current[0]?.focus(), 50)
+        setPinValue('')
+        setTimeout(() => pinInputRef.current?.focus(), 60)
       } finally {
         setSubmitting(false)
       }
@@ -163,57 +163,27 @@ export function TierProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const handleDigitChange = (idx: number, raw: string) => {
-    const clean = raw.replace(/\D/g, '')
-    if (!clean) {
-      const next = [...digits]
-      next[idx] = ''
-      setDigits(next)
-      return
-    }
-    const next = [...digits]
-    if (clean.length === 1) {
-      next[idx] = clean
-      setDigits(next)
-      if (idx < 5) {
-        inputRefs.current[idx + 1]?.focus()
-      }
-    } else {
-      for (let i = 0; i < clean.length && idx + i < 6; i++) {
-        next[idx + i] = clean[i]
-      }
-      setDigits(next)
-      const focusIdx = Math.min(5, idx + clean.length)
-      inputRefs.current[focusIdx]?.focus()
-    }
-    const joined = next.join('')
-    if (joined.length === 6) {
-      void submitPin(joined)
+  const handlePinChange = (raw: string) => {
+    const clean = raw.replace(/\D/g, '').slice(0, 6)
+    setPinValue(clean)
+    if (clean.length === 6) {
+      void submitPin(clean)
     }
   }
 
-  const handleKeyDown = (idx: number, e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' && !digits[idx] && idx > 0) {
-      const next = [...digits]
-      next[idx - 1] = ''
-      setDigits(next)
-      inputRefs.current[idx - 1]?.focus()
-    } else if (e.key === 'Escape') {
+  const handlePinKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
       setModalOpen(false)
     }
   }
 
-  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+  const handlePinPaste = (e: ClipboardEvent<HTMLInputElement>) => {
     const pasted = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, 6)
     if (!pasted) return
     e.preventDefault()
-    const next = ['', '', '', '', '', '']
-    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i]
-    setDigits(next)
+    setPinValue(pasted)
     if (pasted.length === 6) {
       void submitPin(pasted)
-    } else {
-      inputRefs.current[Math.min(5, pasted.length)]?.focus()
     }
   }
 
@@ -258,30 +228,48 @@ export function TierProvider({ children }: { children: ReactNode }) {
 
             {!forgotMode ? (
               <>
-                <div className="flex items-center justify-center gap-2.5">
-                  {digits.map((d, idx) => (
-                    <input
-                      key={idx}
-                      ref={(el) => {
-                        inputRefs.current[idx] = el
-                      }}
-                      type="password"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={6}
-                      disabled={submitting}
-                      value={d}
-                      onChange={(e) => handleDigitChange(idx, e.target.value)}
-                      onKeyDown={(e) => handleKeyDown(idx, e)}
-                      onPaste={handlePaste}
-                      className={cn(
-                        'h-12 w-11 rounded-xl border bg-[#0B0E16] text-center font-mono text-lg font-bold text-white outline-none transition-all',
-                        errMsg
-                          ? 'border-red-500/60 focus:border-red-400'
-                          : 'border-white/[0.12] focus:border-blue-500 focus:ring-2 focus:ring-blue-500/25',
-                      )}
-                    />
-                  ))}
+                {/* 单隐藏输入框 + 6 视觉格子：彻底杜绝中文输入法切换焦点导致的双输 Bug */}
+                <div
+                  className="relative flex items-center justify-center gap-2.5 cursor-text"
+                  onClick={() => pinInputRef.current?.focus()}
+                >
+                  <input
+                    ref={pinInputRef}
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    disabled={submitting}
+                    value={pinValue}
+                    onChange={(e) => handlePinChange(e.target.value)}
+                    onKeyDown={handlePinKeyDown}
+                    onPaste={handlePinPaste}
+                    aria-label="6 位安全 PIN 码"
+                    className="absolute inset-0 h-full w-full opacity-0 cursor-text"
+                  />
+                  {Array.from({ length: 6 }).map((_, idx) => {
+                    const filled = idx < pinValue.length
+                    const isActive = idx === Math.min(pinValue.length, 5) && !submitting
+                    return (
+                      <div
+                        key={idx}
+                        className={cn(
+                          'flex h-12 w-11 items-center justify-center rounded-xl border bg-[#0B0E16] font-mono text-lg font-bold text-white transition-all select-none',
+                          errMsg
+                            ? 'border-red-500/60'
+                            : isActive
+                              ? 'border-blue-500 ring-2 ring-blue-500/25'
+                              : filled
+                                ? 'border-blue-500/40'
+                                : 'border-white/[0.12]',
+                        )}
+                      >
+                        {filled ? (
+                          <span className="h-2.5 w-2.5 rounded-full bg-white" />
+                        ) : null}
+                      </div>
+                    )
+                  })}
                 </div>
 
                 {submitting && (

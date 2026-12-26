@@ -186,10 +186,11 @@ export function MteamCatalogView() {
   // 视口懒加载元数据缓存（title -> MetaItem）
   const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
   const requestedMetaRef = useRef<Set<string>>(new Set())
-  const pendingQueueRef = useRef<Set<string>>(new Set())
+  const pendingNormalRef = useRef<Set<string>>(new Set())
+  const pendingAdultRef = useRef<Set<string>>(new Set())
   const flushTimerRef = useRef<number | null>(null)
   const observerRef = useRef<IntersectionObserver | null>(null)
-  const rowElMapRef = useRef<Map<Element, string>>(new Map())
+  const rowElMapRef = useRef<Map<Element, { title: string; adult: boolean }>>(new Map())
   const autoSyncedRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -267,32 +268,59 @@ export function MteamCatalogView() {
 
   const items = useMemo(() => itemsQ.data?.items || [], [itemsQ.data])
 
-  // 微批量冲刷视口内待识别的标题到 streamMetaBatch（每次最多 15 条，绝不刷爆 TMDB/JavBus）
+  // 微批量冲刷视口内待识别的标题到 streamMetaBatch：综合区显式 jav=false 走 TMDB，成人区 jav=true 走 JAV
   const scheduleMetaFlush = useCallback(() => {
     if (flushTimerRef.current != null) return
     flushTimerRef.current = window.setTimeout(() => {
       flushTimerRef.current = null
-      const batch = Array.from(pendingQueueRef.current).slice(0, 15)
-      for (const t of batch) {
-        pendingQueueRef.current.delete(t)
+      const normBatch = Array.from(pendingNormalRef.current).slice(0, 15)
+      for (const t of normBatch) {
+        pendingNormalRef.current.delete(t)
         requestedMetaRef.current.add(t)
       }
-      if (batch.length === 0) return
-      void streamMetaBatch(batch, (title, meta) => {
-        if (meta && (meta.poster || meta.title || meta.jav_code)) {
-          setMetaMap((prev) => ({ ...prev, [title]: meta }))
-        }
-      }).catch(() => {})
-      if (pendingQueueRef.current.size > 0) {
+      if (normBatch.length > 0) {
+        void streamMetaBatch(
+          normBatch,
+          (title, meta) => {
+            if (meta && (meta.poster || meta.title || meta.tmdb_id)) {
+              setMetaMap((prev) => ({ ...prev, [title]: meta }))
+            }
+          },
+          undefined,
+          { jav: false },
+        ).catch(() => {})
+      }
+
+      const adultBatch = Array.from(pendingAdultRef.current).slice(0, 15)
+      for (const t of adultBatch) {
+        pendingAdultRef.current.delete(t)
+        requestedMetaRef.current.add(t)
+      }
+      if (adultBatch.length > 0) {
+        void streamMetaBatch(
+          adultBatch,
+          (title, meta) => {
+            if (meta && (meta.poster || meta.title || meta.jav_code)) {
+              setMetaMap((prev) => ({ ...prev, [title]: meta }))
+            }
+          },
+          undefined,
+          { jav: true },
+        ).catch(() => {})
+      }
+
+      if (pendingNormalRef.current.size > 0 || pendingAdultRef.current.size > 0) {
         scheduleMetaFlush()
       }
     }, 120)
   }, [])
 
   const enqueueMetaTitle = useCallback(
-    (title: string) => {
-      if (!title || requestedMetaRef.current.has(title) || pendingQueueRef.current.has(title)) return
-      pendingQueueRef.current.add(title)
+    (title: string, isAdult: boolean) => {
+      if (!title || requestedMetaRef.current.has(title)) return
+      const q = isAdult ? pendingAdultRef.current : pendingNormalRef.current
+      if (q.has(title)) return
+      q.add(title)
       scheduleMetaFlush()
     },
     [scheduleMetaFlush],
@@ -304,9 +332,9 @@ export function MteamCatalogView() {
       (entries) => {
         for (const ent of entries) {
           if (!ent.isIntersecting) continue
-          const title = rowElMapRef.current.get(ent.target)
-          if (title) {
-            enqueueMetaTitle(title)
+          const info = rowElMapRef.current.get(ent.target)
+          if (info) {
+            enqueueMetaTitle(info.title, info.adult)
             io.unobserve(ent.target)
           }
         }
@@ -328,7 +356,7 @@ export function MteamCatalogView() {
   useEffect(() => {
     const firstVisible = items.filter((it) => shouldScrapeMeta(it, adultAllowed)).slice(0, 10)
     for (const it of firstVisible) {
-      enqueueMetaTitle(it.title)
+      enqueueMetaTitle(it.title, it.adult)
     }
   }, [items, adultAllowed, enqueueMetaTitle])
 
@@ -337,7 +365,7 @@ export function MteamCatalogView() {
       if (!el || !observerRef.current) return
       if (!shouldScrapeMeta(it, adultAllowed)) return
       if (requestedMetaRef.current.has(it.title)) return
-      rowElMapRef.current.set(el, it.title)
+      rowElMapRef.current.set(el, { title: it.title, adult: it.adult })
       observerRef.current.observe(el)
     },
     [adultAllowed],
