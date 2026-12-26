@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -11,6 +12,9 @@ import {
   Database,
   Download,
   ExternalLink,
+  Film,
+  Layers,
+  List,
   ListChecks,
   Loader2,
   Pin,
@@ -23,9 +27,14 @@ import {
 import { toast } from 'sonner'
 import {
   api,
+  apiUrl,
+  posterUrl,
+  streamMetaBatch,
   type CatalogCategory,
   type CatalogItem,
+  type MetaItem,
   type SearchRow,
+  type TmdbItem,
 } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useTier } from '@/components/shared/TierProvider'
@@ -34,8 +43,28 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
+import { MediaDetailModal } from '@/components/media/MediaDetailModal'
+import { JavDetailModal } from '@/components/shared/JavDetailModal'
 
 const PAGE_LIMIT = 60
+
+// 非影视类子分类（音乐/软件/游戏/电子书/有声书/体育/教育/写真/H-游戏/H-漫画）：跳过 TMDB/JAV 刮削，绝不张冠李戴
+const NON_VIDEO_CAT_IDS = new Set([
+  '406', '434', '407', '422', '423', '448', '427', '442', '451', '409',
+  '411', '413', '425', '433',
+])
+
+function shouldScrapeMeta(it: CatalogItem, adultAllowed: boolean): boolean {
+  if (it.adult && !adultAllowed) return false
+  if (NON_VIDEO_CAT_IDS.has(it.category_id)) return false
+  return true
+}
+
+function resolvePosterSrc(poster?: string): string {
+  if (!poster) return ''
+  if (poster.startsWith('/api/')) return apiUrl(poster)
+  return posterUrl(poster)
+}
 
 function fmtRelativeTs(ts: number): string {
   if (!ts || ts <= 0) return '未同步'
@@ -81,14 +110,52 @@ function toSearchRow(it: CatalogItem): SearchRow {
   }
 }
 
+/** 从标题或副标题提取轻量归并键，确保 TMDB 尚未返回前同片多规格也能先自动折叠 */
+function fallbackTitleKey(it: CatalogItem): { key: string; label: string } {
+  // 优先副标题第一段中文片名（如 "新聊斋 | 2026 | 第1季第25集..."）
+  const sd = (it.small_descr || '').trim()
+  if (sd) {
+    const first = sd.split(/[|｜/／【\[]/)[0].trim()
+    if (first.length >= 2 && first.length <= 36) {
+      const norm = first.toLowerCase().replace(/[^0-9a-z\u3400-\u9fff]+/g, '')
+      if (norm.length >= 2) {
+        return { key: `sd:${it.mode}:${norm}`, label: first }
+      }
+    }
+  }
+  // 退回主标题去规格后缀
+  const stripped = it.title
+    .replace(/\b(?:S\d{1,2}E\d{1,4}(?:-E?\d{1,4})?|S\d{1,2}|EP?\d{1,4}|2160p|1080[pi]|720p|4K|UHD|WEB-?DL|Blu-?Ray|Remux|HDTV|x26[45]|H\.?26[45]|HEVC|AVC|HDR\d*|DV|DoVi|AAC[\d.]*|DDP[\d.]*|Atmos)\b.*/i, '')
+    .replace(/[._-]+/g, ' ')
+    .trim()
+  const norm = stripped.toLowerCase().replace(/[^0-9a-z\u3400-\u9fff]+/g, '')
+  if (norm.length >= 2) {
+    return { key: `t:${it.mode}:${norm}`, label: stripped || it.title }
+  }
+  return { key: `tid:${it.tid}`, label: it.title }
+}
+
+interface CatalogFilmGroup {
+  key: string
+  displayTitle: string
+  meta?: MetaItem
+  items: CatalogItem[]
+  hasFree: boolean
+  maxSeeders: number
+  resList: string[]
+  latestCreated: number
+}
+
 export function MteamCatalogView() {
   const qc = useQueryClient()
   const { adultAllowed } = useTier()
 
-  // 一级选中大类（默认 100 = 电影）与二级选中子分类（空字符串表示当前大类的「全部」）
   const [parentCatId, setParentCatId] = useState<string>('100')
   const [subCatId, setSubCatId] = useState<string>('')
   const activeCatId = subCatId || parentCatId
+
+  const [viewLayout, setViewLayout] = useState<'flat' | 'grouped'>('flat')
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
 
   const [onlyFree, setOnlyFree] = useState(false)
   const [only4k, setOnly4k] = useState(false)
@@ -112,6 +179,17 @@ export function MteamCatalogView() {
     cat_path?: string
   } | null>(null)
 
+  // 详情弹窗状态（TMDB / JAV）
+  const [detailTmdb, setDetailTmdb] = useState<TmdbItem | null>(null)
+  const [javDetailCode, setJavDetailCode] = useState<string | null>(null)
+
+  // 视口懒加载元数据缓存（title -> MetaItem）
+  const [metaMap, setMetaMap] = useState<Record<string, MetaItem>>({})
+  const requestedMetaRef = useRef<Set<string>>(new Set())
+  const pendingQueueRef = useRef<Set<string>>(new Set())
+  const flushTimerRef = useRef<number | null>(null)
+  const observerRef = useRef<IntersectionObserver | null>(null)
+  const rowElMapRef = useRef<Map<Element, string>>(new Map())
   const autoSyncedRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -145,7 +223,6 @@ export function MteamCatalogView() {
     return ch.length > 1 ? ch : []
   }, [activeParent])
 
-  // L1 纯净模式切回时，若当前停留在成人分类则自动切回电影
   useEffect(() => {
     if (!adultAllowed && categories.length > 0) {
       const cur = categories.find((c) => c.id === parentCatId)
@@ -188,6 +265,154 @@ export function MteamCatalogView() {
     staleTime: 10_000,
   })
 
+  const items = useMemo(() => itemsQ.data?.items || [], [itemsQ.data])
+
+  // 微批量冲刷视口内待识别的标题到 streamMetaBatch（每次最多 15 条，绝不刷爆 TMDB/JavBus）
+  const scheduleMetaFlush = useCallback(() => {
+    if (flushTimerRef.current != null) return
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null
+      const batch = Array.from(pendingQueueRef.current).slice(0, 15)
+      for (const t of batch) {
+        pendingQueueRef.current.delete(t)
+        requestedMetaRef.current.add(t)
+      }
+      if (batch.length === 0) return
+      void streamMetaBatch(batch, (title, meta) => {
+        if (meta && (meta.poster || meta.title || meta.jav_code)) {
+          setMetaMap((prev) => ({ ...prev, [title]: meta }))
+        }
+      }).catch(() => {})
+      if (pendingQueueRef.current.size > 0) {
+        scheduleMetaFlush()
+      }
+    }, 120)
+  }, [])
+
+  const enqueueMetaTitle = useCallback(
+    (title: string) => {
+      if (!title || requestedMetaRef.current.has(title) || pendingQueueRef.current.has(title)) return
+      pendingQueueRef.current.add(title)
+      scheduleMetaFlush()
+    },
+    [scheduleMetaFlush],
+  )
+
+  // 初始化 IntersectionObserver（视口懒加载：滚到附近 240px 内才触发识别）
+  useEffect(() => {
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const ent of entries) {
+          if (!ent.isIntersecting) continue
+          const title = rowElMapRef.current.get(ent.target)
+          if (title) {
+            enqueueMetaTitle(title)
+            io.unobserve(ent.target)
+          }
+        }
+      },
+      { rootMargin: '240px 0px' },
+    )
+    observerRef.current = io
+    return () => {
+      io.disconnect()
+      observerRef.current = null
+      if (flushTimerRef.current != null) {
+        window.clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+    }
+  }, [enqueueMetaTitle])
+
+  // 首屏前 10 条影视资源立即预热，保证首屏秒出海报
+  useEffect(() => {
+    const firstVisible = items.filter((it) => shouldScrapeMeta(it, adultAllowed)).slice(0, 10)
+    for (const it of firstVisible) {
+      enqueueMetaTitle(it.title)
+    }
+  }, [items, adultAllowed, enqueueMetaTitle])
+
+  const bindObserve = useCallback(
+    (it: CatalogItem) => (el: HTMLDivElement | null) => {
+      if (!el || !observerRef.current) return
+      if (!shouldScrapeMeta(it, adultAllowed)) return
+      if (requestedMetaRef.current.has(it.title)) return
+      rowElMapRef.current.set(el, it.title)
+      observerRef.current.observe(el)
+    },
+    [adultAllowed],
+  )
+
+  const openMetaDetail = useCallback((meta?: MetaItem) => {
+    if (!meta) return
+    if (meta.jav_code) {
+      setJavDetailCode(meta.jav_code)
+      return
+    }
+    if (meta.tmdb_id) {
+      setDetailTmdb({
+        id: meta.tmdb_id,
+        kind: meta.kind || 'movie',
+        title: meta.title || '',
+        year: meta.year,
+        poster: meta.poster,
+        vote: meta.vote,
+        overview: meta.overview,
+        in_lib: meta.in_lib,
+      })
+    }
+  }, [])
+
+  // 按影片折叠视图的分组逻辑（相同 TMDB ID / JAV 番号 / IMDB / 归一化片名 自动合并）
+  const filmGroups = useMemo<CatalogFilmGroup[]>(() => {
+    if (viewLayout !== 'grouped') return []
+    const map = new Map<string, CatalogFilmGroup>()
+    for (const it of items) {
+      const m = metaMap[it.title]
+      let key = ''
+      let displayTitle = ''
+      if (m?.tmdb_id) {
+        key = `tmdb:${m.kind || 'm'}:${m.tmdb_id}`
+        displayTitle = m.title || it.title
+      } else if (m?.jav_code) {
+        key = `jav:${m.jav_code.toUpperCase()}`
+        displayTitle = m.title ? `${m.jav_code} · ${m.title}` : m.jav_code
+      } else if (it.imdb) {
+        key = `imdb:${it.imdb}`
+        displayTitle = m?.title || fallbackTitleKey(it).label
+      } else {
+        const fb = fallbackTitleKey(it)
+        key = fb.key
+        displayTitle = fb.label
+      }
+      const existing = map.get(key)
+      if (!existing) {
+        map.set(key, {
+          key,
+          displayTitle,
+          meta: m,
+          items: [it],
+          hasFree: it.free,
+          maxSeeders: it.seeders,
+          resList: it.res ? [it.res.toUpperCase()] : [],
+          latestCreated: it.created_ts,
+        })
+      } else {
+        existing.items.push(it)
+        if (!existing.meta && m) existing.meta = m
+        if (m?.title && existing.displayTitle === it.title) existing.displayTitle = m.title
+        if (it.free) existing.hasFree = true
+        if (it.seeders > existing.maxSeeders) existing.maxSeeders = it.seeders
+        if (it.res) {
+          const rUp = it.res.toUpperCase()
+          if (!existing.resList.includes(rUp)) existing.resList.push(rUp)
+        }
+        if (it.created_ts > existing.latestCreated) existing.latestCreated = it.created_ts
+      }
+    }
+    return Array.from(map.values())
+  }, [items, metaMap, viewLayout])
+
   const runSync = useCallback(
     async (targetCat: string, action: 'latest' | 'next', silent = false) => {
       if (syncingAction) return
@@ -220,7 +445,6 @@ export function MteamCatalogView() {
     [qc, syncingAction],
   )
 
-  // 首次进入某个尚未缓存的分类/子分类/收藏时自动拉取第 1 页
   useEffect(() => {
     if (!configured || syncingAction) return
     const prog = itemsQ.data?.progress
@@ -294,11 +518,269 @@ export function MteamCatalogView() {
     setOffset(0)
   }
 
-  const items = itemsQ.data?.items || []
   const totalMatched = itemsQ.data?.total || 0
   const progress = itemsQ.data?.progress
   const curPageIdx = Math.floor(offset / PAGE_LIMIT) + 1
   const totalLocalPages = Math.max(1, Math.ceil(totalMatched / PAGE_LIMIT))
+
+  /** 渲染单条种子（平铺视图 & 折叠组内共用） */
+  const renderTorrentRow = (it: CatalogItem, opts?: { compact?: boolean }) => {
+    const downloaded = it.in_qb || !!queuedUrls[it.url]
+    const refreshing = refreshingTid === it.tid
+    const starring = starringTid === it.tid
+    const meta = metaMap[it.title]
+    const pSrc = resolvePosterSrc(meta?.poster)
+    const canOpenDetail = !!(meta && (meta.tmdb_id || meta.jav_code))
+    const showPosterSlot = !opts?.compact && shouldScrapeMeta(it, adultAllowed)
+
+    return (
+      <div
+        key={it.tid}
+        ref={bindObserve(it)}
+        className={cn(
+          'group rounded-xl border border-white/[0.07] transition-colors',
+          opts?.compact
+            ? 'bg-white/[0.02] hover:bg-white/[0.05] px-3 py-2.5'
+            : 'bg-[#111520]/85 hover:border-white/[0.15] hover:bg-[#141A28] px-4 py-3',
+        )}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            {/* 48x72 Lazy Portrait Poster */}
+            {showPosterSlot && (
+              <button
+                type="button"
+                disabled={!canOpenDetail}
+                onClick={() => openMetaDetail(meta)}
+                title={canOpenDetail ? '点击查看影片详情与简介' : undefined}
+                className={cn(
+                  'relative h-[72px] w-[48px] shrink-0 overflow-hidden rounded-lg border border-white/[0.08] bg-[#0B0E17]',
+                  canOpenDetail ? 'cursor-pointer hover:border-blue-400/60' : 'cursor-default',
+                )}
+              >
+                {pSrc ? (
+                  <img
+                    src={pSrc}
+                    alt={meta?.title || it.title}
+                    loading="lazy"
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-slate-700">
+                    <Film className="h-4 w-4" />
+                  </div>
+                )}
+                {meta?.in_lib && (
+                  <span className="absolute inset-x-0 bottom-0 bg-emerald-600/90 text-[9px] font-semibold text-white text-center leading-tight py-0.5">
+                    在片库
+                  </span>
+                )}
+              </button>
+            )}
+
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {/* Badges row */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span
+                  className={cn(
+                    'rounded px-1.5 py-0.5 font-medium',
+                    it.adult ? 'bg-rose-500/15 text-rose-300' : 'bg-blue-500/15 text-blue-300',
+                  )}
+                >
+                  {it.adult_tag || it.cat_label}
+                </span>
+                {it.topping_level > 0 && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300">
+                    <Pin className="h-2.5 w-2.5" />
+                    置顶
+                  </span>
+                )}
+                {it.discount && (
+                  <span
+                    className={cn(
+                      'rounded px-1.5 py-0.5 font-semibold',
+                      it.free
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'bg-sky-500/15 text-sky-300',
+                    )}
+                  >
+                    {it.discount}
+                  </span>
+                )}
+                {it.res && (
+                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-medium text-violet-300 uppercase">
+                    {it.res}
+                  </span>
+                )}
+                {it.sub_zh && (
+                  <span className="rounded bg-teal-500/15 px-1.5 py-0.5 font-medium text-teal-300">
+                    {it.sub_label || '中字'}
+                  </span>
+                )}
+                {it.labels.slice(0, 3).map((lb) => (
+                  <span
+                    key={lb}
+                    className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-300"
+                  >
+                    {lb}
+                  </span>
+                ))}
+                {downloaded && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                    <Check className="h-3 w-3" />
+                    已下载
+                  </span>
+                )}
+
+                <span className="text-slate-400 tabular-nums ml-1">{it.size}</span>
+                <span
+                  className={cn(
+                    'tabular-nums font-medium',
+                    it.seeders >= 10
+                      ? 'text-emerald-400'
+                      : it.seeders > 0
+                        ? 'text-amber-300'
+                        : 'text-slate-500',
+                  )}
+                >
+                  ↑ {it.seeders} 做种
+                </span>
+                {it.leechers > 0 && (
+                  <span className="text-slate-500 tabular-nums">↓ {it.leechers}</span>
+                )}
+                {it.created_ts > 0 && (
+                  <span className="text-slate-500 tabular-nums hidden md:inline">
+                    · {fmtCreatedDate(it.created_ts)}
+                  </span>
+                )}
+                {it.stale && (
+                  <span
+                    title={`此条数据拉取于 ${fmtRelativeTs(it.fetched_at)}，点右侧刷新按钮可获取最新做种数`}
+                    className="text-amber-400/80 text-[10px]"
+                  >
+                    · 缓存较旧
+                  </span>
+                )}
+              </div>
+
+              {/* Recognized TMDB / JAV Strip (clickable -> opens detail modal) */}
+              {!opts?.compact && canOpenDetail && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => openMetaDetail(meta)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-left transition-colors cursor-pointer',
+                      meta?.jav_code
+                        ? 'border-rose-400/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                        : 'border-blue-400/25 bg-blue-500/10 text-blue-200 hover:bg-blue-500/20',
+                    )}
+                    title="点击查看详情、评分与简介"
+                  >
+                    <Film className="h-3 w-3 shrink-0" />
+                    <span className="font-medium">
+                      {meta?.jav_code ? meta.jav_code : meta?.title}
+                      {meta?.year ? ` (${meta.year})` : ''}
+                    </span>
+                    {meta?.vote != null && meta.vote > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-amber-300 font-semibold">
+                        <Star className="h-2.5 w-2.5 fill-amber-400" />
+                        {Number(meta.vote).toFixed(1)}
+                      </span>
+                    )}
+                    {meta?.in_lib && (
+                      <span className="rounded bg-emerald-500/25 px-1 text-[10px] text-emerald-200">
+                        已在片库
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {/* Title */}
+              <div className="flex items-start gap-1.5">
+                <a
+                  href={it.page}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sm font-medium text-slate-100 hover:text-blue-300 transition-colors break-all leading-snug"
+                >
+                  {it.title}
+                </a>
+                <ExternalLink className="h-3 w-3 shrink-0 mt-1 text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity" />
+              </div>
+
+              {/* Small description */}
+              {it.small_descr && (
+                <p className="text-xs text-slate-400 line-clamp-2 break-all">{it.small_descr}</p>
+              )}
+            </div>
+          </div>
+
+          {/* Actions */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              title={it.is_fav ? '取消馒头收藏' : '加入馒头收藏'}
+              disabled={starring || !configured}
+              onClick={() => void handleToggleFav(it)}
+              className={cn(
+                'h-8 w-8 p-0',
+                it.is_fav
+                  ? 'text-amber-400 hover:text-amber-300'
+                  : 'text-slate-400 hover:text-amber-300',
+              )}
+            >
+              {starring ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Star className={cn('h-3.5 w-3.5', it.is_fav && 'fill-amber-400')} />
+              )}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              title="实时刷新此种子的做种人数与促销状态"
+              disabled={refreshing || !configured}
+              onClick={() => void handleRefreshItem(it.tid)}
+              className="h-8 w-8 p-0 text-slate-400 hover:text-slate-100"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin text-blue-400')} />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                setFilesTarget({
+                  url: it.url,
+                  title: it.title,
+                  cat_key: it.cat_key,
+                  cat_path: it.cat_path,
+                })
+              }
+              className="h-8 gap-1 text-xs"
+            >
+              <ListChecks className="h-3.5 w-3.5" />
+              解析文件
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setDlRows([toSearchRow(it)])}
+              className="h-8 gap-1 text-xs"
+            >
+              <Download className="h-3.5 w-3.5" />
+              下载
+            </Button>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-4">
@@ -313,11 +795,11 @@ export function MteamCatalogView() {
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-slate-100">馒头分类库（同步官网两级分类）</h2>
                 <Badge variant="primary" className="text-[11px]">
-                  按需翻页 · 每页 200 条
+                  视口懒识别 · TMDB / JAV
                 </Badge>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                动态同步官网大类、子分类与我的收藏；已拉数据持久保存在本地，免费促销按到期时间实时校验。
+                动态同步官网大类、子分类与我的收藏；滚动时自动识别影片海报与评分，点击可查看详情与简介。
               </p>
             </div>
           </div>
@@ -499,7 +981,7 @@ export function MteamCatalogView() {
           )}
         </div>
 
-        {/* Local Filter Bar */}
+        {/* Local Filter Bar + View Layout Switcher */}
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06]">
           <button
             type="button"
@@ -579,12 +1061,12 @@ export function MteamCatalogView() {
             只看未下
           </button>
 
-          <div className="relative flex-1 min-w-[180px] max-w-xs ml-auto">
+          <div className="relative flex-1 min-w-[170px] max-w-xs ml-auto">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <Input
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              placeholder="本地关键词过滤（标题/副标题/番号）…"
+              placeholder="本地关键词过滤…"
               className="h-8 pl-8 pr-7 text-xs bg-[#0A0D14]"
             />
             {keyword && (
@@ -610,6 +1092,38 @@ export function MteamCatalogView() {
             <option value="seeders">做种最多</option>
             <option value="size">体积最大</option>
           </select>
+
+          {/* Flat vs Grouped View Toggle */}
+          <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#0A0D14] p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewLayout('flat')}
+              title="按种子平铺展示"
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                viewLayout === 'flat'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200',
+              )}
+            >
+              <List className="h-3 w-3" />
+              平铺种子
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewLayout('grouped')}
+              title="把同一部片的多个规格折叠成一张卡片"
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                viewLayout === 'grouped'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200',
+              )}
+            >
+              <Layers className="h-3 w-3" />
+              按影片折叠
+            </button>
+          </div>
         </div>
 
         {/* Sync Progress Strip */}
@@ -630,6 +1144,9 @@ export function MteamCatalogView() {
               </span>
               {totalMatched !== progress.cached_count && (
                 <span className="text-blue-300">当前筛选命中 {totalMatched} 条</span>
+              )}
+              {viewLayout === 'grouped' && filmGroups.length > 0 && (
+                <span className="text-sky-300">已折叠为 {filmGroups.length} 部影片</span>
               )}
             </div>
             <div className="flex items-center gap-1.5">
@@ -676,186 +1193,127 @@ export function MteamCatalogView() {
             </Button>
           )}
         </div>
-      ) : (
-        <div className="space-y-2">
-          {items.map((it) => {
-            const downloaded = it.in_qb || !!queuedUrls[it.url]
-            const refreshing = refreshingTid === it.tid
-            const starring = starringTid === it.tid
+      ) : viewLayout === 'grouped' ? (
+        <div className="space-y-3">
+          {filmGroups.map((grp) => {
+            const head = grp.items[0]
+            const pSrc = resolvePosterSrc(grp.meta?.poster)
+            const canOpenDetail = !!(grp.meta && (grp.meta.tmdb_id || grp.meta.jav_code))
+            const isOpen = !!expandedGroups[grp.key]
+            const visibleSub = isOpen ? grp.items : grp.items.slice(0, 1)
+            const hiddenCount = grp.items.length - visibleSub.length
             return (
               <div
-                key={it.tid}
-                className="group rounded-xl border border-white/[0.07] bg-[#111520]/85 hover:border-white/[0.15] hover:bg-[#141A28] px-4 py-3 transition-colors"
+                key={grp.key}
+                ref={bindObserve(head)}
+                className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-4 space-y-3 shadow-md shadow-black/20"
               >
-                <div className="flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
+                <div className="flex items-start gap-3.5">
+                  <button
+                    type="button"
+                    disabled={!canOpenDetail}
+                    onClick={() => openMetaDetail(grp.meta)}
+                    title={canOpenDetail ? '点击查看影片详情与简介' : undefined}
+                    className={cn(
+                      'relative h-[96px] w-[64px] shrink-0 overflow-hidden rounded-xl border border-white/[0.1] bg-[#0B0E17]',
+                      canOpenDetail ? 'cursor-pointer hover:border-blue-400/60' : 'cursor-default',
+                    )}
+                  >
+                    {pSrc ? (
+                      <img
+                        src={pSrc}
+                        alt={grp.displayTitle}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-slate-700">
+                        <Film className="h-5 w-5" />
+                      </div>
+                    )}
+                    {grp.meta?.in_lib && (
+                      <span className="absolute inset-x-0 bottom-0 bg-emerald-600/90 text-[9px] font-semibold text-white text-center leading-tight py-0.5">
+                        在片库
+                      </span>
+                    )}
+                  </button>
+
                   <div className="min-w-0 flex-1 space-y-1.5">
-                    {/* Badges row */}
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canOpenDetail}
+                        onClick={() => openMetaDetail(grp.meta)}
                         className={cn(
-                          'rounded px-1.5 py-0.5 font-medium',
-                          it.adult ? 'bg-rose-500/15 text-rose-300' : 'bg-blue-500/15 text-blue-300',
+                          'text-sm sm:text-base font-semibold text-slate-100 text-left',
+                          canOpenDetail && 'hover:text-blue-300 cursor-pointer',
                         )}
                       >
-                        {it.adult_tag || it.cat_label}
+                        {grp.displayTitle}
+                      </button>
+                      {grp.meta?.year && (
+                        <span className="text-xs text-slate-400">{grp.meta.year}</span>
+                      )}
+                      {grp.meta?.vote != null && grp.meta.vote > 0 && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                          <Star className="h-3 w-3 fill-amber-400" />
+                          {Number(grp.meta.vote).toFixed(1)}
+                        </span>
+                      )}
+                      <span className="rounded bg-white/[0.07] px-2 py-0.5 text-[11px] text-slate-300">
+                        {grp.items.length} 个版本
                       </span>
-                      {it.topping_level > 0 && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300">
-                          <Pin className="h-2.5 w-2.5" />
-                          置顶
+                      {grp.hasFree && (
+                        <span className="rounded bg-emerald-500/20 border border-emerald-500/30 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                          含免费
                         </span>
                       )}
-                      {it.discount && (
+                      {grp.resList.map((r) => (
                         <span
-                          className={cn(
-                            'rounded px-1.5 py-0.5 font-semibold',
-                            it.free
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                              : 'bg-sky-500/15 text-sky-300',
-                          )}
+                          key={r}
+                          className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[11px] text-violet-300"
                         >
-                          {it.discount}
-                        </span>
-                      )}
-                      {it.res && (
-                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-medium text-violet-300 uppercase">
-                          {it.res}
-                        </span>
-                      )}
-                      {it.sub_zh && (
-                        <span className="rounded bg-teal-500/15 px-1.5 py-0.5 font-medium text-teal-300">
-                          {it.sub_label || '中字'}
-                        </span>
-                      )}
-                      {it.labels.slice(0, 3).map((lb) => (
-                        <span
-                          key={lb}
-                          className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-300"
-                        >
-                          {lb}
+                          {r}
                         </span>
                       ))}
-                      {downloaded && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
-                          <Check className="h-3 w-3" />
-                          已下载
-                        </span>
-                      )}
-
-                      <span className="text-slate-400 tabular-nums ml-1">{it.size}</span>
-                      <span
-                        className={cn(
-                          'tabular-nums font-medium',
-                          it.seeders >= 10
-                            ? 'text-emerald-400'
-                            : it.seeders > 0
-                              ? 'text-amber-300'
-                              : 'text-slate-500',
-                        )}
-                      >
-                        ↑ {it.seeders} 做种
+                      <span className="text-[11px] text-emerald-400 tabular-nums">
+                        最高 ↑ {grp.maxSeeders} 做种
                       </span>
-                      {it.leechers > 0 && (
-                        <span className="text-slate-500 tabular-nums">↓ {it.leechers}</span>
-                      )}
-                      {it.created_ts > 0 && (
-                        <span className="text-slate-500 tabular-nums hidden md:inline">
-                          · {fmtCreatedDate(it.created_ts)}
-                        </span>
-                      )}
-                      {it.stale && (
-                        <span
-                          title={`此条数据拉取于 ${fmtRelativeTs(it.fetched_at)}，点右侧刷新按钮可获取最新做种数`}
-                          className="text-amber-400/80 text-[10px]"
-                        >
-                          · 缓存较旧
-                        </span>
-                      )}
                     </div>
 
-                    {/* Title */}
-                    <div className="flex items-start gap-1.5">
-                      <a
-                        href={it.page}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-sm font-medium text-slate-100 hover:text-blue-300 transition-colors break-all leading-snug"
+                    {grp.meta?.overview && (
+                      <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                        {grp.meta.overview}
+                      </p>
+                    )}
+
+                    {grp.items.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                        }
+                        className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 cursor-pointer pt-0.5"
                       >
-                        {it.title}
-                      </a>
-                      <ExternalLink className="h-3 w-3 shrink-0 mt-1 text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity" />
-                    </div>
-
-                    {/* Small description */}
-                    {it.small_descr && (
-                      <p className="text-xs text-slate-400 line-clamp-2 break-all">{it.small_descr}</p>
+                        <ChevronDown
+                          className={cn('h-3.5 w-3.5 transition-transform', isOpen && 'rotate-180')}
+                        />
+                        {isOpen ? '收起其余版本' : `展开其余 ${hiddenCount} 个版本`}
+                      </button>
                     )}
                   </div>
+                </div>
 
-                  {/* Actions */}
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      title={it.is_fav ? '取消馒头收藏' : '加入馒头收藏'}
-                      disabled={starring || !configured}
-                      onClick={() => void handleToggleFav(it)}
-                      className={cn(
-                        'h-8 w-8 p-0',
-                        it.is_fav
-                          ? 'text-amber-400 hover:text-amber-300'
-                          : 'text-slate-400 hover:text-amber-300',
-                      )}
-                    >
-                      {starring ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Star className={cn('h-3.5 w-3.5', it.is_fav && 'fill-amber-400')} />
-                      )}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      title="实时刷新此种子的做种人数与促销状态"
-                      disabled={refreshing || !configured}
-                      onClick={() => void handleRefreshItem(it.tid)}
-                      className="h-8 w-8 p-0 text-slate-400 hover:text-slate-100"
-                    >
-                      <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin text-blue-400')} />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        setFilesTarget({
-                          url: it.url,
-                          title: it.title,
-                          cat_key: it.cat_key,
-                          cat_path: it.cat_path,
-                        })
-                      }
-                      className="h-8 gap-1 text-xs"
-                    >
-                      <ListChecks className="h-3.5 w-3.5" />
-                      解析文件
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => setDlRows([toSearchRow(it)])}
-                      className="h-8 gap-1 text-xs"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      下载
-                    </Button>
-                  </div>
+                <div className="space-y-1.5 pt-1 border-t border-white/[0.05]">
+                  {visibleSub.map((sub) => renderTorrentRow(sub, { compact: true }))}
                 </div>
               </div>
             )
           })}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {items.map((it) => renderTorrentRow(it))}
         </div>
       )}
 
@@ -910,9 +1368,10 @@ export function MteamCatalogView() {
         </div>
       )}
 
-      {/* Reuse standard download & torrent-files modals */}
+      {/* Download, Torrent Files, and TMDB/JAV Detail Modals */}
       <SaveDownloadDialog
         rows={dlRows}
+        metaMap={metaMap}
         onClose={() => setDlRows(null)}
         onQueued={(urls) => {
           setQueuedUrls((prev) => {
@@ -927,6 +1386,8 @@ export function MteamCatalogView() {
         onClose={() => setFilesTarget(null)}
         onQueued={(url) => setQueuedUrls((prev) => ({ ...prev, [url]: true }))}
       />
+      <MediaDetailModal item={detailTmdb} onClose={() => setDetailTmdb(null)} />
+      <JavDetailModal code={javDetailCode} onClose={() => setJavDetailCode(null)} />
     </div>
   )
 }

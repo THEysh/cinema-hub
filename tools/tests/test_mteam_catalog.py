@@ -312,6 +312,19 @@ class MteamCatalogTests(unittest.TestCase):
         self.assertEqual(q["total"], 1)
         self.assertTrue(q["items"][0]["is_fav"])
 
+        # 验证 imdb 链接自动提取为标准 tt 编号并持久落库
+        raw_with_imdb = _raw_torrent("602", "Interstellar.2014.2160p", category="421")
+        raw_with_imdb["imdb"] = "https://www.imdb.com/title/tt0816692/"
+        mteam_catalog.sync_page(
+            self.state_dir,
+            "100",
+            action="latest",
+            mteam_call_fn=lambda *a, **kw: {"total": 1, "totalPages": 1, "data": [raw_with_imdb]},
+        )
+        q_imdb = mteam_catalog.query_items(self.state_dir, "100")
+        it_602 = next(it for it in q_imdb["items"] if it["tid"] == "602")
+        self.assertEqual(it_602["imdb"], "tt0816692")
+
         # 取消收藏
         tog = mteam_catalog.toggle_favorite(self.state_dir, "601", False, mteam_call_fn=fake_call)
         self.assertTrue(tog["ok"])

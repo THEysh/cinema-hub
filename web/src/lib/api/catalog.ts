@@ -55,6 +55,7 @@ export interface CatalogItem {
   stale_sec: number
   in_qb: boolean
   is_fav?: boolean
+  imdb?: string
   url: string
   page: string
   source: string

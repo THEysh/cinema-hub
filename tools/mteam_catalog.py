@@ -168,7 +168,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             res TEXT NOT NULL DEFAULT '',
             fetched_at REAL NOT NULL DEFAULT 0,
             deleted INTEGER NOT NULL DEFAULT 0,
-            is_fav INTEGER NOT NULL DEFAULT 0
+            is_fav INTEGER NOT NULL DEFAULT 0,
+            imdb TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_torrents_mode_cat
             ON torrents(mode, category_id, deleted, created_ts DESC);
@@ -200,10 +201,12 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    # 兼容 v2.9.0 已有库：若缺少 is_fav 列则热迁移补齐
+    # 兼容旧库：若缺少 is_fav / imdb 列则热迁移补齐
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(torrents)").fetchall()}
     if "is_fav" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN is_fav INTEGER NOT NULL DEFAULT 0")
+    if "imdb" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN imdb TEXT NOT NULL DEFAULT ''")
 
 
 def _clean_short_label(name: str, parent_name: str = "") -> str:
@@ -525,8 +528,11 @@ def _parse_torrent_row(
 
     extra_labels = [lb for lb in labs if lb not in ("中字", "中文字幕")]
     res = _detect_res(name, str(row.get("standard") or ""))
-    # 接口行有时会带 collection=True
+    # 接口行有时会带 collection=True 与 imdb 编号/链接
     is_fav = 1 if (force_fav or bool(row.get("collection"))) else -1  # -1 表示不覆盖库里已有 is_fav
+    raw_imdb = str(row.get("imdb") or "").strip()
+    m_imdb = re.search(r"(tt\d{5,10})", raw_imdb, re.I)
+    imdb = m_imdb.group(1).lower() if m_imdb else raw_imdb[:32]
 
     return {
         "tid": tid,
@@ -552,6 +558,7 @@ def _parse_torrent_row(
         "fetched_at": now,
         "deleted": 0,
         "is_fav": is_fav,
+        "imdb": imdb,
     }
 
 
@@ -563,13 +570,13 @@ def _upsert_rows(conn: sqlite3.Connection, parsed_rows: list[dict]) -> int:
             tid, mode, category_id, cat_key, cat_label, adult_tag,
             name, small_descr, size_bytes, seeders, leechers, created_ts,
             discount, discount_end_ts, mall_free_end_ts, topping_level,
-            sub_zh, sub_label, labels_json, res, fetched_at, deleted, is_fav
+            sub_zh, sub_label, labels_json, res, fetched_at, deleted, is_fav, imdb
         ) VALUES (
             :tid, :mode, :category_id, :cat_key, :cat_label, :adult_tag,
             :name, :small_descr, :size_bytes, :seeders, :leechers, :created_ts,
             :discount, :discount_end_ts, :mall_free_end_ts, :topping_level,
             :sub_zh, :sub_label, :labels_json, :res, :fetched_at, :deleted,
-            CASE WHEN :is_fav = 1 THEN 1 ELSE 0 END
+            CASE WHEN :is_fav = 1 THEN 1 ELSE 0 END, :imdb
         )
         ON CONFLICT(tid) DO UPDATE SET
             mode=excluded.mode,
@@ -593,7 +600,8 @@ def _upsert_rows(conn: sqlite3.Connection, parsed_rows: list[dict]) -> int:
             res=excluded.res,
             fetched_at=excluded.fetched_at,
             deleted=0,
-            is_fav=CASE WHEN :is_fav >= 0 THEN :is_fav ELSE torrents.is_fav END
+            is_fav=CASE WHEN :is_fav >= 0 THEN :is_fav ELSE torrents.is_fav END,
+            imdb=CASE WHEN excluded.imdb != '' THEN excluded.imdb ELSE torrents.imdb END
     """
     conn.executemany(sql, parsed_rows)
     return len(parsed_rows)
@@ -668,6 +676,7 @@ def _format_item(row: sqlite3.Row, now: float, qb_tids: set[str] | None = None,
         "stale_sec": stale_sec,
         "in_qb": bool(qb_tids and tid in qb_tids),
         "is_fav": bool(row["is_fav"]),
+        "imdb": row["imdb"] or "",
         "url": "mteam:" + tid,
         "page": f"https://kp.m-team.cc/detail/{tid}",
         "source": "馒头·成人" if adult else "馒头",
