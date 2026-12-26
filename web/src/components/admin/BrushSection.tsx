@@ -1223,19 +1223,141 @@ export function BrushSection() {
             )}
 
             {acc && (
-              <div className="tnum flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-slate-400">
-                <span>
-                  本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
-                </span>
-                <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
-                <span>全机做种 {st?.bonus_summary?.seeding_count ?? 0}</span>
-                {acc.ts ? (
-                  // 站方计数本身有延迟（不是实时流水），把「这份数字什么时候读到」摊开，
-                  // 用户就不用猜是页面没刷新还是站点没更新。
-                  <span className="text-slate-500">
-                    读取于 {new Date(acc.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
+              <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+                {/* Quick Strategy Bar: Size Range + Keep Hours (12h/24h) + Min Ratio + Disk */}
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px] lg:grid-cols-12 lg:items-end">
+                  <div className="space-y-1 lg:col-span-3">
+                    <span className="text-slate-400">单种体积 (GB)</span>
+                    <div className="flex items-center gap-1">
+                      <Input
+                        type="number"
+                        min={1}
+                        value={sizeMin}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setSizeMin(e.target.value)
+                        }}
+                        className="tnum h-7 px-2 text-[11px]"
+                      />
+                      <span className="text-slate-500">~</span>
+                      <Input
+                        type="number"
+                        min={5}
+                        value={sizeMax}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setSizeMax(e.target.value)
+                        }}
+                        className="tnum h-7 px-2 text-[11px]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 lg:col-span-5">
+                    <div className="flex items-center justify-between gap-2 text-slate-400">
+                      <span>{recycleGoal === 'bonus' ? '满盘后行为' : '保种自动删 (h)'}</span>
+                      <span title="站内分享率低于该值时禁止下载 M-Team 收费资源（0 = 关闭）">
+                        低分享率保号
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {recycleGoal === 'bonus' ? (
+                        <div className="flex h-7 flex-1 items-center truncate rounded-md border border-amber-400/25 bg-amber-500/10 px-2 text-[10px] text-amber-200">
+                          满配额自动停手养老
+                        </div>
+                      ) : (
+                        <>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={720}
+                            value={keepHours}
+                            onChange={(e) => {
+                              setCfgDirty(true)
+                              setKeepHours(e.target.value)
+                            }}
+                            className="tnum h-7 w-14 px-1.5 text-[11px]"
+                          />
+                          {[12, 24].map((h) => (
+                            <button
+                              key={h}
+                              type="button"
+                              onClick={() => {
+                                setCfgDirty(true)
+                                setKeepHours(String(h))
+                              }}
+                              className={cn(
+                                'h-7 rounded-md border px-1.5 text-[10px] tnum cursor-pointer',
+                                Number(keepHours) === h
+                                  ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                                  : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                              )}
+                            >
+                              {h}h
+                            </button>
+                          ))}
+                        </>
+                      )}
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={5}
+                        value={minShareRatio}
+                        onChange={(e) => {
+                          setCfgDirty(true)
+                          setMinShareRatio(e.target.value)
+                        }}
+                        title="低分享率防封号保护线（默认 0.30，0 = 关闭）"
+                        className="tnum ml-auto h-7 w-16 px-1.5 text-[11px]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 lg:col-span-4">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>刷流存盘</span>
+                      {cfgDirty && (
+                        <button
+                          type="button"
+                          onClick={() => saveCfgMut.mutate()}
+                          disabled={saveCfgMut.isPending}
+                          className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-500 cursor-pointer"
+                        >
+                          {saveCfgMut.isPending ? '保存中…' : '保存'}
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      value={defaultDisk}
+                      onChange={(e) => {
+                        setCfgDirty(true)
+                        setDefaultDisk(e.target.value)
+                      }}
+                      className="h-7 w-full rounded-md border border-white/[0.1] bg-[#0B0E16] px-1.5 text-[11px] text-slate-100 outline-none focus:border-blue-500/60"
+                    >
+                      <option value="auto">自动挑盘</option>
+                      {diskList.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="tnum flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>
+                    本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
                   </span>
-                ) : null}
+                  <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
+                  <span>全机做种 {st?.bonus_summary?.seeding_count ?? 0}</span>
+                  {acc.ts ? (
+                    <span className="text-slate-500">
+                      读取于 {new Date(acc.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
+                    </span>
+                  ) : null}
+                </div>
               </div>
             )}
           </div>
@@ -1485,44 +1607,65 @@ export function BrushSection() {
               <div className="space-y-1">
                 <span className="flex items-center justify-between text-slate-300">
                   <span>{recycleGoal === 'bonus' ? '满盘后行为' : '保种满多久自动删 (小时)'}</span>
+                  <span
+                    className="text-[11px] text-slate-400"
+                    title="站内分享率低于此值时拦截 M-Team 收费种下载防封号（默认 0.30，0 = 关闭）"
+                  >
+                    低分享率保号
+                  </span>
                 </span>
-                {recycleGoal === 'bonus' ? (
-                  <div className="flex h-8 items-center rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-200">
-                    满配额后自动停手养老（绝不删除已完成老种）
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={720}
-                      value={keepHours}
-                      onChange={(e) => {
-                        setCfgDirty(true)
-                        setKeepHours(e.target.value)
-                      }}
-                      className="tnum h-8 w-20 text-xs"
-                    />
-                    {[12, 24, 48, 72].map((h) => (
-                      <button
-                        key={h}
-                        type="button"
-                        onClick={() => {
+                <div className="flex items-center gap-1.5">
+                  {recycleGoal === 'bonus' ? (
+                    <div className="flex h-8 flex-1 items-center rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-200 truncate">
+                      满配额自动停手养老
+                    </div>
+                  ) : (
+                    <>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={720}
+                        value={keepHours}
+                        onChange={(e) => {
                           setCfgDirty(true)
-                          setKeepHours(String(h))
+                          setKeepHours(e.target.value)
                         }}
-                        className={cn(
-                          'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
-                          Number(keepHours) === h
-                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                            : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                        )}
-                      >
-                        {h}h
-                      </button>
-                    ))}
-                  </div>
-                )}
+                        className="tnum h-8 w-16 text-xs"
+                      />
+                      {[12, 24].map((h) => (
+                        <button
+                          key={h}
+                          type="button"
+                          onClick={() => {
+                            setCfgDirty(true)
+                            setKeepHours(String(h))
+                          }}
+                          className={cn(
+                            'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
+                            Number(keepHours) === h
+                              ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                              : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                          )}
+                        >
+                          {h}h
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  <Input
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    max={5}
+                    value={minShareRatio}
+                    onChange={(e) => {
+                      setCfgDirty(true)
+                      setMinShareRatio(e.target.value)
+                    }}
+                    className="tnum ml-auto h-8 w-20 text-xs"
+                    title="站内分享率低于该值时禁止下载 M-Team 收费资源（默认 0.30，0 = 关闭；免费种与刷流永远放行）"
+                  />
+                </div>
               </div>
 
               <label className="space-y-1">
@@ -1677,31 +1820,6 @@ export function BrushSection() {
                           </label>
                         </div>
                       )}
-
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <label className="space-y-1">
-                          <span className="flex items-center justify-between text-slate-300">
-                            <span>低分享率防封号保护线 (默认 0.30)</span>
-                            <span className="text-[10px] text-slate-500">0 = 关闭</span>
-                          </span>
-                          <Input
-                            type="number"
-                            step="0.05"
-                            min={0}
-                            max={5}
-                            value={minShareRatio}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setMinShareRatio(e.target.value)
-                            }}
-                            className="tnum h-8 text-xs"
-                            title="站内分享率低于该值时禁止下载 M-Team 收费资源（免费种与刷流永远放行）"
-                          />
-                          <span className="block text-[10px] text-slate-500">
-                            低于此值时拦截 M-Team 收费种下载防封号；免费种与刷流不受影响
-                          </span>
-                        </label>
-                      </div>
 
                       <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
                         <label className="flex items-center justify-between gap-3 cursor-pointer">
