@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.8.8`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.9.0`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 

@@ -10,6 +10,7 @@ import { mteamCardsApi } from './api/cards'
 import { notifyApi } from './api/notify'
 import { qbImportApi } from './api/qbImport'
 import { tierApi } from './api/tier'
+import { catalogApi } from './api/catalog'
 
 export {
   getApiBase,
@@ -57,6 +58,16 @@ export type {
 } from './api/notify'
 
 export type { TierStatusResp } from './api/tier'
+export type {
+  CatalogCategory,
+  CatalogCategoriesResp,
+  CatalogItem,
+  CatalogProgress,
+  CatalogItemsResp,
+  CatalogSyncResp,
+  CatalogRefreshItemResp,
+  CatalogQueryParams,
+} from './api/catalog'
 
 export type {
   QbImportItem,
@@ -828,6 +839,7 @@ export const api = {
   ...mteamCardsApi,
   ...notifyApi,
   ...tierApi,
+  ...catalogApi,
   sources: () => apiFetch<SourcesResp>('/api/sources'),
   categories: () => apiFetch<CategoriesResp>('/api/categories'),
   library: () => apiFetch<LibraryResp>('/api/library'),

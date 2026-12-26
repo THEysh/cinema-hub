@@ -40,8 +40,20 @@ def handle_post(handler, path, payload, srv) -> bool:  # noqa: ARG001
             "tier": "L1" if tier_guard.is_pin_enabled() else "L2",
             "pin_enabled": tier_guard.is_pin_enabled(),
             "adult_allowed": not tier_guard.is_pin_enabled(),
+            "can_reset_by_admin_pass": tier_guard.has_admin_password(),
         }
         _send_json_with_cookie(handler, body, 200, set_cookie=tier_guard.build_clear_cookie_header())
+        return True
+
+    if path == "/api/tier/reset":
+        admin_pw = str((payload or {}).get("admin_password") or "").strip()
+        new_pin = str((payload or {}).get("new_pin") or "").strip()
+        ip = tier_guard.client_ip_of(handler)
+        state_dir = getattr(srv, "STATE_DIR", None)
+        code, body, set_cookie = tier_guard.attempt_reset_with_admin_pass(
+            admin_pw, new_pin=new_pin, client_ip=ip, override_state_dir=state_dir
+        )
+        _send_json_with_cookie(handler, body, code, set_cookie=set_cookie)
         return True
 
     return False

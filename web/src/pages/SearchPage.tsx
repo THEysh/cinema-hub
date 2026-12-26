@@ -6,6 +6,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Database,
   Download,
   Film,
   ListChecks,
@@ -48,6 +49,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
+import { MteamCatalogView } from '@/components/search/MteamCatalogView'
 import { MediaDetailModal } from '@/components/media/MediaDetailModal'
 import { JavDetailModal } from '@/components/shared/JavDetailModal'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
@@ -93,6 +95,17 @@ function fmtElapsed(raw: number): string {
 
 export function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
+  const viewMode: 'search' | 'catalog' = searchParams.get('view') === 'catalog' ? 'catalog' : 'search'
+
+  const switchView = (next: 'search' | 'catalog') => {
+    const sp = new URLSearchParams(searchParams)
+    if (next === 'catalog') {
+      sp.set('view', 'catalog')
+    } else {
+      sp.delete('view')
+    }
+    setSearchParams(sp, { replace: true })
+  }
 
   const initialQ = searchParams.get('q') || ''
   const [inputQ, setInputQ] = useState(initialQ)
@@ -1090,7 +1103,48 @@ export function SearchPage() {
   )
 
   return (
-    <div className={cn('space-y-5', batchMode && 'pb-24')}>
+    <div className={cn('space-y-5', batchMode && viewMode === 'search' && 'pb-24')}>
+      {/* Top Mode Switcher: Full-site Search vs M-Team Category Catalog */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#111520]/90 p-1 shadow-sm">
+          <button
+            type="button"
+            onClick={() => switchView('search')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer',
+              viewMode === 'search'
+                ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30'
+                : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+            全站搜索
+          </button>
+          <button
+            type="button"
+            onClick={() => switchView('catalog')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer',
+              viewMode === 'catalog'
+                ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30'
+                : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            <Database className="h-3.5 w-3.5" />
+            馒头分类库
+          </button>
+        </div>
+        <span className="text-xs text-slate-500 hidden sm:inline">
+          {viewMode === 'catalog'
+            ? '按站内分类分页拉取并缓存到本地，筛选排序秒开'
+            : '支持多源聚合检索与剧集集号区间定向搜集'}
+        </span>
+      </div>
+
+      {viewMode === 'catalog' ? (
+        <MteamCatalogView />
+      ) : (
+        <>
       {/* Clean Search Bar Card (removed redundant download-location strip) */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-4 sm:p-5 shadow-xl shadow-black/25 space-y-3.5">
         <form
@@ -2065,6 +2119,8 @@ export function SearchPage() {
             批量下载 ({selectedBatchRows.length})
           </Button>
         </BatchActionBar>
+      )}
+        </>
       )}
     </div>
   )

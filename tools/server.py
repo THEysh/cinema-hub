@@ -10218,6 +10218,11 @@ class Handler(BaseHTTPRequestHandler):
             if cards_routes.handle_get(self, path, qs, sys.modules[__name__]):
                 return
 
+        if path.startswith("/api/mteam/catalog/"):
+            from routes import catalog_routes
+            if catalog_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
+
         if path.startswith("/api/notify/"):
             from routes import notify_routes
             if notify_routes.handle_get(self, path, qs, sys.modules[__name__]):
@@ -11546,6 +11551,11 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/mteam/cards/"):
             from routes import cards_routes
             if cards_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
+
+        if parsed.path.startswith("/api/mteam/catalog/"):
+            from routes import catalog_routes
+            if catalog_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
                 return
 
         if parsed.path.startswith("/api/notify/"):

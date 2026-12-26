@@ -64,6 +64,49 @@ class TierGuardUnitTests(unittest.TestCase):
             self.assertIn("HttpOnly", ck3)
             self.assertNotIn("Max-Age", ck3)
 
+    def test_admin_password_reset_lockout_and_new_pin(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"ADULT_PIN": "123456", "FINDER_USER": "admin", "FINDER_PASS": "adminpass99", "STATE_DIR": td}, clear=False):
+                self.assertTrue(tier_guard.has_admin_password())
+                # 错误密码连续 5 次触发 429 锁定
+                for i in range(4):
+                    code, body, _ = tier_guard.attempt_reset_with_admin_pass(
+                        "wrong", new_pin="654321", client_ip="10.0.0.9", now=2000.0 + i, override_state_dir=td
+                    )
+                    self.assertEqual(code, 403)
+                    self.assertEqual(body["attempts_left"], 4 - i)
+                code5, body5, _ = tier_guard.attempt_reset_with_admin_pass(
+                    "wrong", new_pin="654321", client_ip="10.0.0.9", now=2010.0, override_state_dir=td
+                )
+                self.assertEqual(code5, 429)
+                self.assertGreaterEqual(body5["retry_after"], 290)
+
+                # 冷却期满后使用正确密码重设新 PIN
+                code_ok, body_ok, ck = tier_guard.attempt_reset_with_admin_pass(
+                    "adminpass99", new_pin="654321", client_ip="10.0.0.9", now=2400.0, override_state_dir=td
+                )
+                self.assertEqual(code_ok, 200)
+                self.assertTrue(body_ok["ok"])
+                self.assertTrue(body_ok["pin_enabled"])
+                self.assertEqual(os.environ.get("ADULT_PIN"), "654321")
+                self.assertIn("mpj_adult_l2=", ck)
+
+                # 使用正确密码留空 new_pin 直接关闭分级锁
+                code_clr, body_clr, _ = tier_guard.attempt_reset_with_admin_pass(
+                    "adminpass99", new_pin="", client_ip="10.0.0.9", now=2410.0, override_state_dir=td
+                )
+                self.assertEqual(code_clr, 200)
+                self.assertFalse(body_clr["pin_enabled"])
+                self.assertEqual(os.environ.get("ADULT_PIN"), "")
+
+    def test_cli_reset_clears_pin(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"ADULT_PIN": "888888", "STATE_DIR": td}, clear=False):
+                tier_guard.cli_reset(override_state_dir=td)
+                self.assertEqual(os.environ.get("ADULT_PIN"), "")
+
 
 class _QuietHandler(server.Handler):
     def log_message(self, format, *args):  # noqa: A002

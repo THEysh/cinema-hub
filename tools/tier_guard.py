@@ -40,6 +40,10 @@ def is_pin_enabled() -> bool:
     return bool(get_pin())
 
 
+def has_admin_password() -> bool:
+    return bool((os.environ.get("FINDER_USER") or "").strip() and (os.environ.get("FINDER_PASS") or "").strip())
+
+
 def validate_pin_format(pin: str) -> bool:
     return bool(_PIN_RE.match((pin or "").strip()))
 
@@ -94,12 +98,14 @@ def adult_allowed_for_handler(handler) -> bool:
 
 def tier_state_for_handler(handler) -> Dict[str, Any]:
     enabled = is_pin_enabled()
+    can_reset = has_admin_password()
     if not enabled:
         return {
             "ok": True,
             "tier": "L2",
             "pin_enabled": False,
             "adult_allowed": True,
+            "can_reset_by_admin_pass": can_reset,
         }
     ok = verify_unlock_cookie(_extract_cookie(handler))
     return {
@@ -107,6 +113,7 @@ def tier_state_for_handler(handler) -> Dict[str, Any]:
         "tier": "L2" if ok else "L1",
         "pin_enabled": True,
         "adult_allowed": ok,
+        "can_reset_by_admin_pass": can_reset,
     }
 
 
@@ -188,3 +195,100 @@ def client_ip_of(handler) -> str:
 def reset_fail_counters() -> None:
     with _FAIL_LOCK:
         _FAIL_STATE.clear()
+
+
+def attempt_reset_with_admin_pass(
+    admin_password: str,
+    new_pin: str = "",
+    client_ip: str = "local",
+    override_state_dir: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Tuple[int, Dict[str, Any], Optional[str]]:
+    """通过管理员登录密码（FINDER_PASS）验证并重置/清空 6 位 PIN 码。"""
+    import settings_store
+
+    ts = time.time() if now is None else float(now)
+    if not has_admin_password():
+        return 400, {
+            "ok": False,
+            "error": "未开启管理员登录密码，请在宿主机执行 docker exec finder python tier_guard.py --reset 重置",
+        }, None
+
+    lock_key = f"reset:{client_ip}"
+    with _FAIL_LOCK:
+        st = _FAIL_STATE.get(lock_key)
+        if st and st[1] > ts:
+            retry = max(1, int(st[1] - ts))
+            return 429, {
+                "ok": False,
+                "error": f"管理员密码输错次数过多，请 {retry} 秒后再试",
+                "retry_after": retry,
+            }, None
+
+    expected_admin = (os.environ.get("FINDER_PASS") or "").strip()
+    if not hmac.compare_digest(str(admin_password or "").strip(), expected_admin):
+        with _FAIL_LOCK:
+            st = _FAIL_STATE.get(lock_key)
+            fails = (st[0] if st and st[1] <= ts else 0) + 1
+            if fails >= _MAX_FAILS:
+                _FAIL_STATE[lock_key] = [0, ts + _LOCKOUT_SEC]
+                return 429, {
+                    "ok": False,
+                    "error": f"管理员密码连续输错 {_MAX_FAILS} 次，已锁定 {int(_LOCKOUT_SEC // 60)} 分钟",
+                    "retry_after": int(_LOCKOUT_SEC),
+                }, None
+            _FAIL_STATE[lock_key] = [fails, 0.0]
+            left_tries = _MAX_FAILS - fails
+        return 403, {
+            "ok": False,
+            "error": f"管理员登录密码不正确（还可尝试 {left_tries} 次）",
+            "attempts_left": left_tries,
+        }, None
+
+    clean_new = str(new_pin or "").strip()
+    if clean_new and not validate_pin_format(clean_new):
+        return 400, {"ok": False, "error": "新 PIN 码必须是 6 位纯数字（留空表示关闭分级锁）"}, None
+
+    with _FAIL_LOCK:
+        _FAIL_STATE.pop(lock_key, None)
+        _FAIL_STATE.pop(client_ip, None)
+
+    if clean_new:
+        settings_store.update_settings({"values": {"adult_pin": clean_new}}, override_state_dir)
+        os.environ["ADULT_PIN"] = clean_new
+        cookie_val = make_unlock_cookie()
+        return 200, {
+            "ok": True,
+            "tier": "L2",
+            "pin_enabled": True,
+            "adult_allowed": True,
+            "msg": "已重设新的 6 位 PIN 码并解锁 L2 完整模式",
+        }, build_set_cookie_header(cookie_val)
+
+    settings_store.update_settings({"clear_secrets": ["adult_pin"]}, override_state_dir)
+    os.environ["ADULT_PIN"] = ""
+    return 200, {
+        "ok": True,
+        "tier": "L2",
+        "pin_enabled": False,
+        "adult_allowed": True,
+        "msg": "已清空 PIN 码并关闭内容分级锁",
+    }, build_clear_cookie_header()
+
+
+def cli_reset(override_state_dir: Optional[str] = None) -> None:
+    """宿主机命令行一键清空 PIN 码：docker exec finder python tier_guard.py --reset"""
+    import settings_store
+
+    settings_store.update_settings({"clear_secrets": ["adult_pin"]}, override_state_dir)
+    os.environ["ADULT_PIN"] = ""
+    print("[tier_guard] 已清空内容分级 PIN 码。如容器正在运行，请刷新页面或重启容器生效。")
+
+
+if __name__ == "__main__":
+    import sys
+
+    if "--reset" in sys.argv:
+        cli_reset()
+    else:
+        print("用法: python tier_guard.py --reset   # 清空内容分级 6 位 PIN 码")
