@@ -1224,125 +1224,65 @@ export function BrushSection() {
 
             {acc && (
               <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
-                {/* Quick Strategy Bar: Size Range + Keep Hours (12h/24h) + Min Ratio + Disk */}
-                <div className="grid grid-cols-1 gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px] lg:grid-cols-12 lg:items-end">
-                  <div className="space-y-1 lg:col-span-3">
-                    <span className="text-slate-400">单种体积 (GB)</span>
-                    <div className="flex items-center gap-1">
-                      <Input
-                        type="number"
-                        min={1}
-                        value={sizeMin}
-                        onChange={(e) => {
-                          setCfgDirty(true)
-                          setSizeMin(e.target.value)
-                        }}
-                        className="tnum h-7 px-2 text-[11px]"
-                      />
-                      <span className="text-slate-500">~</span>
-                      <Input
-                        type="number"
-                        min={5}
-                        value={sizeMax}
-                        onChange={(e) => {
-                          setCfgDirty(true)
-                          setSizeMax(e.target.value)
-                        }}
-                        className="tnum h-7 px-2 text-[11px]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1 lg:col-span-5">
-                    <div className="flex items-center justify-between gap-2 text-slate-400">
-                      <span>{recycleGoal === 'bonus' ? '满盘后行为' : '保种自动删 (h)'}</span>
-                      <span title="站内分享率低于该值时禁止下载 M-Team 收费资源（0 = 关闭）">
-                        低分享率保号
+                {/* Compact Daily Upload Cap (24h calendar day 00:00 reset) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px]">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-slate-200">每日上传上限 (GB)</span>
+                      <span className="tnum text-slate-400">
+                        今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
+                        {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
                       </span>
+                      {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      {recycleGoal === 'bonus' ? (
-                        <div className="flex h-7 flex-1 items-center truncate rounded-md border border-amber-400/25 bg-amber-500/10 px-2 text-[10px] text-amber-200">
-                          满配额自动停手养老
-                        </div>
-                      ) : (
-                        <>
-                          <Input
-                            type="number"
-                            min={1}
-                            max={720}
-                            value={keepHours}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setKeepHours(e.target.value)
-                            }}
-                            className="tnum h-7 w-14 px-1.5 text-[11px]"
-                          />
-                          {[12, 24].map((h) => (
-                            <button
-                              key={h}
-                              type="button"
-                              onClick={() => {
-                                setCfgDirty(true)
-                                setKeepHours(String(h))
-                              }}
-                              className={cn(
-                                'h-7 rounded-md border px-1.5 text-[10px] tnum cursor-pointer',
-                                Number(keepHours) === h
-                                  ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                                  : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                              )}
-                            >
-                              {h}h
-                            </button>
-                          ))}
-                        </>
-                      )}
-                      <Input
-                        type="number"
-                        step="0.05"
-                        min={0}
-                        max={5}
-                        value={minShareRatio}
-                        onChange={(e) => {
-                          setCfgDirty(true)
-                          setMinShareRatio(e.target.value)
-                        }}
-                        title="低分享率防封号保护线（默认 0.30，0 = 关闭）"
-                        className="tnum ml-auto h-7 w-16 px-1.5 text-[11px]"
-                      />
-                    </div>
+                    <p
+                      className="text-[10px] text-slate-500"
+                      title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复"
+                    >
+                      达标自动压至 1 KB/s 保时魔，次日 00:00 恢复（0 = 不限）
+                    </p>
                   </div>
-
-                  <div className="space-y-1 lg:col-span-4">
-                    <div className="flex items-center justify-between text-slate-400">
-                      <span>刷流存盘</span>
-                      {cfgDirty && (
-                        <button
-                          type="button"
-                          onClick={() => saveCfgMut.mutate()}
-                          disabled={saveCfgMut.isPending}
-                          className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-500 cursor-pointer"
-                        >
-                          {saveCfgMut.isPending ? '保存中…' : '保存'}
-                        </button>
-                      )}
-                    </div>
-                    <select
-                      value={defaultDisk}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={dailyUploadLimitGb}
                       onChange={(e) => {
                         setCfgDirty(true)
-                        setDefaultDisk(e.target.value)
+                        setDailyUploadLimitGb(e.target.value)
                       }}
-                      className="h-7 w-full rounded-md border border-white/[0.1] bg-[#0B0E16] px-1.5 text-[11px] text-slate-100 outline-none focus:border-blue-500/60"
-                    >
-                      <option value="auto">自动挑盘</option>
-                      {diskList.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="0"
+                      className="tnum h-7 w-16 px-2 text-[11px]"
+                    />
+                    {[0, 100, 200].map((gb) => (
+                      <button
+                        key={gb}
+                        type="button"
+                        onClick={() => {
+                          setCfgDirty(true)
+                          setDailyUploadLimitGb(String(gb))
+                        }}
+                        className={cn(
+                          'h-7 rounded-md border px-2 text-[11px] tnum cursor-pointer transition-colors',
+                          Number(dailyUploadLimitGb) === gb
+                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                            : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                        )}
+                      >
+                        {gb === 0 ? '不限' : `${gb}G`}
+                      </button>
+                    ))}
+                    {cfgDirty && (
+                      <button
+                        type="button"
+                        onClick={() => saveCfgMut.mutate()}
+                        disabled={saveCfgMut.isPending}
+                        className="h-7 rounded-md bg-blue-600 px-2.5 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
+                      >
+                        {saveCfgMut.isPending ? '保存中…' : '保存'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1686,57 +1626,6 @@ export function BrushSection() {
                   ))}
                 </select>
               </label>
-            </div>
-
-            {/* Daily Upload Cap (24h calendar day 00:00 reset) */}
-            <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3.5 py-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-200">每日全机上传上限 (GB，0 = 不限)</span>
-                    <span className="tnum text-[11px] text-slate-400">
-                      今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
-                      {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
-                    </span>
-                    {st?.daily_ul?.capped && <Badge variant="warn">已触发 1 KB/s 保护</Badge>}
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Input
-                    type="number"
-                    min={0}
-                    max={100000}
-                    value={dailyUploadLimitGb}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setDailyUploadLimitGb(e.target.value)
-                    }}
-                    placeholder="0=不限"
-                    className="tnum h-8 w-24 text-xs"
-                  />
-                  {[0, 100, 300, 500].map((gb) => (
-                    <button
-                      key={gb}
-                      type="button"
-                      onClick={() => {
-                        setCfgDirty(true)
-                        setDailyUploadLimitGb(String(gb))
-                      }}
-                      className={cn(
-                        'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
-                        Number(dailyUploadLimitGb) === gb
-                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                      )}
-                    >
-                      {gb === 0 ? '不限' : `${gb}G`}
-                    </button>
-                  ))}
-                </div>
-              </div>
             </div>
 
             {/* Collapsible Advanced Engine Guardrails (mode-aware so upload & bonus never conflict) */}
