@@ -29,7 +29,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
     try {
       const ov: Record<string, string> = {}
       if (form.notify_bark_url) ov.NOTIFY_BARK_URL = form.notify_bark_url
-      if (form.notify_webhook_url) ov.NOTIFY_WEBHOOK_URL = form.notify_webhook_url
+      if (form.notify_meow_url) ov.NOTIFY_MEOW_URL = form.notify_meow_url
       const res = await api.notifyTest(ov)
       setTestRes(res)
       if (res.ok) {
@@ -52,7 +52,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
         <div className="flex items-center gap-2">
           <Bell className="h-4 w-4 text-sky-400" />
           <h3 className="text-sm font-semibold text-white">消息通知推送</h3>
-          <Badge variant="muted">企微 / 钉钉 / 飞书 Webhook · Bark</Badge>
+          <Badge variant="muted">Bark (iOS) · MeoW (鸿蒙 / 安卓)</Badge>
         </div>
         <Button size="xs" variant="secondary" disabled={testing} onClick={() => void runTest()}>
           {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
@@ -66,17 +66,17 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
-          {renderSecretInput(
-            'notify_webhook_url',
-            '群机器人 Webhook（企微 / 钉钉 / 飞书 / 通用）',
-            'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
-          )}
-          <p className="text-[10px] text-slate-500">按域名自动适配企业微信 / 钉钉 / 飞书 Markdown 报文。</p>
+          {renderSecretInput('notify_bark_url', 'Bark 推送地址 (iOS)', 'https://api.day.app/你的Key')}
+          <p className="text-[10px] text-slate-500">iOS 原生推送，支持官方或自建 Bark 服务端，自动显示 Cinema Hub 图标。</p>
         </div>
 
         <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
-          {renderSecretInput('notify_bark_url', 'Bark 推送地址 (iOS)', 'https://api.day.app/你的Key')}
-          <p className="text-[10px] text-slate-500">iOS 原生弹窗推送，支持官方或自建 Bark 服务端。</p>
+          {renderSecretInput(
+            'notify_meow_url',
+            'MeoW 推送地址 (鸿蒙 / 安卓 / iOS)',
+            'https://api.chuckfang.com/你的昵称',
+          )}
+          <p className="text-[10px] text-slate-500">走厂商系统级通道，杀后台也能收，支持官方或自建 MeoW 服务端。</p>
         </div>
       </div>
 

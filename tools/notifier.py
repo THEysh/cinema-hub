@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""多通道消息推送引擎（企业微信 / 钉钉 / 飞书 / 通用 Webhook / Bark）。
+"""多通道消息推送引擎（Bark iOS + MeoW 鸿蒙/安卓）。
 
 设计原则：
   - 零第三方依赖（纯 stdlib `urllib.request`），不增加镜像体积。
   - 默认异步后台线程发送，绝不阻塞刷流引擎、整理入库或 HTTP 主链路。
   - 内置按事件维度的冷却去重（防限流/告警刷屏）与最近 20 条推送历史。
+  - 两条通道均自动携带 Cinema Hub 应用图标（`icon` / `imgUrl`）。
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 UA = "CinemaHub-Notifier/2.8"
-DEFAULT_BARK_ICON = "https://cdn.jsdelivr.net/gh/THEysh/cinema-hub@main/docs/images/app-icon-192.png"
+DEFAULT_APP_ICON = "https://cdn.jsdelivr.net/gh/THEysh/cinema-hub@main/docs/images/app-icon-192.png"
 
 _LOCK = threading.Lock()
 _COOLDOWN_AT: Dict[str, float] = {}
@@ -55,7 +56,7 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
     return {
         "bark_url": _get("NOTIFY_BARK_URL").rstrip("/"),
-        "webhook_url": _get("NOTIFY_WEBHOOK_URL"),
+        "meow_url": _get("NOTIFY_MEOW_URL").rstrip("/"),
         "events": {
             ev: _bool_env(env_k, True) for ev, env_k in EVENT_KEYS.items()
         },
@@ -65,10 +66,10 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 def active_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     c = cfg or get_config()
     out: List[str] = []
-    if c["webhook_url"]:
-        out.append("webhook")
     if c["bark_url"]:
         out.append("bark")
+    if c["meow_url"]:
+        out.append("meow")
     return out
 
 
@@ -110,7 +111,7 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) ->
 
 
 def _send_bark(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
-    icon = _env("NOTIFY_BARK_ICON", DEFAULT_BARK_ICON)
+    icon = _env("NOTIFY_BARK_ICON", DEFAULT_APP_ICON)
     payload: Dict[str, Any] = {
         "title": title,
         "body": body or title,
@@ -121,28 +122,16 @@ def _send_bark(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
     return _http_post_json(cfg["bark_url"], payload)
 
 
-def _build_webhook_payload(url: str, title: str, body: str, event: str) -> Dict[str, Any]:
-    low = url.lower()
-    md = f"### {title}\n{body}" if body else f"### {title}"
-    if "qyapi.weixin.qq.com" in low:
-        return {"msgtype": "markdown", "markdown": {"content": md}}
-    if "oapi.dingtalk.com" in low:
-        return {"msgtype": "markdown", "markdown": {"title": title, "text": md}}
-    if "open.feishu.cn" in low or "open.larksuite.com" in low:
-        return {"msg_type": "text", "content": {"text": f"{title}\n{body}" if body else title}}
-    return {
-        "source": "cinema-hub",
-        "event": event,
+def _send_meow(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
+    icon = _env("NOTIFY_BARK_ICON", DEFAULT_APP_ICON)
+    payload: Dict[str, Any] = {
         "title": title,
-        "body": body,
-        "ts": int(time.time()),
+        "msg": body or title,
+        "category": "CinemaHub",
     }
-
-
-def _send_webhook(cfg: Dict[str, Any], title: str, body: str, event: str) -> tuple[bool, str]:
-    url = cfg["webhook_url"]
-    payload = _build_webhook_payload(url, title, body, event)
-    return _http_post_json(url, payload)
+    if icon:
+        payload["imgUrl"] = icon
+    return _http_post_json(cfg["meow_url"], payload)
 
 
 def _dispatch_sync(
@@ -159,10 +148,10 @@ def _dispatch_sync(
     results: List[Dict[str, Any]] = []
     for ch in chs:
         t0 = time.monotonic()
-        if ch == "webhook":
-            ok, err = _send_webhook(c, title, body, event)
-        elif ch == "bark":
+        if ch == "bark":
             ok, err = _send_bark(c, title, body)
+        elif ch == "meow":
+            ok, err = _send_meow(c, title, body)
         else:
             ok, err = False, f"unknown channel: {ch}"
         ms = int((time.monotonic() - t0) * 1000)
