@@ -3,7 +3,6 @@ import { Bell, CheckCircle2, Loader2, Send, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, type NotifyTestResp } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 
@@ -29,9 +28,6 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
     setTestRes(null)
     try {
       const ov: Record<string, string> = {}
-      if (form.notify_tg_bot_token) ov.NOTIFY_TG_BOT_TOKEN = form.notify_tg_bot_token
-      if (form.notify_tg_chat_id) ov.NOTIFY_TG_CHAT_ID = form.notify_tg_chat_id
-      if (form.notify_tg_api_base) ov.NOTIFY_TG_API_BASE = form.notify_tg_api_base
       if (form.notify_bark_url) ov.NOTIFY_BARK_URL = form.notify_bark_url
       if (form.notify_webhook_url) ov.NOTIFY_WEBHOOK_URL = form.notify_webhook_url
       if (form.notify_sckey) ov.NOTIFY_SCKEY = form.notify_sckey
@@ -57,7 +53,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
         <div className="flex items-center gap-2">
           <Bell className="h-4 w-4 text-sky-400" />
           <h3 className="text-sm font-semibold text-white">消息通知推送</h3>
-          <Badge variant="muted">Telegram · Bark · 企微/钉钉/飞书 · Server酱</Badge>
+          <Badge variant="muted">PushPlus · Server酱 · 企微/钉钉/飞书 · Bark</Badge>
         </div>
         <Button size="xs" variant="secondary" disabled={testing} onClick={() => void runTest()}>
           {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
@@ -69,47 +65,28 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
         支持同时启用多个通道，异步后台发送不阻塞下载与刷流；留空的通道自动跳过。
       </p>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Telegram */}
-        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-2.5">
-          <div className="text-xs font-medium text-slate-200">Telegram Bot</div>
-          {renderSecretInput('notify_tg_bot_token', 'Bot Token', '例如 123456:ABC-DEF...')}
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Chat ID</label>
-              <Input
-                value={form.notify_tg_chat_id || ''}
-                onChange={(e) => setVal('notify_tg_chat_id', e.target.value)}
-                placeholder="用户或群组 ID"
-                className="font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-400">自定义反代（可选）</label>
-              <Input
-                value={form.notify_tg_api_base || ''}
-                onChange={(e) => setVal('notify_tg_api_base', e.target.value)}
-                placeholder="https://api.telegram.org"
-                className="font-mono text-xs"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Bark & ServerChan & Webhook */}
-        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-2.5">
-          <div className="text-xs font-medium text-slate-200">Bark / 企业微信 / 钉钉 / 飞书 / Server酱</div>
-          {renderSecretInput('notify_bark_url', 'Bark 推送地址 (iOS)', 'https://api.day.app/你的Key')}
-          {renderSecretInput(
-            'notify_webhook_url',
-            'Webhook 地址（自动识别企微 / 钉钉 / 飞书 / 通用 JSON）',
-            'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
-          )}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
           {renderSecretInput(
             'notify_sckey',
-            'Server酱 SendKey（或 pushplus:<token>）',
-            'SCT... 或 pushplus:xxxx',
+            '微信推送（PushPlus Token / Server酱 SendKey）',
+            '直接填 32 位 PushPlus Token 或 SCT... SendKey',
           )}
+          <p className="text-[10px] text-slate-500">自动识别 32 位 PushPlus Token 与 SCT 开头 Server酱，无需写前缀。</p>
+        </div>
+
+        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
+          {renderSecretInput(
+            'notify_webhook_url',
+            '群机器人 Webhook（企微 / 钉钉 / 飞书 / 通用）',
+            'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+          )}
+          <p className="text-[10px] text-slate-500">按域名自动适配企业微信 / 钉钉 / 飞书 Markdown 报文。</p>
+        </div>
+
+        <div className="rounded-xl border border-white/[0.06] bg-[#0B0E16]/60 p-3.5 space-y-1.5">
+          {renderSecretInput('notify_bark_url', 'Bark 推送地址 (iOS)', 'https://api.day.app/你的Key')}
+          <p className="text-[10px] text-slate-500">iOS 原生弹窗推送，支持官方或自建 Bark 服务端。</p>
         </div>
       </div>
 
@@ -133,12 +110,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-slate-100">{ev.label}</span>
-                  <span
-                    className={cn(
-                      'text-[10px] font-semibold',
-                      on ? 'text-emerald-300' : 'text-slate-500',
-                    )}
-                  >
+                  <span className={cn('text-[10px] font-semibold', on ? 'text-emerald-300' : 'text-slate-500')}>
                     {on ? '已开启' : '已关闭'}
                   </span>
                 </div>

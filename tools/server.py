@@ -9545,9 +9545,7 @@ class Handler(BaseHTTPRequestHandler):
                         "auth": _auth_mode(),
                         "tier": _tstate["tier"],
                         "pin_enabled": _tstate["pin_enabled"],
-                        "adult_allowed": _tstate["adult_allowed"],
-                        "adult_unlock_left": _tstate["unlock_left"],
-                        "unlock_minutes": _tstate["unlock_minutes"]})
+                        "adult_allowed": _tstate["adult_allowed"]})
             return
 
         if path == "/api/uiver":
@@ -11655,7 +11653,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import tier_guard
                 if tier_guard.is_pin_enabled() and not tier_guard.adult_allowed_for_handler(self):
-                    _protected = {"adult_pin", "adult_unlock_minutes", "adult_dir", "adult_default_sub", "jav_scrape"}
+                    _protected = {"adult_pin", "adult_dir", "adult_default_sub", "jav_scrape"}
                     _inc = payload.get("values") if isinstance(payload.get("values"), dict) else payload
                     _clr = set(payload.get("clear_secrets") or [])
                     if any(k in _inc and str(_inc.get(k) or "").strip() != "" for k in _protected) or (_clr & _protected):

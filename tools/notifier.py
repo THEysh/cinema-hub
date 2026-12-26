@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""多通道消息推送引擎（Telegram / Bark / 企业微信 / 钉钉 / 飞书 / Server酱 / 通用 Webhook）。
+"""多通道消息推送引擎（PushPlus / Server酱 / 企业微信 / 钉钉 / 飞书 / 通用 Webhook / Bark）。
 
 设计原则：
   - 零第三方依赖（纯 stdlib `urllib.request`），不增加镜像体积。
   - 默认异步后台线程发送，绝不阻塞刷流引擎、整理入库或 HTTP 主链路。
   - 内置按事件维度的冷却去重（防限流/告警刷屏）与最近 20 条推送历史。
-  - 所有凭据统一由 `settings_store.py` 托管（前端脱敏展示、支持系统设置热重载）。
+  - PushPlus 自动识别：支持直接填 32 位十六进制 token，也兼容 `pushplus:<token>` 前缀；
+    `SCT` 开头自动走 Server酱。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -20,13 +22,13 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-UA = "CinemaHub-Notifier/2.9"
+UA = "CinemaHub-Notifier/2.8"
+_PUSHPLUS_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 _LOCK = threading.Lock()
 _COOLDOWN_AT: Dict[str, float] = {}
 _HISTORY: collections.deque = collections.deque(maxlen=20)
 
-# 默认事件开关：只要配了任意推送通道即生效
 EVENT_KEYS = {
     "organize": "NOTIFY_ON_ORGANIZE",
     "ratio_block": "NOTIFY_ON_RATIO_BLOCK",
@@ -56,9 +58,6 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return _env(k, default)
 
     return {
-        "tg_token": _get("NOTIFY_TG_BOT_TOKEN"),
-        "tg_chat_id": _get("NOTIFY_TG_CHAT_ID"),
-        "tg_api_base": _get("NOTIFY_TG_API_BASE", "https://api.telegram.org").rstrip("/"),
         "bark_url": _get("NOTIFY_BARK_URL").rstrip("/"),
         "webhook_url": _get("NOTIFY_WEBHOOK_URL"),
         "sckey": _get("NOTIFY_SCKEY"),
@@ -71,15 +70,22 @@ def get_config(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 def active_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     c = cfg or get_config()
     out: List[str] = []
-    if c["tg_token"] and c["tg_chat_id"]:
-        out.append("telegram")
     if c["bark_url"]:
         out.append("bark")
     if c["webhook_url"]:
         out.append("webhook")
     if c["sckey"]:
-        out.append("serverchan")
+        out.append("pushplus" if _is_pushplus_key(c["sckey"]) else "serverchan")
     return out
+
+
+def _is_pushplus_key(key: str) -> bool:
+    s = (key or "").strip()
+    if s.lower().startswith("pushplus:"):
+        return True
+    if not s.upper().startswith("SCT") and _PUSHPLUS_HEX_RE.match(s):
+        return True
+    return False
 
 
 def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> tuple[bool, str]:
@@ -97,7 +103,6 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) ->
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read(2048).decode("utf-8", "ignore")
             if 200 <= resp.status < 300:
-                # 兼容企业微信 / 钉钉 / 飞书 200 OK 但 errcode != 0 的返回
                 try:
                     obj = json.loads(raw) if raw.strip().startswith("{") else {}
                     if isinstance(obj, dict):
@@ -120,25 +125,9 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 10.0) ->
         return False, f"{type(exc).__name__}: {exc}"
 
 
-def _send_telegram(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
-    url = f"{cfg['tg_api_base']}/bot{cfg['tg_token']}/sendMessage"
-    text = f"*{title}*\n{body}" if body else title
-    return _http_post_json(
-        url,
-        {
-            "chat_id": cfg["tg_chat_id"],
-            "text": text,
-            "parse_mode": "Markdown",
-            "disable_web_page_preview": True,
-        },
-    )
-
-
 def _send_bark(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
-    # Bark 支持直接 POST JSON 到 https://api.day.app/<device_key> 或 /push
-    base = cfg["bark_url"]
     return _http_post_json(
-        base,
+        cfg["bark_url"],
         {
             "title": title,
             "body": body or title,
@@ -171,10 +160,10 @@ def _send_webhook(cfg: Dict[str, Any], title: str, body: str, event: str) -> tup
     return _http_post_json(url, payload)
 
 
-def _send_serverchan(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
+def _send_serverchan_or_pushplus(cfg: Dict[str, Any], title: str, body: str) -> tuple[bool, str]:
     key = cfg["sckey"]
-    if key.lower().startswith("pushplus:"):
-        token = key.split(":", 1)[1].strip()
+    if _is_pushplus_key(key):
+        token = key.split(":", 1)[1].strip() if key.lower().startswith("pushplus:") else key.strip()
         return _http_post_json(
             "https://www.pushplus.plus/send",
             {"token": token, "title": title, "content": body or title, "template": "txt"},
@@ -197,14 +186,12 @@ def _dispatch_sync(
     results: List[Dict[str, Any]] = []
     for ch in chs:
         t0 = time.monotonic()
-        if ch == "telegram":
-            ok, err = _send_telegram(c, title, body)
-        elif ch == "bark":
+        if ch == "bark":
             ok, err = _send_bark(c, title, body)
         elif ch == "webhook":
             ok, err = _send_webhook(c, title, body, event)
-        elif ch == "serverchan":
-            ok, err = _send_serverchan(c, title, body)
+        elif ch in ("serverchan", "pushplus"):
+            ok, err = _send_serverchan_or_pushplus(c, title, body)
         else:
             ok, err = False, f"unknown channel: {ch}"
         ms = int((time.monotonic() - t0) * 1000)

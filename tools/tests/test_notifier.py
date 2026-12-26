@@ -3,6 +3,7 @@
 
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -11,6 +12,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import notifier
+import settings_store
 
 
 class NotifierTests(unittest.TestCase):
@@ -55,6 +57,32 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(generic["source"], "cinema-hub")
         self.assertEqual(generic["event"], "daily_ul_cap")
 
+    def test_pushplus_auto_detect_raw_32hex_and_prefix_and_serverchan(self):
+        raw_token = "c93a1b2c3d4e5f60718293a4b5c6d7e8"
+        self.assertTrue(notifier._is_pushplus_key(raw_token))
+        self.assertTrue(notifier._is_pushplus_key("pushplus:" + raw_token))
+        self.assertFalse(notifier._is_pushplus_key("SCT1234567890abcdef1234567890abcd"))
+
+        with mock.patch.object(notifier, "_http_post_json", return_value=(True, "")) as m_post:
+            res = notifier.test_send({"NOTIFY_SCKEY": raw_token})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["results"][0]["channel"], "pushplus")
+            self.assertEqual(m_post.call_args[0][0], "https://www.pushplus.plus/send")
+            self.assertEqual(m_post.call_args[0][1]["token"], raw_token)
+
+    def test_settings_store_apply_to_runtime_syncs_notify_and_pin_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            tok = "c93a1b2c3d4e5f60718293a4b5c6d7e8"
+            with mock.patch.dict(os.environ, {"NOTIFY_SCKEY": "", "ADULT_PIN": ""}, clear=False):
+                settings_store.update_settings(
+                    {"values": {"notify_sckey": tok, "adult_pin": "246810"}},
+                    override_state_dir=td,
+                )
+                settings_store.apply_to_runtime(None, None, override_state_dir=td)
+                self.assertEqual(os.environ.get("NOTIFY_SCKEY"), tok)
+                self.assertEqual(os.environ.get("ADULT_PIN"), "246810")
+                self.assertEqual(notifier.active_channels(), ["pushplus"])
+
     def test_send_respects_cooldown_and_event_switch(self):
         env = {
             "NOTIFY_BARK_URL": "https://api.day.app/testkey",
@@ -63,36 +91,17 @@ class NotifierTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(notifier, "_http_post_json", return_value=(True, "")) as m_post:
-            # 关闭的事件直接跳过
             r_off = notifier.send("organize", "入库", "测试", sync=True)
             self.assertEqual(r_off.get("skipped"), "disabled")
             self.assertEqual(m_post.call_count, 0)
 
-            # 首次发送成功
             r1 = notifier.send("throttle", "限流", "第 1 次", sync=True, cooldown=600)
             self.assertTrue(r1["ok"])
             self.assertEqual(m_post.call_count, 1)
 
-            # 冷却期内去重跳过
             r2 = notifier.send("throttle", "限流", "第 2 次", sync=True, cooldown=600)
             self.assertEqual(r2.get("skipped"), "cooldown")
             self.assertEqual(m_post.call_count, 1)
-
-    def test_test_send_multi_channel_and_history(self):
-        ov = {
-            "NOTIFY_TG_BOT_TOKEN": "123:ABC",
-            "NOTIFY_TG_CHAT_ID": "999",
-            "NOTIFY_SCKEY": "pushplus:tok123",
-        }
-        with mock.patch.object(notifier, "_http_post_json", return_value=(True, "")) as m_post:
-            res = notifier.test_send(ov)
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["all_ok"])
-            self.assertEqual(len(res["results"]), 2)
-            self.assertEqual(m_post.call_count, 2)
-            st = notifier.status()
-            self.assertEqual(len(st["history"]), 1)
-            self.assertEqual(st["history"][0]["event"], "test")
 
 
 if __name__ == "__main__":

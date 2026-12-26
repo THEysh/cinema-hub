@@ -173,7 +173,7 @@ export function AppShell() {
   const dlSpeed = brushStQ.data?.qb?.dl_speed || 0
   const activeCount = jobs.filter((j) => !(typeof j.done === 'boolean' ? j.done : (j.progress || 0) >= 99.99)).length
   const scope = pingQ.data?.scope
-  const { pinEnabled, adultAllowed, unlockLeft, openUnlockModal, lockNow } = useTier()
+  const { pinEnabled, adultAllowed, openUnlockModal, lockNow } = useTier()
   const brandTapRef = useRef<{ count: number; lastTs: number; reloadTimer: number | null }>({
     count: 0,
     lastTs: 0,
@@ -384,7 +384,7 @@ export function AppShell() {
                     navigate('/library', { replace: true })
                   }
                 }}
-                title={`L2 完整模式已解锁${unlockLeft > 0 ? `（剩约 ${Math.max(1, Math.ceil(unlockLeft / 60))} 分钟）` : ''}，点击立即落锁回 L1 纯净模式`}
+                title="当前处于 L2 完整模式，点击立即切回 L1 纯净模式"
                 className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20 cursor-pointer"
               >
                 <Lock className="h-3.5 w-3.5 text-amber-300" />

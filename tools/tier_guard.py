@@ -5,7 +5,7 @@
   - 未配置 `ADULT_PIN` 时默认保持 L2（完全兼容老用户）。
   - 配置 6 位数字 `ADULT_PIN` 后，所有新会话默认处于 L1 纯净模式（前后端双隔离）。
   - 输入正确 6 位 PIN 后，签发 HttpOnly + SameSite=Lax 的 Session Cookie（关闭浏览器即失效），
-    同时在签名字串内嵌入过期时间戳，默认 30 分钟无操作自动过期落锁；活跃访问自动滑动续期。
+    不再做无操作超时自动踢回，完全由用户在系统设置或顶栏自由切换 L1 ↔ L2。
   - 修改或清空 PIN 码后，HMAC 密钥随之变化，所有旧解锁 Cookie 立刻作废。
   - 防暴力试错：单 IP 连续输错 5 次锁定 5 分钟（返回 429 与剩余秒数）。
 """
@@ -22,9 +22,6 @@ from typing import Any, Dict, Optional, Tuple
 
 COOKIE_NAME = "mpj_adult_l2"
 _PIN_RE = re.compile(r"^\d{6}$")
-_DEFAULT_UNLOCK_MIN = 30
-_MIN_UNLOCK_MIN = 5
-_MAX_UNLOCK_MIN = 240
 
 _MAX_FAILS = 5
 _LOCKOUT_SEC = 300.0
@@ -43,58 +40,35 @@ def is_pin_enabled() -> bool:
     return bool(get_pin())
 
 
-def get_unlock_minutes() -> int:
-    raw = (os.environ.get("ADULT_UNLOCK_MINUTES") or "").strip()
-    try:
-        n = int(raw) if raw else _DEFAULT_UNLOCK_MIN
-    except ValueError:
-        n = _DEFAULT_UNLOCK_MIN
-    return max(_MIN_UNLOCK_MIN, min(_MAX_UNLOCK_MIN, n))
-
-
 def validate_pin_format(pin: str) -> bool:
     return bool(_PIN_RE.match((pin or "").strip()))
 
 
 def _signing_key(pin: str) -> bytes:
-    # 混入进程级/配置级固定前缀 + PIN，修改 PIN 后所有旧 Cookie 立刻失效
     salt = os.environ.get("FINDER_PASS") or "cinema-hub-tier-v1"
     return hashlib.sha256(f"tier-l2|{salt}|{pin}".encode("utf-8")).digest()
 
 
-def make_unlock_cookie(now: Optional[float] = None) -> str:
+def make_unlock_cookie() -> str:
     pin = get_pin()
     if not pin:
         return ""
-    ts = time.time() if now is None else float(now)
-    exp = int(ts + get_unlock_minutes() * 60)
-    sig = hmac.new(_signing_key(pin), str(exp).encode("ascii"), hashlib.sha256).hexdigest()[:32]
-    return f"{exp}.{sig}"
+    sig = hmac.new(_signing_key(pin), b"l2-unlocked", hashlib.sha256).hexdigest()[:32]
+    return f"l2.{sig}"
 
 
-def verify_unlock_cookie(val: str, now: Optional[float] = None) -> Tuple[bool, int]:
-    """校验解锁 Cookie，返回 (是否有效, 剩余有效秒数)。"""
+def verify_unlock_cookie(val: str) -> bool:
+    """校验解锁 Cookie 是否有效（改 PIN 立即作废）。"""
     pin = get_pin()
     if not pin:
-        return True, 0
+        return True
     if not val or "." not in val:
-        return False, 0
-    parts = val.strip().split(".", 1)
-    if len(parts) != 2:
-        return False, 0
-    exp_str, sig = parts
-    try:
-        exp = int(exp_str)
-    except ValueError:
-        return False, 0
-    ts = time.time() if now is None else float(now)
-    left = int(exp - ts)
-    if left <= 0:
-        return False, 0
-    expected = hmac.new(_signing_key(pin), exp_str.encode("ascii"), hashlib.sha256).hexdigest()[:32]
-    if not hmac.compare_digest(sig, expected):
-        return False, 0
-    return True, left
+        return False
+    prefix, sig = val.strip().split(".", 1)
+    if prefix != "l2":
+        return False
+    expected = hmac.new(_signing_key(pin), b"l2-unlocked", hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(sig, expected)
 
 
 def _extract_cookie(handler) -> str:
@@ -112,33 +86,27 @@ def _extract_cookie(handler) -> str:
     return ""
 
 
-def adult_allowed_for_handler(handler, now: Optional[float] = None) -> bool:
+def adult_allowed_for_handler(handler) -> bool:
     if not is_pin_enabled():
         return True
-    ok, _left = verify_unlock_cookie(_extract_cookie(handler), now=now)
-    return ok
+    return verify_unlock_cookie(_extract_cookie(handler))
 
 
-def tier_state_for_handler(handler, now: Optional[float] = None) -> Dict[str, Any]:
+def tier_state_for_handler(handler) -> Dict[str, Any]:
     enabled = is_pin_enabled()
-    mins = get_unlock_minutes()
     if not enabled:
         return {
             "ok": True,
             "tier": "L2",
             "pin_enabled": False,
             "adult_allowed": True,
-            "unlock_left": 0,
-            "unlock_minutes": mins,
         }
-    ok, left = verify_unlock_cookie(_extract_cookie(handler), now=now)
+    ok = verify_unlock_cookie(_extract_cookie(handler))
     return {
         "ok": True,
         "tier": "L2" if ok else "L1",
         "pin_enabled": True,
         "adult_allowed": ok,
-        "unlock_left": left if ok else 0,
-        "unlock_minutes": mins,
     }
 
 
@@ -149,19 +117,6 @@ def build_set_cookie_header(cookie_val: str) -> str:
 
 def build_clear_cookie_header() -> str:
     return f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-
-
-def should_renew_cookie(handler, now: Optional[float] = None) -> Optional[str]:
-    """L2 活跃状态下剩余时长低于 80% 时返回刷新后的 Set-Cookie 值，实现无操作滑动过期。"""
-    if not is_pin_enabled():
-        return None
-    ok, left = verify_unlock_cookie(_extract_cookie(handler), now=now)
-    if not ok:
-        return None
-    full_sec = get_unlock_minutes() * 60
-    if left < int(full_sec * 0.8):
-        return build_set_cookie_header(make_unlock_cookie(now=now))
-    return None
 
 
 def _client_ip(handler) -> str:
@@ -217,15 +172,12 @@ def attempt_unlock(pin_input: str, client_ip: str = "local", now: Optional[float
     with _FAIL_LOCK:
         _FAIL_STATE.pop(client_ip, None)
 
-    cookie_val = make_unlock_cookie(now=ts)
-    mins = get_unlock_minutes()
+    cookie_val = make_unlock_cookie()
     return 200, {
         "ok": True,
         "tier": "L2",
         "pin_enabled": True,
         "adult_allowed": True,
-        "unlock_left": mins * 60,
-        "unlock_minutes": mins,
     }, build_set_cookie_header(cookie_val)
 
 

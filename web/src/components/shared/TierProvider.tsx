@@ -19,8 +19,6 @@ interface TierContextValue {
   tier: 'L1' | 'L2'
   pinEnabled: boolean
   adultAllowed: boolean
-  unlockLeft: number
-  unlockMinutes: number
   openUnlockModal: () => void
   lockNow: () => Promise<void>
 }
@@ -29,8 +27,6 @@ const TierContext = createContext<TierContextValue>({
   tier: 'L2',
   pinEnabled: false,
   adultAllowed: true,
-  unlockLeft: 0,
-  unlockMinutes: 30,
   openUnlockModal: () => {},
   lockNow: async () => {},
 })
@@ -51,16 +47,12 @@ export function TierProvider({ children }: { children: ReactNode }) {
     queryKey: ['tier-status'],
     queryFn: api.tierStatus,
     staleTime: 30_000,
-    refetchInterval: (q) => (q.state.data?.pin_enabled && q.state.data?.adult_allowed ? 60_000 : false),
     retry: 1,
   })
 
   const pinEnabled = Boolean(tierQ.data?.pin_enabled)
-  // Default true while loading if PIN is not configured; once data arrives, strictly obey backend
   const adultAllowed = tierQ.data ? Boolean(tierQ.data.adult_allowed) : true
   const tier: 'L1' | 'L2' = adultAllowed ? 'L2' : 'L1'
-  const unlockLeft = Number(tierQ.data?.unlock_left || 0)
-  const unlockMinutes = Number(tierQ.data?.unlock_minutes || 30)
 
   const openUnlockModal = useCallback(() => {
     if (!pinEnabled) {
@@ -68,7 +60,7 @@ export function TierProvider({ children }: { children: ReactNode }) {
       return
     }
     if (adultAllowed) {
-      toast.info('当前已处于 L2 完整模式，点击顶栏锁头图标可一键落锁')
+      toast.info('当前已处于 L2 完整模式，点击顶栏「落锁」或系统设置中按钮可切回 L1')
       return
     }
     setDigits(['', '', '', '', '', ''])
@@ -81,9 +73,9 @@ export function TierProvider({ children }: { children: ReactNode }) {
     try {
       await api.tierLock()
       await qc.invalidateQueries()
-      toast.success('已落锁至 L1 纯净模式')
+      toast.success('已切换至 L1 纯净模式')
     } catch (e) {
-      toast.error((e as Error)?.message || '落锁失败')
+      toast.error((e as Error)?.message || '切换失败')
     }
   }, [qc])
 
@@ -114,7 +106,7 @@ export function TierProvider({ children }: { children: ReactNode }) {
           setModalOpen(false)
           setDigits(['', '', '', '', '', ''])
           await qc.invalidateQueries()
-          toast.success(`已解锁 L2 完整模式（无操作 ${res.unlock_minutes || 30} 分钟或关闭浏览器自动落锁）`)
+          toast.success('已切换至 L2 完整模式（可随时手动切回 L1，关闭浏览器自动落锁）')
         } else {
           setErrMsg(res.error || 'PIN 码错误')
           setDigits(['', '', '', '', '', ''])
@@ -187,9 +179,7 @@ export function TierProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <TierContext.Provider
-      value={{ tier, pinEnabled, adultAllowed, unlockLeft, unlockMinutes, openUnlockModal, lockNow }}
-    >
+    <TierContext.Provider value={{ tier, pinEnabled, adultAllowed, openUnlockModal, lockNow }}>
       {children}
 
       {modalOpen && (
@@ -208,7 +198,7 @@ export function TierProvider({ children }: { children: ReactNode }) {
                 </div>
                 <div>
                   <h3 className="text-sm font-semibold text-white">输入 6 位安全 PIN 码</h3>
-                  <p className="text-[11px] text-slate-400">解锁完整模式 · 关闭浏览器或无操作自动落锁</p>
+                  <p className="text-[11px] text-slate-400">解锁 L2 完整模式 · 可随时手动切回或关浏览器落锁</p>
                 </div>
               </div>
               <button

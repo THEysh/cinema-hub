@@ -43,7 +43,7 @@ function SourceTag({ source, isTmdb }: { source?: string; isTmdb?: boolean }) {
 
 export function SettingsSection() {
   const qc = useQueryClient()
-  const { adultAllowed, pinEnabled } = useTier()
+  const { adultAllowed, pinEnabled, openUnlockModal, lockNow } = useTier()
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: api.settings, staleTime: 30_000 })
   const portalQ = useQuery({ queryKey: ['portal'], queryFn: api.portal, staleTime: 60_000 })
 
@@ -244,6 +244,8 @@ export function SettingsSection() {
         </div>
         <Input
           type="password"
+          autoComplete="new-password"
+          name={`cfg-secret-${key}`}
           value={form[key] || ''}
           onChange={(e) => setVal(key, e.target.value)}
           placeholder={
@@ -665,43 +667,58 @@ export function SettingsSection() {
             </p>
           </div>
 
-          <div className="space-y-2.5 border-t border-white/[0.06] pt-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-white">内容分级锁（6 位 PIN 码）</span>
-              <Badge variant={pinEnabled ? 'primary' : 'muted'}>
-                {pinEnabled ? (adultAllowed ? 'L2 已解锁' : 'L1 纯净模式') : '未开启'}
-              </Badge>
+          <div className="space-y-3 border-t border-white/[0.06] pt-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-white">内容分级锁（6 位 PIN 码）</span>
+                <Badge variant={pinEnabled ? (adultAllowed ? 'ok' : 'primary') : 'muted'}>
+                  {pinEnabled ? (adultAllowed ? 'L2 完整模式' : 'L1 纯净模式') : '未开启'}
+                </Badge>
+              </div>
+              {pinEnabled && (
+                <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16]/80 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (adultAllowed) void lockNow()
+                    }}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                      !adultAllowed ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200',
+                    )}
+                  >
+                    L1 纯净模式
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!adultAllowed) openUnlockModal()
+                    }}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                      adultAllowed ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200',
+                    )}
+                  >
+                    L2 完整模式
+                  </button>
+                </div>
+              )}
             </div>
             {pinEnabled && !adultAllowed ? (
               <p className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 px-3 py-2 text-[11px] text-slate-400">
-                当前处于纯净模式，PIN 码设置已受保护；请先通过快捷键（Alt+Shift+L）或连点左上角图标 5 次解锁后再修改。
+                当前处于 L1 纯净模式（已隐藏所有成人内容）；点击上方「L2 完整模式」、按 <kbd className="rounded border border-white/15 px-1 font-mono text-[10px]">Alt+Shift+L</kbd> 或连点左上角图标 5 次输入 6 位 PIN 码即可切换至 L2 并修改 PIN 设置。
               </p>
             ) : (
               <>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <div>
-                    {renderSecretInput(
-                      'adult_pin',
-                      '6 位数字 PIN 码（留空 = 关闭分级）',
-                      '输入 6 位纯数字，如 123456',
-                    )}
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">无操作自动落锁时长</label>
-                    <select
-                      value={form.adult_unlock_minutes || '30'}
-                      onChange={(e) => setVal('adult_unlock_minutes', e.target.value)}
-                      className="h-9 w-full rounded-xl border border-white/[0.1] bg-[#0B0E16] px-3 text-xs text-slate-100 outline-none focus:border-blue-500/60"
-                    >
-                      <option value="15">15 分钟</option>
-                      <option value="30">30 分钟（推荐）</option>
-                      <option value="60">60 分钟</option>
-                      <option value="120">120 分钟</option>
-                    </select>
-                  </div>
+                <div>
+                  {renderSecretInput(
+                    'adult_pin',
+                    '6 位数字 PIN 码（留空 = 关闭分级）',
+                    '输入 6 位纯数字，如 123456',
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  开启后所有新会话默认进入 L1 纯净模式（前后端彻底隐藏成人内容）；按 <kbd className="rounded border border-white/15 px-1 font-mono text-[10px]">Alt+Shift+L</kbd> 或 2 秒内连点左上角图标 5 次可弹出 6 位 PIN 码临时解锁 L2，关闭浏览器或超时自动落锁。
+                  开启后可在上方自由切换 L1 纯净模式 / L2 完整模式（从 L1 切至 L2 需输入 6 位 PIN；关闭浏览器或点击顶栏「落锁」自动回到 L1）。
                 </p>
               </>
             )}

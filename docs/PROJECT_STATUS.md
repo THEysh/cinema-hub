@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.8.0`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.8.1`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -123,6 +123,7 @@
 | `v2.7.23`           | 修复馒头卡市一键卖卡与一键降价未扣除站方 **5% 交易手续费**导致挂牌价虚高 5%（例如目标 `1,574` 被站方加 5% 挂成 `1,653`）的核心 Bug：新增 `ask_to_net_price()`（`floor(目标挂牌价 × 100 / 105)`）精准反推卖家净价提交，确保最终市场挂牌价严格对齐目标价 |
 | `v2.7.24`           | 全链路秒开性能专项优化：馒头卡市 `overview`/`rarity-avg`、刷流中心 `candidates` 与 `mteam/account` 全面升级为 SWR（旧缓存 1ms 秒回 + 后台单飞静默刷新）；消除 `/api/jobs` 重复全量拉取 qB 种子列表的冗余 RPC；前端全路由与管理中心 5 大子 Tab 全面启用 `React.lazy` 按需拆包（首屏主包大幅瘦身）并补齐 `/admin?tab=...` URL 参数同步 |
 | `v2.8.0`            | 架构模块化、多通道通知与两级内容分级大版本升级：① **核心解耦与稳健性**：新增统一原子写盘 `tools/atomic_io.py` 与端到端 HTTP 冒烟测试 `test_http_smoke.py`；从 `server.py` 抽离 `tools/qb_client.py`、`tools/mteam_api.py`、`tools/tmdb_client.py` 与 `tools/routes/` 路由包（净瘦身超 2,000 行）；前端拆出 `BrushQbTunePanel`、`BrushCandidatePool`、`BrushSpeedChart` 及 `lib/api/{core,cards,qbImport,brush,notify,tier}.ts`；② **多通道消息通知推送**：新增零依赖异步推送引擎 `tools/notifier.py`（Telegram / Bark / 企微·钉钉·飞书·通用 Webhook / Server酱·PushPlus）与系统设置配置卡片；③ **6 位 PIN 码两级内容分级（L1 纯净 ↔ L2 完整）**：新增 `tools/tier_guard.py`、`TierProvider.tsx`，前后端全链路强拦截与无痕隐藏成人内容，支持 `Alt+Shift+L` 与连点图标 5 次隐蔽解锁、Session Cookie 关浏览器/超时自动落锁与一键落锁 |
+| `v2.8.1`            | 修复与体验打磨：① 修复 `settings_store.apply_to_runtime()` 未同步 `NOTIFY_*` 与 `ADULT_PIN` 到 `os.environ` 导致保存 PushPlus 后仍提示「未配置任何推送通道」的问题；② 支持 PushPlus 直接填 32 位 Token 自动识别（无需前缀），并移除 Telegram Bot 相关代码与界面；③ 内容分级锁新增系统设置内直接切换「L1 纯净模式 ↔ L2 完整模式」按钮，移除「无操作自动落锁时长」超时踢回机制；④ 为系统设置页密钥输入框添加 `autoComplete="new-password"`，彻底杜绝浏览器自动填充引发的 qB 403 误报 |
 
 ---
 

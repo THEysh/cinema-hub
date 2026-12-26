@@ -21,8 +21,7 @@ def _send_json_with_cookie(handler, obj, code=200, set_cookie=None):
 def handle_get(handler, path, qs, srv) -> bool:  # noqa: ARG001
     if path == "/api/tier/status":
         st = tier_guard.tier_state_for_handler(handler)
-        renew = tier_guard.should_renew_cookie(handler)
-        _send_json_with_cookie(handler, st, 200, set_cookie=renew)
+        _send_json_with_cookie(handler, st, 200)
         return True
     return False
 
@@ -41,8 +40,6 @@ def handle_post(handler, path, payload, srv) -> bool:  # noqa: ARG001
             "tier": "L1" if tier_guard.is_pin_enabled() else "L2",
             "pin_enabled": tier_guard.is_pin_enabled(),
             "adult_allowed": not tier_guard.is_pin_enabled(),
-            "unlock_left": 0,
-            "unlock_minutes": tier_guard.get_unlock_minutes(),
         }
         _send_json_with_cookie(handler, body, 200, set_cookie=tier_guard.build_clear_cookie_header())
         return True

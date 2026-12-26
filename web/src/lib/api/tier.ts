@@ -9,8 +9,6 @@ export interface TierStatusResp {
   tier: 'L1' | 'L2' | string
   pin_enabled: boolean
   adult_allowed: boolean
-  unlock_left: number
-  unlock_minutes: number
   error?: string
   retry_after?: number
   attempts_left?: number

@@ -64,10 +64,7 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("streamer_url", "STREAM_INTERNAL", "http://streamer:8900", False, "url"),
     # 6. 字幕补全（OpenSubtitles）
     ("os_api_key", "OS_API_KEY", "", True, "str"),
-    # 7. 多通道消息通知推送（Telegram / Bark / Webhook / Server酱）
-    ("notify_tg_bot_token", "NOTIFY_TG_BOT_TOKEN", "", True, "str"),
-    ("notify_tg_chat_id", "NOTIFY_TG_CHAT_ID", "", False, "str"),
-    ("notify_tg_api_base", "NOTIFY_TG_API_BASE", "", False, "url"),
+    # 7. 多通道消息通知推送（PushPlus / Server酱 / 企微·钉钉·飞书 Webhook / Bark）
     ("notify_bark_url", "NOTIFY_BARK_URL", "", True, "url"),
     ("notify_webhook_url", "NOTIFY_WEBHOOK_URL", "", True, "url"),
     ("notify_sckey", "NOTIFY_SCKEY", "", True, "str"),
@@ -77,7 +74,6 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("notify_on_daily_ul_cap", "NOTIFY_ON_DAILY_UL_CAP", "1", False, "str"),
     # 8. 内容分级锁（6 位数字 PIN 码，L1 纯净模式 ↔ L2 完整模式）
     ("adult_pin", "ADULT_PIN", "", True, "str"),
-    ("adult_unlock_minutes", "ADULT_UNLOCK_MINUTES", "30", False, "str"),
 ]
 
 FIELD_MAP = {k: (env, default, secret, kind) for k, env, default, secret, kind in FIELD_SPECS}
@@ -354,14 +350,6 @@ def update_settings(
         elif key == "adult_pin":
             if s and (len(s) != 6 or not s.isdigit()):
                 raise ValueError("分级 PIN 码必须是 6 位纯数字")
-        elif key == "adult_unlock_minutes":
-            try:
-                mins = int(s or "30")
-            except ValueError:
-                raise ValueError("自动落锁时长必须是数字（分钟）")
-            if mins < 5 or mins > 240:
-                raise ValueError("自动落锁时长需在 5 ~ 240 分钟之间")
-            s = str(mins)
         saved[key] = s
 
     # 校验管理员认证完整性：防止只填用户名或只填密码导致整个服务进入 503 broken 状态
@@ -543,6 +531,19 @@ def apply_to_runtime(
             os.environ["OS_API_KEY"] = vals["os_api_key"]
             if hasattr(organizer_mod, "_SUB_NO_CRED"):
                 organizer_mod._SUB_NO_CRED[0] = False
+
+    # ---- 消息通知推送与内容分级锁热加载（直接同步到 os.environ，保存即生效） ----
+    for _k, _env in (
+        ("notify_bark_url", "NOTIFY_BARK_URL"),
+        ("notify_webhook_url", "NOTIFY_WEBHOOK_URL"),
+        ("notify_sckey", "NOTIFY_SCKEY"),
+        ("notify_on_organize", "NOTIFY_ON_ORGANIZE"),
+        ("notify_on_ratio_block", "NOTIFY_ON_RATIO_BLOCK"),
+        ("notify_on_throttle", "NOTIFY_ON_THROTTLE"),
+        ("notify_on_daily_ul_cap", "NOTIFY_ON_DAILY_UL_CAP"),
+        ("adult_pin", "ADULT_PIN"),
+    ):
+        os.environ[_env] = vals.get(_k, "")
 
     return vals
 
