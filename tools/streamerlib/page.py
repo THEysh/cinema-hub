@@ -9,38 +9,11 @@ import os
 import re
 
 from streamerlib.core import (
-    CODE_VER, CSS, FAVICON, JS_CAPS, JS_LIST, JS_PLAY, MEDIA_EXT, _esc, human, log,
+    CODE_VER, CSS, FAVICON, JS_CAPS, JS_PLAY, MEDIA_EXT, _esc, human, log,
 )
 from streamerlib.sources import QB, SESSIONS, head_contiguous, session
 from streamerlib.probes import PROBES
 from streamerlib.subs import SUB_LEAD, SUB_SEG, warm_subs
-
-
-def index_page():
-    return ("<!doctype html><meta charset=utf-8><title>边下边播</title>"
-            "<link rel=icon type=image/svg+xml href='%s'>"
-            "<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
-            "<style>%s</style>"
-            "<header class=topbar>"
-            "<a class=brand href='/stream/'><div class=brand-ic>▶</div>"
-            "<div><span class=brand-t>边下边播</span><span class=brand-s>Cinema Stream · 实时硬解与自动转码</span></div></a>"
-            "<div class=top-act><span class=meta id=tcnt></span>"
-            "<a class=btn href='/'>← 返回 cinema-hub</a></div>"
-            "</header>"
-            "<main class=wrap>"
-            "<p class=sub>直连 qB 下载与锚点目录，按分片实时流式播放；遇到浏览器无法硬解的视频将自动切换 H.264 转码防止黑屏。</p>"
-            "<div class=card id=caps style='padding:10px 14px'><span class=meta>检测浏览器解码能力…</span></div>"
-            "<div class=toolbar>"
-            "<div class=tabs>"
-            "<button type=button class='tab on' data-f=all>全部</button>"
-            "<button type=button class=tab data-f=dl>下载中</button>"
-            "<button type=button class=tab data-f=done>已完成</button>"
-            "</div>"
-            "<input class=qinp id=q type=search placeholder='筛选任务名称或路径…'>"
-            "</div>"
-            "<div id=list></div>"
-            "</main>"
-            "<script>%s</script>" % (FAVICON, CSS, JS_LIST))
 
 
 def play_page(h, idx, ua=""):

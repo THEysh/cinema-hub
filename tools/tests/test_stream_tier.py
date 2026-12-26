@@ -160,6 +160,16 @@ class StreamTierTests(unittest.TestCase):
         r_none = stream_routes.classify_playable_item({"state": "none", "nmedia": 0})
         self.assertEqual(r_none["status"], "no_media")
 
+    def test_tmdb_year_mismatch_guardrail(self):
+        """发布名带年份而 TMDB 兜底结果相差超过 ±2 年时直接拒绝贴错海报。"""
+        import server
+        self.assertTrue(server._meta_year_compatible("1984", "1984"))
+        self.assertTrue(server._meta_year_compatible("1984", "1985"))
+        self.assertTrue(server._meta_year_compatible("1984", "1982"))
+        self.assertFalse(server._meta_year_compatible("1984", "1976"))
+        self.assertTrue(server._meta_year_compatible("", "1976"))
+        self.assertTrue(server._meta_year_compatible("1984", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

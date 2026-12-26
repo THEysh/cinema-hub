@@ -153,8 +153,8 @@ def main():
     check(os.path.normcase(S.static_dir()) == os.path.normcase(static),
           "static_dir() 指向 tools/static", S.static_dir())
     check(S.CSS == read(os.path.join(static, "player.css")), "CSS 仍是 player.css")
-    check(S.PLAYER_SRC == S.CSS + S.JS_CAPS + S.JS_LIST + S.JS_PLAY,
-          "PLAYER_SRC 仍是四份拼接")
+    check(S.PLAYER_SRC == S.CSS + S.JS_CAPS + S.JS_PLAY,
+          "PLAYER_SRC 仍是三份拼接（已清理废弃 list.js）")
     ver = S.code_ver()
     check(len(ver) == 11 and ver[4] == "-", "code_ver 形如 1118-040223", ver)
     check(S.CODE_VER == ver, "CODE_VER 与 code_ver() 一致")

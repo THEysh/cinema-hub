@@ -272,9 +272,6 @@ CSS = _static("player.css")
 JS_CAPS = _static("caps.js")
 
 
-JS_LIST = JS_CAPS + _static("list.js")
-
-
 JS_PLAY = _static("player.js")
 
 
@@ -282,7 +279,7 @@ def code_ver():
     newest = 0.0
     for path in ([_ENTRY_FILE] + _pkg_files()
                  + [os.path.join(_STATIC_DIR, n)
-                    for n in ("player.css", "caps.js", "list.js", "player.js")]):
+                    for n in ("player.css", "caps.js", "player.js")]):
         try:
             newest = max(newest, os.path.getmtime(path))
         except OSError:
@@ -295,7 +292,7 @@ def code_ver():
 CODE_VER = code_ver()
 
 
-PLAYER_SRC = CSS + JS_CAPS + JS_LIST + JS_PLAY
+PLAYER_SRC = CSS + JS_CAPS + JS_PLAY
 
 
 FEATURES = (

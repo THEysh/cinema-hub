@@ -3755,6 +3755,18 @@ def meta_lookup(raw, jav=False):
             me.set()
 
 
+def _meta_year_compatible(want_year, got_year, max_diff=2):
+    """年份防撞车校验：发布名明确带了 4 位年份，而 TMDB 匹配结果相差超过 ±2 年时判为不匹配。"""
+    if not want_year or not got_year:
+        return True
+    try:
+        wy = int(str(want_year).strip()[:4])
+        gy = int(str(got_year).strip()[:4])
+    except (TypeError, ValueError):
+        return True
+    return abs(wy - gy) <= max_diff
+
+
 def _meta_lookup_impl(parsed, t, key):
     """真去查 TMDB（含失败降级与写缓存）。只由 `meta_lookup()` 调用。"""
     if key in _META_CACHE:
@@ -3765,7 +3777,10 @@ def _meta_lookup_impl(parsed, t, key):
         #   「某几部片的海报简介永远出不来，其它都正常」，极难归因。
         if cached.get("match") or (time.time() - (cached.get("ts") or 0)
                                    < _META_NEG_TTL):
-            return {"parsed": parsed, "match": cached["match"], "alts": cached["alts"]}
+            cm = cached["match"]
+            if cm and not _meta_year_compatible(parsed.get("year"), cm.get("year")):
+                cm = None
+            return {"parsed": parsed, "match": cm, "alts": cached["alts"]}
 
     match = None
     probe = {}          # tmdb_lookup 往里写「这次到底是网络失败还是确实没有」
@@ -3800,6 +3815,10 @@ def _meta_lookup_impl(parsed, t, key):
     alts = (match or {}).get("candidates") or []
     if match:
         match.pop("candidates", None)   # 候选已单独放进 alts，别让 match 冗余
+        # ★ 年份防撞车护栏：发布名明确带年份而 TMDB 匹配相差 > ±2 年（例如 1984 撞车 1976），
+        #   宁可不展示海报，也不张冠李戴贴错电影。
+        if not _meta_year_compatible(parsed.get("year"), match.get("year")):
+            match = None
     if not alts:
         alts = _meta_alts(t)
 

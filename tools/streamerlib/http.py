@@ -40,7 +40,7 @@ from streamerlib.hls import (
     quality_of, resume_all, resume_get, resume_set, rewrite_playlist, seg_offset,
     seg_verdict, sid_create, sid_drop, sid_list, sid_touch, sid_urls, src_url,
 )
-from streamerlib.page import index_page, play_page
+from streamerlib.page import play_page
 from streamerlib.tier import adult_allowed_for_handler, is_adult_torrent
 
 
@@ -532,7 +532,7 @@ class H(BaseHTTPRequestHandler):
             #   播放器把 HTML 当分片喂进解码器，表现为「视频全是花屏」，
             #   而且日志里什么都看不出来。
             if p in ("/", "/index.html"):
-                return self._send(200, index_page(), "text/html; charset=utf-8")
+                return self._send(302, b"", "text/plain; charset=utf-8", {"Location": "/#/stream"})
             return self._send(404, "找不到：%s" % p)
         except LookupError as e:
             return self._send(404, "找不到：%s" % e)
