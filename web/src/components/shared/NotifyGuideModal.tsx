@@ -1,6 +1,8 @@
-import { AlertTriangle, Bell, CheckCircle2, Copy, ExternalLink, Smartphone, Sparkles, X } from 'lucide-react'
+import { AlertTriangle, Bell, CheckCircle2, Copy, ExternalLink, Sparkles, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { ModalShell } from '@/components/ui/ModalShell'
+import barkIcon from '@/assets/bark-icon.jpg'
+import meowIcon from '@/assets/meow-icon.ico'
 
 interface NotifyGuideModalProps {
   open: boolean
@@ -16,7 +18,7 @@ function copyHint(text: string, label: string) {
 
 export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) {
   return (
-    <ModalShell open={open} onOpenChange={onOpenChange} maxWidthClass="md:max-w-3xl">
+    <ModalShell open={open} onOpenChange={onOpenChange} maxWidthClass="md:max-w-4xl">
       {/* Header */}
       <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-gradient-to-r from-sky-600/15 via-[#11182A] to-emerald-600/10 px-5 py-4">
         <div className="flex items-center gap-3 min-w-0">
@@ -64,19 +66,20 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
                   在 App Store 安装 Bark 并允许通知
                 </div>
               </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2 text-[11px]">
-                <div className="flex items-center justify-between border-b border-white/[0.06] pb-1.5 text-[10px] text-slate-400">
-                  <span className="inline-flex items-center gap-1 font-semibold text-sky-300">
-                    <Smartphone className="h-3 w-3" />
-                    App Store
-                  </span>
-                  <span>免费 · 开源</span>
-                </div>
-                <div className="rounded-md bg-sky-500/15 border border-sky-400/30 px-2.5 py-1.5 text-sky-100 font-medium">
-                  搜索「Bark - 给你的手机发推送」
+              <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2.5 text-[11px]">
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src={barkIcon}
+                    alt="Bark 图标"
+                    className="h-10 w-10 shrink-0 rounded-xl border border-white/15 bg-white/5 object-cover shadow-md"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-white leading-tight">Bark</div>
+                    <div className="text-[10px] text-sky-300 mt-0.5">给你的手机发推送 · 免费开源</div>
+                  </div>
                 </div>
                 <p className="text-[10px] text-slate-400 leading-relaxed">
-                  首次打开请务必点<strong className="text-slate-200">「允许通知」</strong>，走苹果系统级 APNs 通道，无需常驻后台。
+                  请认准上方官方图标，首次打开务必点<strong className="text-slate-200">「允许通知」</strong>，走苹果系统级 APNs 通道，无需常驻后台。
                 </p>
               </div>
             </div>
@@ -93,20 +96,24 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
               </div>
               <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2 text-[11px]">
                 <div className="text-[10px] text-slate-400">正确格式（只需保留到 Key 为止）</div>
-                <div className="flex items-center justify-between gap-1 rounded border border-white/[0.1] bg-black/40 px-2 py-1 font-mono text-[10.5px] text-sky-300">
-                  <span className="truncate">https://api.day.app/你的Key</span>
+                <div className="flex items-start justify-between gap-1.5 rounded border border-white/[0.1] bg-black/40 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed text-sky-300">
+                  <span className="break-all">https://api.day.app/你的Key</span>
                   <button
                     type="button"
                     onClick={() => copyHint('https://api.day.app/', 'Bark 地址前缀')}
-                    className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+                    className="mt-0.5 text-slate-400 hover:text-white cursor-pointer shrink-0"
                     title="复制地址前缀"
                   >
                     <Copy className="h-3 w-3" />
                   </button>
                 </div>
-                <div className="flex items-start gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200">
+                <div className="flex items-start gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200 leading-relaxed">
                   <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
-                  <span>若复制的地址末尾带有 `/这里改成你自己的推送内容`，请删掉后面那段</span>
+                  <span>
+                    若复制的地址末尾带有{' '}
+                    <code className="rounded bg-black/30 px-1 font-mono text-amber-100">/这里改成你自己的推送内容</code>
+                    ，请删掉后面那段
+                  </span>
                 </div>
               </div>
             </div>
@@ -125,7 +132,7 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
                 <div className="rounded-md bg-blue-600/90 py-1.5 text-center text-[11px] font-semibold text-white shadow">
                   点击右上角「发送测试消息」
                 </div>
-                <div className="flex items-start gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[10px] text-emerald-200">
+                <div className="flex items-start gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[10px] text-emerald-200 leading-relaxed">
                   <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
                   <span>iPhone 锁屏将显示 Cinema Hub 图标与测试通知，确认收到后点底部「保存并立即生效」</span>
                 </div>
@@ -154,23 +161,30 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
                   安装 MeoW 并开启系统通知
                 </div>
               </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2 text-[11px]">
-                <div className="flex items-center justify-between border-b border-white/[0.06] pb-1.5 text-[10px] text-slate-400">
-                  <span className="font-semibold text-emerald-300">MeoW 极简推送</span>
+              <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={meowIcon}
+                      alt="MeoW 图标"
+                      className="h-10 w-10 shrink-0 rounded-xl border border-white/15 bg-white/5 object-cover shadow-md"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white leading-tight">MeoW</div>
+                      <div className="text-[10px] text-emerald-300 mt-0.5">华为应用市场 / 酷安</div>
+                    </div>
+                  </div>
                   <a
-                    href="https://www.chuckfang.com/MeoW/"
+                    href="https://www.chuckfang.com/MeoW/api_doc.html"
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-sky-300 hover:underline"
+                    className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-sky-300 hover:underline"
                   >
-                    官网 <ExternalLink className="h-2.5 w-2.5" />
+                    文档 <ExternalLink className="h-2.5 w-2.5" />
                   </a>
                 </div>
-                <div className="rounded-md bg-emerald-500/15 border border-emerald-400/30 px-2.5 py-1.5 text-emerald-100 font-medium">
-                  华为应用市场 / 酷安 / GitHub 下载
-                </div>
                 <p className="text-[10px] text-slate-400 leading-relaxed">
-                  原生适配<strong className="text-slate-200">鸿蒙与国产安卓厂商推送通道</strong>，省电不杀后台。
+                  请认准上方官方图标，原生适配<strong className="text-slate-200">鸿蒙与国产安卓厂商推送通道</strong>，省电不杀后台。
                 </p>
               </div>
             </div>
@@ -187,12 +201,12 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
               </div>
               <div className="rounded-lg border border-white/[0.08] bg-[#131929] p-2.5 space-y-2 text-[11px]">
                 <div className="text-[10px] text-slate-400">在 MeoW 中设定昵称后，推送地址格式为：</div>
-                <div className="flex items-center justify-between gap-1 rounded border border-white/[0.1] bg-black/40 px-2 py-1 font-mono text-[10.5px] text-emerald-300">
-                  <span className="truncate">https://api.chuckfang.com/你的昵称</span>
+                <div className="flex items-start justify-between gap-1.5 rounded border border-white/[0.1] bg-black/40 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed text-emerald-300">
+                  <span className="break-all">https://api.chuckfang.com/你的昵称</span>
                   <button
                     type="button"
                     onClick={() => copyHint('https://api.chuckfang.com/', 'MeoW 地址前缀')}
-                    className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+                    className="mt-0.5 text-slate-400 hover:text-white cursor-pointer shrink-0"
                     title="复制地址前缀"
                   >
                     <Copy className="h-3 w-3" />
@@ -218,7 +232,7 @@ export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) 
                 <div className="rounded-md bg-emerald-600/90 py-1.5 text-center text-[11px] font-semibold text-white shadow">
                   粘贴至「MeoW 推送地址」→ 发送测试
                 </div>
-                <div className="flex items-start gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[10px] text-emerald-200">
+                <div className="flex items-start gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[10px] text-emerald-200 leading-relaxed">
                   <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
                   <span>系统会自动携带 Cinema Hub 图标（imgUrl）与分类名，收到后点底部保存即可</span>
                 </div>

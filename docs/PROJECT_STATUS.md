@@ -1,7 +1,7 @@
 # Cinema Hub 项目当前状态汇总
 
 > 更新时间：2026-12-21  
-> 当前版本：**`v2.8.6`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
+> 当前版本：**`v2.8.7`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
@@ -129,6 +129,7 @@
 | `v2.8.4`            | 修复 Bark (iOS) 推送通知未显示项目图标的问题：导出 Cinema Hub 192×192 PNG 应用图标（`docs/images/app-icon-192.png`）并通过 jsDelivr CDN 随 Bark 报文自动携带 `icon` 字段（国内 iOS 直连免代理可见） |
 | `v2.8.5`            | 消息通知推送新增 **MeoW (鸿蒙 / 安卓 / iOS)** 原生支持（自动携带 Cinema Hub 图标 `imgUrl` 与 `category: CinemaHub`），并彻底移除 Webhook 通道相关前后端代码，界面精简为 **Bark (iOS)** + **MeoW (鸿蒙 / 安卓)** 双通道 |
 | `v2.8.6`            | 为消息通知推送新增深色影院风可视化配置教程弹窗（`NotifyGuideModal.tsx`，对齐 M-Team 教程风格）：分步图文卡片详解 **Bark (iOS)** 与 **MeoW (鸿蒙 / 安卓)** 安装、专属地址拼接（含一键复制前缀与避坑提示）与测试生效流程 |
+| `v2.8.7`            | 打磨消息通知推送教程弹窗：内置 Bark 与 MeoW 官方应用图标（避免用户下载错 App）、放宽弹窗宽度并改为自动换行完整展示推送地址（不再截断省略），修复示例文案反引号显示与 MeoW 文档链接 |
 
 ---
 
