@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { Bell, CheckCircle2, Loader2, Send, XCircle } from 'lucide-react'
+import { Bell, BookOpen, CheckCircle2, Loader2, Send, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, type NotifyTestResp } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { NotifyGuideModal } from '@/components/shared/NotifyGuideModal'
 import { cn } from '@/lib/utils'
 
 interface NotifySettingsCardProps {
@@ -22,6 +23,7 @@ const EVENT_TOGGLES: Array<{ key: string; label: string; desc: string }> = [
 export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySettingsCardProps) {
   const [testing, setTesting] = useState(false)
   const [testRes, setTestRes] = useState<NotifyTestResp | null>(null)
+  const [showGuide, setShowGuide] = useState(false)
 
   const runTest = async () => {
     setTesting(true)
@@ -54,10 +56,16 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
           <h3 className="text-sm font-semibold text-white">消息通知推送</h3>
           <Badge variant="muted">Bark (iOS) · MeoW (鸿蒙 / 安卓)</Badge>
         </div>
-        <Button size="xs" variant="secondary" disabled={testing} onClick={() => void runTest()}>
-          {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-          发送测试消息
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button size="xs" variant="ghost" onClick={() => setShowGuide(true)}>
+            <BookOpen className="h-3.5 w-3.5 text-sky-400" />
+            配置教程
+          </Button>
+          <Button size="xs" variant="secondary" disabled={testing} onClick={() => void runTest()}>
+            {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            发送测试消息
+          </Button>
+        </div>
       </div>
 
       <p className="text-xs text-slate-400">
@@ -139,6 +147,7 @@ export function NotifySettingsCard({ form, setVal, renderSecretInput }: NotifySe
           </div>
         </div>
       )}
+      <NotifyGuideModal open={showGuide} onOpenChange={setShowGuide} />
     </section>
   )
 }
