@@ -1296,6 +1296,11 @@ _mteam_get = _mteam_api._mteam_get
 _mteam_dl_fetch = _mteam_api._mteam_dl_fetch
 _mteam_call_once = _mteam_api._mteam_call_once
 _parse_http = _mteam_api._parse_http
+MTEAM_CATS = _mteam_api.MTEAM_CATS
+MTEAM_ADULT_CATS = _mteam_api.MTEAM_ADULT_CATS
+MTEAM_ADULT_CAT = _mteam_api.MTEAM_ADULT_CAT
+MTEAM_ADULT_SUBLABELS = _mteam_api.MTEAM_ADULT_SUBLABELS
+MTEAM_DISCOUNT = _mteam_api.MTEAM_DISCOUNT
 
 
 
