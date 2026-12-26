@@ -1,4 +1,4 @@
-import { apiFetch } from './core'
+import { apiFetch, apiPost } from './core'
 
 export interface StreamItem {
   hash: string
@@ -10,7 +10,9 @@ export interface StreamItem {
   size: number
   dlspeed: number
   eta: number
-  group: 'downloading' | 'library' | 'brush' | 'adult' | string
+  seq_dl?: boolean
+  f_l_piece_prio?: boolean
+  group: 'downloading' | 'brush' | 'adult' | string
   source_label: string
   is_adult: boolean
   res: string
@@ -46,9 +48,9 @@ export interface StreamOverviewResp {
   counts: {
     all: number
     downloading: number
-    library: number
     brush: number
     adult: number
+    library_total?: number
   }
   items: StreamItem[]
   resumes: StreamResumeItem[]
@@ -77,11 +79,25 @@ export interface StreamFilesResp {
 
 export interface StreamPlayableResp {
   ok?: boolean
-  status?: string
+  status?: 'direct' | 'transcode' | 'waiting' | 'bdmv_ts' | 'no_media' | string
+  index?: number
+  ext?: string
   v?: string
   a?: string
   h?: number
   dur?: number
+  progress?: number
+  nmedia?: number
+  head_bytes?: number
+  head_sec?: number
+  error?: string
+}
+
+export interface StreamSequentialResp {
+  ok: boolean
+  hash?: string
+  seq_dl?: boolean
+  f_l_piece_prio?: boolean
   msg?: string
   error?: string
 }
@@ -92,4 +108,6 @@ export const streamApi = {
     apiFetch<StreamFilesResp>(`/api/stream/files?hash=${encodeURIComponent(hash)}`),
   streamPlayable: (hash: string) =>
     apiFetch<StreamPlayableResp>(`/api/stream/playable?hash=${encodeURIComponent(hash)}`),
+  streamSequential: (hash: string, enable: boolean) =>
+    apiPost<StreamSequentialResp>('/api/stream/sequential', { hash, enable }),
 }

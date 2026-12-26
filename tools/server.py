@@ -11677,6 +11677,11 @@ class Handler(BaseHTTPRequestHandler):
             if catalog_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
                 return
 
+        if parsed.path.startswith("/api/stream/"):
+            from routes import stream_routes
+            if stream_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):
+                return
+
         if parsed.path.startswith("/api/notify/"):
             from routes import notify_routes
             if notify_routes.handle_post(self, parsed.path, payload, sys.modules[__name__]):

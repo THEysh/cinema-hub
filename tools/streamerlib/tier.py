@@ -22,7 +22,7 @@ import time
 COOKIE_NAME = "mpj_adult_l2"
 _PIN_RE = re.compile(r"^\d{6}$")
 
-# 常见番号/成人站特征兜底正则（仅在 ledger 与路径未命中时作为第三道防线）
+# 常见番号/成人站/国产写真套图特征兜底正则（仅在 ledger 与路径未命中时作为兜底防线）
 _ADULT_NAME_RE = re.compile(
     r"(?:"
     r"(?:^|[^a-z0-9])(?:abw|abf|ssis|snis|ssni|ipx|ipzz|midv|mide|miaa|mida|pred|pppd|pppe|"
@@ -33,6 +33,8 @@ _ADULT_NAME_RE = re.compile(
     r"nyoshin|kin8tengoku|c0930|h0930|h4610|siro|200gana|259luxu|300maan|300mium|300ntk|"
     r"420hoi|261ara|230ore)[-_]?\d{2,6}(?:$|[^a-z0-9])"
     r"|(?:uncensored|censored|jav|avop|pornhub|onlyfans|fansly|hentai|h-anime|里番|无码|有码|流出|破解版|歩兵)"
+    r"|(?:[\[\(【]\s*\d{1,5}\s*P\s*[\+&/＋]?\s*\d{1,4}\s*V\s*[\]\)】])"
+    r"|(?:福利姬|私房写真|写真合集|套图合集|麻豆传媒|糖心vlog|91制片|果冻传媒|天美传媒|推特网红)"
     r"|489155\.com@|hhd800\.com@"
     r")",
     re.I,

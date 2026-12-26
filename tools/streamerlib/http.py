@@ -240,6 +240,26 @@ class H(BaseHTTPRequestHandler):
                 if self._adult_blocked_hash(d.get("hash")):
                     return self._json({"ok": False, "error": "当前处于纯净模式，无法访问成人资源"}, 403)
                 return self.sid_create_api(d)
+            if p == "/api/sequential":
+                d = self._body_json()
+                h = str(d.get("hash") or "").strip().lower()
+                if not _HEX40.match(h):
+                    return self._json({"ok": False, "error": "hash 必须是 40 位十六进制"}, 400)
+                if self._adult_blocked_hash(h):
+                    return self._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+                enable = bool(d.get("enable", True))
+                t = QB.torrent(h)
+                if not t:
+                    return self._json({"ok": False, "error": "qB 里没有这个种子"}, 404)
+                cur_seq = bool(t.get("seq_dl"))
+                cur_fl = bool(t.get("f_l_piece_prio"))
+                if cur_seq != enable:
+                    QB.api("/api/v2/torrents/toggleSequentialDownload",
+                           urllib.parse.urlencode({"hashes": h}).encode())
+                if cur_fl != enable:
+                    QB.api("/api/v2/torrents/toggleFirstLastPiecePrio",
+                           urllib.parse.urlencode({"hashes": h}).encode())
+                return self._json({"ok": True, "hash": h, "seq_dl": enable, "f_l_piece_prio": enable})
             if p == "/api/resume":
                 # 播放器每 10 秒报一次位置（P4）。没登录也能用：这条路径在容器内部，
                 # 对外由 finder 的登录态守着。
@@ -540,6 +560,8 @@ class H(BaseHTTPRequestHandler):
                     "state": t.get("state"), "size": t.get("size"),
                     "dlspeed": t.get("dlspeed"), "eta": t.get("eta"),
                     "save_path": sp, "category": cat, "is_adult": adult,
+                    "seq_dl": bool(t.get("seq_dl")),
+                    "f_l_piece_prio": bool(t.get("f_l_piece_prio")),
                 })
         out.sort(key=lambda x: (x["progress"] >= 1, x["name"] or ""))
         return out

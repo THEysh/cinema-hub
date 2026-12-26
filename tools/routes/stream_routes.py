@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""边下边播聚合路由（/api/stream/*）：融合 streamer 实时任务、续播记录、片库完整元数据与 L1/L2 分级隔离。"""
+"""边下边播聚合路由（/api/stream/*）：聚焦未入库实时资源（下载中 + 刷流临时）、五态可播性探测与一键顺序下载。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ _MEDIA_EXTS = {
     ".mp4", ".mkv", ".mov", ".m4v", ".webm", ".ts", ".m2ts", ".mts",
     ".avi", ".wmv", ".flv", ".rmvb", ".rm", ".mpg", ".mpeg",
 }
+_TS_EXTS = {".m2ts", ".mts", ".ts", ".mpg", ".mpeg"}
 _RE_4K = re.compile(r"(?:2160p|4k|uhd)", re.I)
 _RE_1080P = re.compile(r"1080[pi]", re.I)
 _RE_720P = re.compile(r"720p", re.I)
@@ -71,19 +72,39 @@ def _ledger_map(srv) -> dict[str, dict]:
     return out
 
 
-def _library_index(srv, allow_adult: bool) -> tuple[dict[str, dict], dict[str, dict], list[tuple[str, dict]]]:
-    """从片库 SWR 缓存（<10ms）建立快速索引：by_src_norm / by_title_norm / title_list。"""
+def _qb_seq_map(srv) -> dict[str, tuple[bool, bool]]:
+    """补充读取 qB 的 seq_dl / f_l_piece_prio 状态（兼容旧版 streamer 镜像未透出该字段的情况）。"""
+    out: dict[str, tuple[bool, bool]] = {}
+    qb = getattr(srv, "qb", None)
+    if qb is None or not hasattr(qb, "call"):
+        return out
+    try:
+        rows = qb.call("/api/v2/torrents/info?filter=downloading") or []
+        if isinstance(rows, list):
+            for t in rows:
+                if not isinstance(t, dict):
+                    continue
+                h = str(t.get("hash") or "").strip().lower()
+                if h:
+                    out[h] = (bool(t.get("seq_dl")), bool(t.get("f_l_piece_prio")))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _library_index(srv, allow_adult: bool) -> tuple[dict[str, dict], dict[str, dict], list[tuple[str, dict]], int]:
+    """从片库 SWR 缓存（<10ms）建立快速索引，并返回片库总片数。"""
     by_src: dict[str, dict] = {}
     by_title: dict[str, dict] = {}
     title_list: list[tuple[str, dict]] = []
     lib_fn = getattr(srv, "library_payload", None)
     if not callable(lib_fn):
-        return by_src, by_title, title_list
+        return by_src, by_title, title_list, 0
     try:
         payload = lib_fn(include_adult=allow_adult) or {}
         groups = payload.get("groups") or []
     except Exception:  # noqa: BLE001
-        return by_src, by_title, title_list
+        return by_src, by_title, title_list, 0
 
     for g in groups:
         if not isinstance(g, dict):
@@ -117,14 +138,12 @@ def _library_index(srv, allow_adult: bool) -> tuple[dict[str, dict], dict[str, d
                 nb = _norm_key(base)
                 if nb:
                     by_src[nb] = info
-                # 同步索引上一级目录名（剧集包常用）
                 parent = os.path.basename(os.path.dirname(val.replace("\\", "/").rstrip("/")))
                 np = _norm_key(parent)
                 if np and len(np) >= 4:
                     by_src.setdefault(np, info)
-    # 长的片名优先匹配，避免短词误撞
     title_list.sort(key=lambda x: -len(x[0]))
-    return by_src, by_title, title_list
+    return by_src, by_title, title_list, len(groups)
 
 
 def _match_library(
@@ -134,7 +153,6 @@ def _match_library(
     by_title: dict[str, dict],
     title_list: list[tuple[str, dict]],
 ) -> dict:
-    """将种子名或台账标题匹配到片库条目，复用其封面、中文片名、简介与 Jellyfin ID。"""
     n_raw = _norm_key(raw_name)
     if n_raw and n_raw in by_src:
         return by_src[n_raw]
@@ -145,18 +163,15 @@ def _match_library(
         if n_clean in by_src:
             return by_src[n_clean]
     if n_raw:
-        # 优先精确包含片库中文/英文片名（例如 "[凡人修仙传].A.Mortal's.Journey..." 包含 "凡人修仙传"）
         for nt, info in title_list:
             if len(nt) >= 3 and nt in n_raw:
                 return info
-            # 2 字中文片名也允许在方括号/开头命中
             if len(nt) == 2 and any("\u4e00" <= ch <= "\u9fff" for ch in nt) and n_raw.startswith(nt):
                 return info
     return {}
 
 
 def _meta_from_cache(srv, raw_title: str, clean_title: str = "", is_adult: bool = False) -> dict:
-    """零网络阻塞地从本地 _META_CACHE / jav_meta 缓存提取封面、中文片名、年份、评分与简介。"""
     if is_adult:
         try:
             jm = getattr(srv, "jav_meta", None)
@@ -202,37 +217,84 @@ def _meta_from_cache(srv, raw_title: str, clean_title: str = "", is_adult: bool 
     return {}
 
 
-def _classify_item(t: dict, ledger_rec: dict | None, lib_hit: dict, adult: bool) -> tuple[str, str]:
-    """返回 (group, source_label)：group ∈ ('adult', 'brush', 'library', 'downloading')。"""
-    if adult:
-        return "adult", "成人区"
+def _is_brush_torrent(t: dict) -> bool:
     sp = str(t.get("save_path") or "").replace("\\", "/").lower()
     cat = str(t.get("category") or "").strip().lower()
-    if cat == "brush" or "/brush" in sp:
-        return "brush", "刷流临时"
-    if lib_hit:
-        lk = str(lib_hit.get("lib_kind") or "").lower()
-        lbl_map = {"movies": "电影 · 已入库", "tv": "剧集 · 已入库", "anime": "动漫 · 已入库"}
-        return "library", lbl_map.get(lk, "影视 · 已入库")
-    if ledger_rec:
-        ck = str(ledger_rec.get("cat_key") or "").lower()
-        lbl_map = {"movies": "电影 · 已入库", "tv": "剧集 · 已入库", "anime": "动漫 · 已入库", "music": "音乐 · 已入库"}
-        return "library", lbl_map.get(ck, "影视 · 已入库")
-    if "/.seed_vault/" in sp:
-        return "library", "保种入库"
-    if float(t.get("progress") or 0) < 0.9999:
-        return "downloading", "下载中"
-    return "library", "已完成"
+    return cat == "brush" or "/brush" in sp
+
+
+def classify_playable_item(raw_item: dict, *, downloading: bool = False, head_bytes: int = 0) -> dict:
+    """将 streamer /api/playable 单条结果归一化为五态可播性 DTO。
+
+    五态：
+      - direct    : 🟢 可直接播放
+      - transcode : 🔵 边下边转
+      - waiting   : 🟡 等待首片
+      - bdmv_ts   : 🟠 原盘·需下完
+      - no_media  : ⚫ 无可播视频
+    """
+    if not isinstance(raw_item, dict):
+        return {"ok": False, "status": "waiting"}
+
+    state = str(raw_item.get("state") or "").lower()
+    ext = str(raw_item.get("ext") or "").lower()
+    size = int(raw_item.get("size") or 0)
+    try:
+        prog = float(raw_item.get("progress") or 0)
+    except (TypeError, ValueError):
+        prog = 0.0
+    nmedia = int(raw_item.get("nmedia") or 0)
+    v = str(raw_item.get("v") or "").lower()
+    pix = str(raw_item.get("pix") or "").lower()
+    a = str(raw_item.get("a") or "").lower()
+    dur = float(raw_item.get("dur") or 0)
+
+    is_dl = downloading or (prog < 0.999)
+
+    if state == "none" or (nmedia == 0 and state != "ok"):
+        status = "no_media"
+    elif ext in _TS_EXTS and is_dl:
+        status = "bdmv_ts"
+    elif state == "ok":
+        is_direct = (
+            v == "h264"
+            and "10" not in pix
+            and a in ("aac", "mp3", "opus", "")
+            and ext in (".mp4", ".m4v", ".webm", ".mkv")
+        )
+        status = "direct" if is_direct else "transcode"
+    else:
+        status = "waiting"
+
+    head_sec = 0
+    if head_bytes > 0 and size > 0 and dur > 0:
+        head_sec = int(min(dur, (head_bytes / float(size)) * dur))
+
+    return {
+        "ok": True,
+        "status": status,
+        "index": raw_item.get("index"),
+        "ext": ext,
+        "v": v,
+        "a": a,
+        "h": raw_item.get("h") or 0,
+        "dur": dur,
+        "progress": prog,
+        "nmedia": nmedia,
+        "head_bytes": head_bytes,
+        "head_sec": head_sec,
+    }
 
 
 def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool) -> dict:
-    """将 streamer 原始任务 + 续播记录 + 片库完整元数据 + 台账聚合为统一前端 DTO。"""
+    """聚焦未入库的实时资源（正在下载 + 刷流临时），已入库资源引导前往片库，零重复、零臃肿。"""
     lmap = _ledger_map(srv)
-    by_src, by_title, title_list = _library_index(srv, allow_adult=allow_adult)
+    seq_map = _qb_seq_map(srv)
+    by_src, by_title, title_list, lib_total = _library_index(srv, allow_adult=allow_adult)
 
     items = []
     by_hash: dict[str, dict] = {}
-    counts = {"all": 0, "downloading": 0, "library": 0, "brush": 0, "adult": 0}
+    counts = {"all": 0, "downloading": 0, "brush": 0, "adult": 0, "library_total": lib_total}
 
     for t in raw_torrents or []:
         if not isinstance(t, dict):
@@ -251,17 +313,36 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
         if adult and not allow_adult:
             continue
 
-        clean_title = str((lrec or {}).get("title") or "").strip()
-        # 1) 优先复用「片库」完整刮削结果（封面、中文名、简介、评分、Jellyfin ID）
-        lib_hit = {} if adult else _match_library(nm, clean_title, by_src, by_title, title_list)
-        # 2) 未命中片库时回退本地 _META_CACHE / jav_meta
-        meta = lib_hit if lib_hit else _meta_from_cache(srv, nm, clean_title=clean_title, is_adult=adult)
-
-        group, source_label = _classify_item(t, lrec, lib_hit, adult)
-        res, hdr = _detect_badges(nm)
-
         prog = float(t.get("progress") or 0)
         is_downloading = prog < 0.9999
+        is_brush = _is_brush_torrent(t)
+
+        # ★ 核心分工：已下载完成且非刷流临时的种子，均归「片库」统一聚合管理，不再在边下边播里重复堆叠
+        if not is_downloading and not is_brush:
+            continue
+
+        clean_title = str((lrec or {}).get("title") or "").strip()
+        lib_hit = {} if adult else _match_library(nm, clean_title, by_src, by_title, title_list)
+        meta = lib_hit if lib_hit else _meta_from_cache(srv, nm, clean_title=clean_title, is_adult=adult)
+        res, hdr = _detect_badges(nm)
+
+        if adult:
+            group = "adult"
+            source_label = "成人 · 下载中" if is_downloading else "成人 · 刷流临时"
+        elif is_brush:
+            group = "brush"
+            source_label = "刷流临时 · 下载中" if is_downloading else "刷流临时 · 已下完"
+        else:
+            group = "downloading"
+            source_label = "新片下载中"
+
+        # 优先取 streamer 返回的 seq_dl，兼容旧版 streamer 时回落主站 qB 快照
+        if "seq_dl" in t:
+            seq_dl = bool(t.get("seq_dl"))
+            fl_prio = bool(t.get("f_l_piece_prio"))
+        else:
+            seq_dl, fl_prio = seq_map.get(h, (False, False))
+
         display_title = meta.get("display_title") or clean_title or nm
 
         entry = {
@@ -274,6 +355,8 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
             "size": int(t.get("size") or 0),
             "dlspeed": int(t.get("dlspeed") or 0),
             "eta": int(t.get("eta") or 0),
+            "seq_dl": seq_dl,
+            "f_l_piece_prio": fl_prio,
             "group": group,
             "source_label": source_label,
             "is_adult": adult,
@@ -294,8 +377,10 @@ def build_overview(srv, raw_torrents: list, raw_resumes: dict, allow_adult: bool
         counts["all"] += 1
         if is_downloading:
             counts["downloading"] += 1
-        if group in counts:
-            counts[group] += 1
+        if is_brush:
+            counts["brush"] += 1
+        if adult:
+            counts["adult"] += 1
 
     items.sort(key=lambda x: (0 if x["downloading"] else 1, -x["dlspeed"], x["display_title"].lower()))
 
@@ -421,12 +506,64 @@ def handle_get(handler, path, qs, srv) -> bool:
             return True
         cookie = handler.headers.get("Cookie", "") if getattr(handler, "headers", None) else ""
         try:
-            res = _streamer_get_json(srv, f"/api/playable?hash={h}", cookie=cookie, timeout=10.0)
-            handler._json(res if isinstance(res, dict) else {"ok": False})
+            raw_res = _streamer_get_json(srv, f"/api/playable?hash={h}", cookie=cookie, timeout=10.0)
+            first = raw_res[0] if isinstance(raw_res, list) and raw_res else (raw_res if isinstance(raw_res, dict) else None)
+            head_bytes = 0
+            if isinstance(first, dict) and first.get("state") == "ok" and float(first.get("progress") or 0) < 0.999:
+                idx = first.get("index")
+                if idx is not None:
+                    try:
+                        hd = _streamer_get_json(srv, f"/api/head?hash={h}&index={int(idx)}", cookie=cookie, timeout=3.0)
+                        if isinstance(hd, dict):
+                            head_bytes = int(hd.get("head") or 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            handler._json(classify_playable_item(first or {}, head_bytes=head_bytes))
         except urllib.error.HTTPError as exc:
             handler._json({"ok": False, "error": f"HTTP {exc.code}"}, exc.code)
         except Exception as exc:  # noqa: BLE001
             handler._json({"ok": False, "error": str(exc)}, 502)
+        return True
+
+    return False
+
+
+def handle_post(handler, path, payload, srv) -> bool:
+    """处理 /api/stream/* 的 POST 请求；命中返回 True，否则 False。"""
+    if path == "/api/stream/sequential":
+        allow_adult = tier_guard.adult_allowed_for_handler(handler)
+        h = str((payload or {}).get("hash") or "").strip().lower()
+        enable = bool((payload or {}).get("enable", True))
+        if not _HEX40.match(h):
+            handler._json({"ok": False, "error": "hash 必须是 40 位十六进制"}, 400)
+            return True
+        if not allow_adult and is_adult_torrent(h, state_dir=srv.STATE_DIR):
+            handler._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+            return True
+        try:
+            # 直接通过主站 qB 客户端切换顺序下载与首尾片优先（无需依赖 streamer 容器版本）
+            qb = getattr(srv, "qb", None)
+            if qb is None or not hasattr(qb, "call"):
+                handler._json({"ok": False, "error": "qB 客户端未就绪"}, 502)
+                return True
+            rows = qb.call(f"/api/v2/torrents/info?hashes={h}") or []
+            target = rows[0] if isinstance(rows, list) and rows else None
+            if not isinstance(target, dict):
+                handler._json({"ok": False, "error": "qB 中未找到该任务"}, 404)
+                return True
+            if bool(target.get("seq_dl")) != enable:
+                qb.call("/api/v2/torrents/toggleSequentialDownload", form={"hashes": h})
+            if bool(target.get("f_l_piece_prio")) != enable:
+                qb.call("/api/v2/torrents/toggleFirstLastPiecePrio", form={"hashes": h})
+            handler._json({
+                "ok": True,
+                "hash": h,
+                "seq_dl": enable,
+                "f_l_piece_prio": enable,
+                "msg": "已开启顺序下载与首尾片优先，正在预热片头…" if enable else "已恢复随机分片下载",
+            })
+        except Exception as exc:  # noqa: BLE001
+            handler._json({"ok": False, "error": f"切换顺序下载失败：{exc}"}, 502)
         return True
 
     return False

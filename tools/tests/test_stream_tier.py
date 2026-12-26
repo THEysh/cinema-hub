@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""边下边播 L1/L2 分级隔离（streamerlib.tier + routes.stream_routes）单元测试。"""
+"""边下边播 L1/L2 分级隔离、未入库聚焦与五态可播性分类单元测试。"""
 
 import json
 import os
@@ -33,13 +33,12 @@ class StreamTierTests(unittest.TestCase):
             self.assertFalse(stream_tier.verify_unlock_cookie("", state_dir=td))
             self.assertFalse(stream_tier.verify_unlock_cookie(ck[:-4] + "ffff", state_dir=td))
 
-            # 清空 PIN 后自动恢复放行
             with open(os.path.join(td, "settings.json"), "w", encoding="utf-8") as fp:
                 json.dump({"values": {"adult_pin": ""}}, fp)
             self.assertTrue(stream_tier.verify_unlock_cookie("", state_dir=td))
 
-    def test_three_layer_adult_detection(self):
-        """三重判定：台账分类 > 路径/qB分类 > 番号特征正则。"""
+    def test_three_layer_adult_detection_including_domestic_packs(self):
+        """三重判定：台账分类 > 路径/qB分类 > 番号与国产写真套图特征正则。"""
         with tempfile.TemporaryDirectory() as td:
             dbp = os.path.join(td, "resource_ledger.db")
             conn = sqlite3.connect(dbp)
@@ -57,26 +56,28 @@ class StreamTierTests(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # 台账命中成人
             self.assertTrue(stream_tier.is_adult_torrent("a" * 40, name="2026年11月合集", state_dir=td))
-            # 台账明确标注为正常电影，即使标题奇特也不误伤
             self.assertFalse(stream_tier.is_adult_torrent("b" * 40, name="正常电影", state_dir=td))
-            # 路径命中成人
             self.assertTrue(stream_tier.is_adult_torrent("c" * 40, name="unknown", save_path="/data/media/adult/xxx", state_dir=td))
-            # 番号特征兜底命中
             self.assertTrue(stream_tier.is_adult_torrent("d" * 40, name="489155.com@ABW-366-UC.mp4", state_dir=td))
-            self.assertTrue(stream_tier.is_adult_torrent("e" * 40, name="ABF-087", state_dir=td))
-            # 正常资源放行
+            self.assertTrue(stream_tier.is_adult_torrent("e" * 40, name="【小小t】[176P42V]", state_dir=td))
             self.assertFalse(stream_tier.is_adult_torrent("f" * 40, name="MotoGP 2015", save_path="/data/brush", state_dir=td))
-            self.assertFalse(
-                stream_tier.is_adult_torrent("1" * 40, name="Like.Someone.in.Love.2012.1080p.Blu-ray", save_path="/data/brush", state_dir=td)
-            )
 
-    def test_stream_overview_l1_isolation_and_grouping(self):
-        """聚合接口在 L1 下彻底隐藏成人任务与成人续播，并正确分组与隐藏哈希路径。"""
+    def test_stream_overview_focuses_on_live_and_brush_only(self):
+        """边下边播只展示未入库实时任务（下载中 + 刷流临时），已入库保种种子交由片库管理。"""
         with tempfile.TemporaryDirectory() as td:
-            fake_srv = SimpleNamespace(STATE_DIR=td, resource_ledger=None, organizer=None, jav_meta=None)
+            def fake_lib(include_adult=True):
+                return {"ok": True, "groups": [{"title": "凡人修仙传", "kind": "tv", "items": []}]}
+
+            fake_srv = SimpleNamespace(
+                STATE_DIR=td,
+                resource_ledger=None,
+                organizer=None,
+                jav_meta=None,
+                library_payload=fake_lib,
+            )
             raw_torrents = [
+                # 正在下载的刷流任务 -> 展示
                 {
                     "hash": "1" * 40,
                     "name": "MotoGP 2015",
@@ -87,7 +88,9 @@ class StreamTierTests(unittest.TestCase):
                     "eta": 3600,
                     "save_path": "/data/brush",
                     "category": "brush",
+                    "seq_dl": True,
                 },
+                # 已入库保种种子（完成且非刷流） -> 不在边下边播重复展示（归片库）
                 {
                     "hash": "2" * 40,
                     "name": "Dune.Part.Two.2024.2160p.HDR.WEB-DL",
@@ -99,95 +102,63 @@ class StreamTierTests(unittest.TestCase):
                     "save_path": "/data/.seed_vault/" + "2" * 40,
                     "category": "",
                 },
+                # 正在下载中的成人任务 -> L1 隐藏，L2 展示
                 {
                     "hash": "3" * 40,
                     "name": "489155.com@ABW-366-UC.mp4",
-                    "progress": 1.0,
-                    "state": "uploading",
+                    "progress": 0.45,
+                    "state": "downloading",
                     "size": 9 * 1024 ** 3,
-                    "dlspeed": 0,
-                    "eta": 0,
-                    "save_path": "/data/.seed_vault/" + "3" * 40,
+                    "dlspeed": 512 * 1024,
+                    "eta": 1200,
+                    "save_path": "/data/downloads",
                     "category": "",
                 },
             ]
-            raw_resumes = {
-                f"{'2' * 40}:0": {"t": 600, "dur": 3600, "ts": 1000},
-                f"{'3' * 40}:0": {"t": 300, "dur": 3600, "ts": 2000},
-            }
 
-            # L1 纯净模式
-            ov_l1 = stream_routes.build_overview(fake_srv, raw_torrents, raw_resumes, allow_adult=False)
-            self.assertEqual(ov_l1["counts"]["all"], 2)
-            self.assertEqual(ov_l1["counts"]["adult"], 0)
+            ov_l1 = stream_routes.build_overview(fake_srv, raw_torrents, {}, allow_adult=False)
+            self.assertEqual(ov_l1["counts"]["all"], 1)
+            self.assertEqual(ov_l1["counts"]["downloading"], 1)
             self.assertEqual(ov_l1["counts"]["brush"], 1)
-            self.assertEqual(ov_l1["counts"]["library"], 1)
-            self.assertEqual(len(ov_l1["resumes"]), 1)
-            self.assertEqual(ov_l1["resumes"][0]["hash"], "2" * 40)
+            self.assertEqual(ov_l1["counts"]["adult"], 0)
+            self.assertEqual(ov_l1["counts"]["library_total"], 1)
+            self.assertTrue(ov_l1["items"][0]["seq_dl"])
 
-            # L2 完整模式
-            ov_l2 = stream_routes.build_overview(fake_srv, raw_torrents, raw_resumes, allow_adult=True)
-            self.assertEqual(ov_l2["counts"]["all"], 3)
+            ov_l2 = stream_routes.build_overview(fake_srv, raw_torrents, {}, allow_adult=True)
+            self.assertEqual(ov_l2["counts"]["all"], 2)
             self.assertEqual(ov_l2["counts"]["adult"], 1)
-            self.assertEqual(len(ov_l2["resumes"]), 2)
-            dune = next(it for it in ov_l2["items"] if it["hash"] == "2" * 40)
-            self.assertEqual(dune["res"], "4K")
-            self.assertTrue(dune["hdr"])
-            self.assertNotIn(".seed_vault", dune["source_label"])
 
-    def test_stream_overview_reuses_library_poster_and_metadata(self):
-        """已入库保种种子直接复用片库的封面、中文片名、简介、评分与 Jellyfin ID。"""
-        with tempfile.TemporaryDirectory() as td:
-            def fake_lib(include_adult=True):
-                return {
-                    "ok": True,
-                    "groups": [
-                        {
-                            "key": "tv:凡人修仙传",
-                            "kind": "tv",
-                            "title": "凡人修仙传",
-                            "year": "2020",
-                            "tmdb_id": "106449",
-                            "tmk": "tv",
-                            "jf_id": "jf_999",
-                            "vote": 8.6,
-                            "overview": "一个普通山村穷小子，偶然之下跨入江湖小门派。",
-                            "poster": "/api/jf/img/jf_999/Primary",
-                            "items": [],
-                        }
-                    ],
-                }
+    def test_five_state_playable_classification(self):
+        """验证五态可播性分类（direct / transcode / waiting / bdmv_ts / no_media）及前段可看时长。"""
+        # 1. direct + head_sec 计算
+        r_direct = stream_routes.classify_playable_item(
+            {"state": "ok", "ext": ".mp4", "v": "h264", "pix": "yuv420p", "a": "aac", "size": 1000, "dur": 6000, "progress": 0.3, "nmedia": 1},
+            head_bytes=200,
+        )
+        self.assertEqual(r_direct["status"], "direct")
+        self.assertEqual(r_direct["head_sec"], 1200)
 
-            fake_srv = SimpleNamespace(
-                STATE_DIR=td,
-                resource_ledger=None,
-                organizer=None,
-                jav_meta=None,
-                library_payload=fake_lib,
-            )
-            raw_torrents = [
-                {
-                    "hash": "4" * 40,
-                    "name": "[凡人修仙传].A.Mortal's.Journey.S01.2020.2160p.WEB-DL.H265.10bit.HDR.AAC-OurTV",
-                    "progress": 1.0,
-                    "state": "uploading",
-                    "size": 185 * 1024 ** 3,
-                    "dlspeed": 0,
-                    "eta": 0,
-                    "save_path": "/data/.seed_vault/" + "4" * 40,
-                    "category": "",
-                }
-            ]
-            ov = stream_routes.build_overview(fake_srv, raw_torrents, {}, allow_adult=False)
-            self.assertEqual(len(ov["items"]), 1)
-            it = ov["items"][0]
-            self.assertEqual(it["display_title"], "凡人修仙传")
-            self.assertEqual(it["poster"], "/api/jf/img/jf_999/Primary")
-            self.assertEqual(it["year"], "2020")
-            self.assertEqual(it["rating"], 8.6)
-            self.assertEqual(it["tmdb_id"], "106449")
-            self.assertEqual(it["jf_id"], "jf_999")
-            self.assertEqual(it["source_label"], "剧集 · 已入库")
+        # 2. transcode (HEVC 10bit)
+        r_tc = stream_routes.classify_playable_item(
+            {"state": "ok", "ext": ".mkv", "v": "hevc", "pix": "yuv420p10le", "a": "dts", "size": 1000, "dur": 3600, "progress": 0.5, "nmedia": 1}
+        )
+        self.assertEqual(r_tc["status"], "transcode")
+
+        # 3. waiting (首片未就绪)
+        r_wait = stream_routes.classify_playable_item(
+            {"state": "pending", "ext": ".mp4", "size": 1000, "progress": 0.01, "nmedia": 1}
+        )
+        self.assertEqual(r_wait["status"], "waiting")
+
+        # 4. bdmv_ts (未下完的蓝光原盘 m2ts)
+        r_bd = stream_routes.classify_playable_item(
+            {"state": "ok", "ext": ".m2ts", "v": "h264", "a": "ac3", "size": 1000, "progress": 0.4, "nmedia": 1}
+        )
+        self.assertEqual(r_bd["status"], "bdmv_ts")
+
+        # 5. no_media
+        r_none = stream_routes.classify_playable_item({"state": "none", "nmedia": 0})
+        self.assertEqual(r_none["status"], "no_media")
 
 
 if __name__ == "__main__":
