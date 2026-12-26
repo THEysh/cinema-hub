@@ -1640,6 +1640,15 @@ def search_mteam(q, limit=100, mode="normal", pages=1, want_rng=None, stats=None
                       "requests": reqs, "hit": hit_n,
                       "covered": len([e for e in found
                                       if want_rng and want_rng[0] <= e <= want_rng[1]])})
+    if rows:
+        try:
+            import mteam_catalog
+            mteam_catalog.ingest_raw_rows_async(
+                STATE_DIR, rows, mode="adult" if adult else "normal", sub_info_fn=sub_info
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     out = []
     for r in rows or []:
         if not isinstance(r, dict):
@@ -1942,6 +1951,12 @@ def mteam_brush_search(mode="normal", page=1, size=100, sort_field="CREATED_DATE
     }
     data = _mteam_call("/api/torrent/search", payload, timeout=20, tries=2, budget=45)
     rows = (data or {}).get("data") or []
+    if isinstance(rows, list) and rows:
+        try:
+            import mteam_catalog
+            mteam_catalog.ingest_raw_rows_async(STATE_DIR, rows, mode=mode, sub_info_fn=sub_info)
+        except Exception:  # noqa: BLE001
+            pass
     return rows if isinstance(rows, list) else []
 
 
@@ -1964,6 +1979,14 @@ def mteam_latest_search(mode="normal", page=1, size=100):
     rows = (data or {}).get("data") or []
     if not isinstance(rows, list):
         return []
+    if rows:
+        try:
+            import mteam_catalog
+            mteam_catalog.ingest_raw_rows_async(
+                STATE_DIR, rows, mode="adult" if adult else "normal", sub_info_fn=sub_info
+            )
+        except Exception:  # noqa: BLE001
+            pass
     out = []
     for r in rows:
         if not isinstance(r, dict):
@@ -6959,6 +6982,82 @@ def search_stream(q, only=None, cancel=None, tmdb_id=None, kind=None):
         seen["total"] += len(fresh)
         collected.extend(fresh)
         return fresh
+
+    # 5ms 本地 SQLite 首屏秒出：若勾选了馒头源，先从 mteam_catalog.db 瞬时吐出已命中的结果，
+    # 随后远程馒头返回时由 seen["keys"] 自动按 mt:<tid> 去重，零重复、首屏零等待。
+    _lane_ids = {str(i.get("id") or "") for i in idxs}
+    if "mteam" in _lane_ids or "mteam_adult" in _lane_ids:
+        try:
+            import mteam_catalog
+            _t_loc = time.time()
+            _loc_hits = mteam_catalog.search_local_rows(
+                STATE_DIR,
+                q_search,
+                include_adult=("mteam_adult" in _lane_ids),
+                imdb=exact_imdb,
+                limit=40,
+                cat_path_fn=lambda a, nm, ck, hint: (
+                    (f"adult/{organizer.classify_adult_leaf(nm, hint)}" if organizer.classify_adult_leaf(nm, hint) else "adult")
+                    if a else organizer.leaf_of(ck, None)
+                ),
+            )
+            if _loc_hits:
+                _loc_std = []
+                for it in _loc_hits:
+                    ep = episode_info(it["title"])
+                    hit = _ep_hit(ep["ep_start"], ep["ep_end"], want_rng)
+                    _loc_std.append({
+                        "source": it["source"],
+                        "kind": "adult" if it["adult"] else ("movie" if it["cat_key"] == "movies" else "tv"),
+                        "group": it["cat_key"],
+                        "category": it["cat_label"],
+                        "adult_tag": it["adult_tag"],
+                        "labels": it["labels"],
+                        "small_descr": it["small_descr"],
+                        "cat_path": it["cat_path"],
+                        "cat_name": it["cat_label"],
+                        "cat_key": it["cat_key"],
+                        "adult": it["adult"],
+                        "title": it["title"],
+                        "size": it["size"],
+                        "size_bytes": it["size_bytes"],
+                        "seeders": it["seeders"],
+                        "leechers": it["leechers"],
+                        "url": it["url"],
+                        "page": it["page"],
+                        "uploader": "",
+                        "info_hash": "",
+                        "key": "mt:" + it["tid"],
+                        "discount": it["discount"],
+                        "free": it["free"],
+                        "show": ep["show"],
+                        "season": ep["season"],
+                        "ep_start": ep["ep_start"],
+                        "ep_end": ep["ep_end"],
+                        "is_pack": ep["is_pack"],
+                        "hit_ep": hit is not None,
+                        "hit_lo": hit[0] if hit else None,
+                        "hit_hi": hit[1] if hit else None,
+                        "hit_n": (hit[1] - hit[0] + 1) if hit else 0,
+                        "sub_zh": "chs" if it["sub_zh"] else "",
+                        "sub_label": it["sub_label"],
+                        "sub_hard": False,
+                        "sub_official": bool(it["sub_zh"]),
+                        "standard": it["res"],
+                        "imdb": it.get("imdb") or "",
+                    })
+                _fresh_loc = harvest(_loc_std, "zh", q_search)
+                if _fresh_loc:
+                    yield {
+                        "type": "src",
+                        "source": "馒头（本地秒出）",
+                        "status": "ok",
+                        "elapsed": int((time.time() - _t_loc) * 1000),
+                        "count": len(_fresh_loc),
+                        "rows": _fresh_loc,
+                    }
+        except Exception:  # noqa: BLE001
+            pass
 
     def run(term, idx, deep=False):
         """返回 (rows, 失败状态或 None)。

@@ -21,6 +21,7 @@ import re
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from mteam_api import (
@@ -121,6 +122,7 @@ LEGACY_CAT_ALIASES = {
 _ADULT_PARENT_FALLBACK = {"115", "120", "445", "446"}
 
 _DB_LOCK = threading.RLock()
+_INGEST_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cat-ingest")
 _RE_4K = re.compile(r"(?:2160p|4k|uhd)", re.I)
 _RE_1080P = re.compile(r"1080[pi]", re.I)
 _RE_720P = re.compile(r"720p", re.I)
@@ -1186,5 +1188,119 @@ def refresh_item(
                 "deleted": False,
                 "item": _format_item(row, now, cat_path_fn=cat_path_fn),
             }
+        finally:
+            conn.close()
+
+
+def ingest_raw_rows(
+    state_dir: str,
+    rows: list,
+    *,
+    mode: str = "normal",
+    sub_info_fn=None,
+    now_fn=None,
+) -> int:
+    """单向顺路喂库：将刷流 / 订阅 / 全站搜索已拉回的 M-Team 原始行原位 UPSERT 进本地 SQLite。
+
+    不改动 cat_progress（避免干扰分类库翻页进度），零额外网络请求。
+    """
+    if not rows or not isinstance(rows, list) or not state_dir:
+        return 0
+    now = float(now_fn()) if callable(now_fn) else time.time()
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            _ensure_tree_seeded(conn)
+            cat_name_map = {
+                r["id"]: r["name"]
+                for r in conn.execute("SELECT id, name FROM cat_tree WHERE is_leaf = 1").fetchall()
+            }
+            parsed = []
+            for raw in rows:
+                item = _parse_torrent_row(
+                    raw, mode, now, sub_info_fn=sub_info_fn, cat_name_map=cat_name_map
+                )
+                if item:
+                    parsed.append(item)
+            if not parsed:
+                return 0
+            with conn:
+                return _upsert_rows(conn, parsed)
+        finally:
+            conn.close()
+
+
+def ingest_raw_rows_async(
+    state_dir: str,
+    rows: list,
+    *,
+    mode: str = "normal",
+    sub_info_fn=None,
+) -> None:
+    """后台非阻塞顺路喂库：绝不拖慢刷流 / 订阅 / 全站搜索主链路，失败静默忽略。"""
+    if not rows or not isinstance(rows, list) or not state_dir:
+        return
+    snapshot = list(rows)
+
+    def _run():
+        try:
+            ingest_raw_rows(state_dir, snapshot, mode=mode, sub_info_fn=sub_info_fn)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        _INGEST_POOL.submit(_run)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def search_local_rows(
+    state_dir: str,
+    keyword: str,
+    *,
+    include_adult: bool = False,
+    imdb: str = "",
+    limit: int = 40,
+    cat_path_fn=None,
+    now_fn=None,
+) -> list[dict]:
+    """全站搜索 5ms 本地首屏秒出：从本地 SQLite 命中已知馒头种子（含实时促销过期判定与 L1/L2 隔离）。"""
+    kw = str(keyword or "").strip()
+    imdb_clean = str(imdb or "").strip().lower()
+    if (not kw or len(kw) < 2) and not imdb_clean:
+        return []
+    dbp = db_path_for(state_dir)
+    if not os.path.isfile(dbp):
+        return []
+
+    now = float(now_fn()) if callable(now_fn) else time.time()
+    clauses = ["deleted = 0"]
+    params: list = []
+    if not include_adult:
+        clauses.append("mode = 'normal'")
+
+    match_parts = []
+    if imdb_clean:
+        match_parts.append("imdb = ?")
+        params.append(imdb_clean)
+    if kw and len(kw) >= 2:
+        like = f"%{kw}%"
+        match_parts.append("(name LIKE ? OR small_descr LIKE ?)")
+        params.extend([like, like])
+    if not match_parts:
+        return []
+    clauses.append("(" + " OR ".join(match_parts) + ")")
+
+    lim = max(1, min(100, int(limit or 40)))
+    where_sql = " AND ".join(clauses)
+
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM torrents WHERE {where_sql} ORDER BY seeders DESC, created_ts DESC LIMIT ?",
+                params + [lim],
+            ).fetchall()
+            return [_format_item(r, now, cat_path_fn=cat_path_fn) for r in rows]
         finally:
             conn.close()

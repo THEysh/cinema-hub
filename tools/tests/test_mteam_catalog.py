@@ -335,6 +335,44 @@ class MteamCatalogTests(unittest.TestCase):
         q_after = mteam_catalog.query_items(self.state_dir, "fav_normal")
         self.assertEqual(q_after["total"], 0)
 
+    def test_passive_ingest_and_local_instant_search(self):
+        """刷流/订阅/搜片顺路喂库不污染翻页进度，本地秒搜支持关键词/IMDb 命中与 L1 成人隔离。"""
+        n_norm = mteam_catalog.ingest_raw_rows(
+            self.state_dir,
+            [
+                {
+                    **_raw_torrent("701", "Dune.Part.Two.2024.2160p.WEB-DL", category="419", seeders=88, discount="FREE"),
+                    "smallDescr": "沙丘2 | 2024 | 科幻",
+                    "imdb": "https://www.imdb.com/title/tt15239678/",
+                }
+            ],
+            mode="normal",
+        )
+        n_adult = mteam_catalog.ingest_raw_rows(
+            self.state_dir,
+            [_raw_torrent("702", "ABW-366.1080p", category="410", seeders=30, small_descr="沙丘测试成人")],
+            mode="adult",
+        )
+        self.assertEqual(n_norm, 1)
+        self.assertEqual(n_adult, 1)
+
+        # 不应污染 cat_progress（loaded_pages 仍为 0）
+        q_movies = mteam_catalog.query_items(self.state_dir, "100")
+        self.assertEqual(q_movies["total"], 1)
+        self.assertEqual(q_movies["progress"]["loaded_pages"], 0)
+
+        # L1 模式下本地秒搜「沙丘」只命中普通区 701，绝不泄露成人 702
+        hits_l1 = mteam_catalog.search_local_rows(self.state_dir, "沙丘", include_adult=False)
+        self.assertEqual([h["tid"] for h in hits_l1], ["701"])
+
+        # L2 模式下可同时命中
+        hits_l2 = mteam_catalog.search_local_rows(self.state_dir, "沙丘", include_adult=True)
+        self.assertEqual({h["tid"] for h in hits_l2}, {"701", "702"})
+
+        # 支持按 IMDb 精确秒搜
+        hits_imdb = mteam_catalog.search_local_rows(self.state_dir, "", imdb="tt15239678", include_adult=False)
+        self.assertEqual([h["tid"] for h in hits_imdb], ["701"])
+
 
 if __name__ == "__main__":
     unittest.main()
