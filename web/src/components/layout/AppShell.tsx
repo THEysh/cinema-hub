@@ -20,7 +20,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiUrl, resolvePortalUrls } from '@/lib/api'
+import { api, resolvePortalUrls } from '@/lib/api'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
@@ -297,18 +297,22 @@ export function AppShell() {
 
         {/* Bottom quick links */}
         <div className="border-t border-white/[0.06] p-3 space-y-1">
-          <a
-            href={apiUrl('/stream/')}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center justify-between rounded-lg px-3 py-2 text-xs text-slate-300 transition-colors hover:bg-white/[0.06] hover:text-white"
+          <NavLink
+            to="/stream"
+            className={({ isActive }) =>
+              cn(
+                'flex items-center justify-between rounded-lg px-3 py-2 text-xs transition-colors',
+                isActive
+                  ? 'bg-blue-600/20 text-blue-300 font-medium border border-blue-500/30'
+                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
+              )
+            }
           >
             <span className="flex items-center gap-2">
               <PlayCircle className="h-3.5 w-3.5 text-sky-400" />
               边下边播
             </span>
-            <ExternalLink className="h-3 w-3 opacity-60" />
-          </a>
+          </NavLink>
           {portalUrls.jellyfin && (
             <a
               href={portalUrls.jellyfin}
@@ -391,14 +395,19 @@ export function AppShell() {
                 <span className="hidden sm:inline">落锁</span>
               </button>
             )}
-            <a
-              href={apiUrl('/stream/')}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex md:hidden items-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2 py-1.5 text-[11px] text-sky-300"
+            <NavLink
+              to="/stream"
+              className={({ isActive }) =>
+                cn(
+                  'inline-flex md:hidden items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px]',
+                  isActive
+                    ? 'border-blue-500/40 bg-blue-500/20 text-blue-200'
+                    : 'border-white/[0.09] bg-white/[0.04] text-sky-300',
+                )
+              }
             >
               边下边播
-            </a>
+            </NavLink>
             {portalUrls.jellyfin && (
               <a
                 href={portalUrls.jellyfin}

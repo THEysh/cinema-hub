@@ -111,12 +111,16 @@ def play_page(h, idx, ua=""):
            human(x["size"]), (x.get("progress") or 0) * 100, h, x["index"])
         for x in sorted(media, key=lambda y: y["name"])[:80])
 
-    # 会话状态：让「现在读的是哪条路径、切过几次」直接看得见，不用翻日志
+    # 会话状态：隐藏丑陋的 .seed_vault/<40位哈希> 路径，给出人类可读状态
     sess = SESSIONS.get((h, idx))
     if sess and sess.fd >= 0:
-        live = ("<div class=card><div class=meta>当前读取：<code>%s</code>"
-                "（位置跟随已生效，切换 %d 次；下载完成后会自动切到新目录，播放不断）"
-                "</div></div>" % (_esc(sess.path), sess.moved))
+        if "/.seed_vault/" in str(sess.path or "").replace("\\", "/"):
+            live = ("<div class=card><div class=meta>读取通道：<b>入库保种库直读</b>"
+                    "（位置跟随已生效，切换 %d 次；无缝衔接不断流）</div></div>" % sess.moved)
+        else:
+            live = ("<div class=card><div class=meta>当前读取：<code>%s</code>"
+                    "（位置跟随已生效，切换 %d 次；下载完成后会自动切到新目录，播放不断）"
+                    "</div></div>" % (_esc(sess.path), sess.moved))
     else:
         live = ""
 
@@ -150,11 +154,11 @@ def play_page(h, idx, ua=""):
             "<link rel=icon type=image/svg+xml href='%s'>"
             "<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><style>%s</style>"
             "<header class=topbar>"
-            "<a class=brand href='/stream/'><div class=brand-ic>▶</div>"
-            "<div><span class=brand-t>边下边播</span><span class=brand-s>Cinema Player</span></div></a>"
+            "<a class=brand href='/#/stream'><div class=brand-ic>▶</div>"
+            "<div><span class=brand-t>边下边播</span><span class=brand-s>Cinema Stream Player</span></div></a>"
             "<div class=top-act>"
-            "<a class=btn href='/stream/'>← 播放列表</a>"
-            "<a class=btn href='/'>cinema-hub</a>"
+            "<a class=btn href='/#/stream'>← 返回边下边播</a>"
+            "<a class=btn href='/'>影视助手</a>"
             "</div></header>"
             "<main class=wrap>"
             "<h1>%s <span class='bdg wait' id=badge title='正在探测编码'>检测中…</span></h1>"

@@ -10223,6 +10223,11 @@ class Handler(BaseHTTPRequestHandler):
             if catalog_routes.handle_get(self, path, qs, sys.modules[__name__]):
                 return
 
+        if path.startswith("/api/stream/"):
+            from routes import stream_routes
+            if stream_routes.handle_get(self, path, qs, sys.modules[__name__]):
+                return
+
         if path.startswith("/api/notify/"):
             from routes import notify_routes
             if notify_routes.handle_get(self, path, qs, sys.modules[__name__]):

@@ -13,6 +13,7 @@ const SubscriptionsPage = lazy(() =>
   import('@/pages/SubscriptionsPage').then((m) => ({ default: m.SubscriptionsPage })),
 )
 const LibraryPage = lazy(() => import('@/pages/LibraryPage').then((m) => ({ default: m.LibraryPage })))
+const StreamPage = lazy(() => import('@/pages/StreamPage').then((m) => ({ default: m.StreamPage })))
 const AdminPage = lazy(() => import('@/pages/AdminPage').then((m) => ({ default: m.AdminPage })))
 
 function RouteFallback() {
@@ -46,6 +47,7 @@ export function App() {
                 <Route path="/search" element={<SearchPage />} />
                 <Route path="/subscriptions" element={<SubscriptionsPage />} />
                 <Route path="/library" element={<LibraryPage />} />
+                <Route path="/stream" element={<StreamPage />} />
                 <Route path="/admin" element={<AdminPage />} />
                 <Route path="*" element={<Navigate to="/discover" replace />} />
               </Route>

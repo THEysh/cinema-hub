@@ -11,6 +11,7 @@ import { notifyApi } from './api/notify'
 import { qbImportApi } from './api/qbImport'
 import { tierApi } from './api/tier'
 import { catalogApi } from './api/catalog'
+import { streamApi } from './api/stream'
 
 export {
   getApiBase,
@@ -69,6 +70,14 @@ export type {
   CatalogRefreshItemResp,
   CatalogQueryParams,
 } from './api/catalog'
+export type {
+  StreamItem,
+  StreamResumeItem,
+  StreamOverviewResp,
+  StreamFileItem,
+  StreamFilesResp,
+  StreamPlayableResp,
+} from './api/stream'
 
 export type {
   QbImportItem,
@@ -841,6 +850,7 @@ export const api = {
   ...notifyApi,
   ...tierApi,
   ...catalogApi,
+  ...streamApi,
   sources: () => apiFetch<SourcesResp>('/api/sources'),
   categories: () => apiFetch<CategoriesResp>('/api/categories'),
   library: () => apiFetch<LibraryResp>('/api/library'),

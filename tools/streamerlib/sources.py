@@ -448,9 +448,15 @@ class Session:
                         "USB 盘掉线 / 9p 挂载失联都会这样。先重启一次 finder 与 "
                         "streamer 容器再看；一直这样要检查盘线和供电。"
                         % (getattr(exc, "strerror", "") or ("errno %d" % _err), status_hint))
-        return ("文件还没落到磁盘上（已下载 %.0f%%），或者正在从临时目录搬过来。"
-                "稍等几秒再点一次。候选路径：%s"
-                % (prog * 100, " | ".join(self._candidates(t, f)[:3])))
+        # 文件还没落盘：若已被勾选下载，主动替用户把该集提权 + 开顺序下载
+        if prio > 0:
+            try:
+                QB.file_prio(self.h, self.idx, 7)
+                QB.ensure_seq(t)
+            except Exception:                               # noqa: BLE001
+                pass
+        return ("该集首片尚未落盘（当前进度 %.0f%%），已自动提权顺序下载，请稍候几秒后重试。"
+                % (prog * 100))
 
     def follow(self, t):
         """qB 报了新的 content_path（下载完成 → 从 temp_dl 搬到 downloads），

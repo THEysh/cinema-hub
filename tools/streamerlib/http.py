@@ -41,6 +41,7 @@ from streamerlib.hls import (
     seg_verdict, sid_create, sid_drop, sid_list, sid_touch, sid_urls, src_url,
 )
 from streamerlib.page import index_page, play_page
+from streamerlib.tier import adult_allowed_for_handler, is_adult_torrent
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -179,6 +180,28 @@ class H(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
+    def _adult_blocked_hash(self, h):
+        """L1 纯净模式下拦截成人种子（三重判定：台账 + 路径/分类 + 番号特征）。"""
+        if adult_allowed_for_handler(self):
+            return False
+        hl = str(h or "").strip().lower()
+        if not hl:
+            return False
+        if is_adult_torrent(hl):
+            return True
+        try:
+            t = QB.torrent(hl)
+            if isinstance(t, dict):
+                return is_adult_torrent(
+                    hl,
+                    name=t.get("name") or "",
+                    save_path=t.get("save_path") or "",
+                    category=t.get("category") or "",
+                )
+        except Exception:                                   # noqa: BLE001
+            pass
+        return False
+
     # ---- 入口
     def do_OPTIONS(self):
         self._send(204, b"", extra={"Access-Control-Allow-Headers": "Range",
@@ -213,7 +236,10 @@ class H(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         try:
             if p == "/api/sessions":
-                return self.sid_create_api(self._body_json())
+                d = self._body_json()
+                if self._adult_blocked_hash(d.get("hash")):
+                    return self._json({"ok": False, "error": "当前处于纯净模式，无法访问成人资源"}, 403)
+                return self.sid_create_api(d)
             if p == "/api/resume":
                 # 播放器每 10 秒报一次位置（P4）。没登录也能用：这条路径在容器内部，
                 # 对外由 finder 的登录态守着。
@@ -310,7 +336,15 @@ class H(BaseHTTPRequestHandler):
                                    "dur": rec.get("dur") or 0,
                                    "ts": rec.get("ts") or 0})
             if p == "/api/resumes":
-                return self._json(resume_all())
+                all_r = resume_all()
+                if not adult_allowed_for_handler(self) and isinstance(all_r, dict):
+                    filtered = {}
+                    for k, v in all_r.items():
+                        h_part = str(k).split(":", 1)[0]
+                        if not self._adult_blocked_hash(h_part):
+                            filtered[k] = v
+                    return self._json(filtered)
+                return self._json(all_r)
             if p == "/api/next":
                 # 连播（P4）：同一个包里按文件名排序的下一个媒体文件。
                 h = (q.get("hash") or [""])[0].lower()
@@ -329,6 +363,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(self.list_torrents())
             if p == "/api/files":
                 h = (q.get("hash") or [""])[0]
+                if self._adult_blocked_hash(h):
+                    return self._json({"ok": False, "error": "当前处于纯净模式，无法访问成人资源"}, 403)
                 return self._json(self.file_list(h))
             if p == "/api/sessions":
                 return self._json(self.session_list())
@@ -356,14 +392,20 @@ class H(BaseHTTPRequestHandler):
                 return self._json(self.head_info(h, idx))
             m = re.match(r"^/b/([0-9a-fA-F]{40})/(\d+)$", p)
             if m:
+                if self._adult_blocked_hash(m.group(1)):
+                    return self._send(403, "当前处于纯净模式，无法访问成人资源")
                 return self.remux(m.group(1).lower(), int(m.group(2)), q)
             m = re.match(r"^/hls/([0-9a-fA-F]{40})/(\d+)/(index\.m3u8|seg\d+\.ts)$", p)
             if not m:
                 m = re.match(r"^/hls/([0-9a-fA-F]{40})/(\d+)/(init\.mp4|seg\d+\.m4s)$", p)
             if m:
+                if self._adult_blocked_hash(m.group(1)):
+                    return self._send(403, "当前处于纯净模式，无法访问成人资源")
                 return self.hls(m.group(1).lower(), int(m.group(2)), m.group(3), q)
             m = re.match(r"^/sub/([0-9a-fA-F]{40})/(\d+)/([a-z]\d+)$", p)
             if m:
+                if self._adult_blocked_hash(m.group(1)):
+                    return self._send(403, "当前处于纯净模式，无法访问成人资源")
                 try:
                     off = float((q.get("off") or ["0"])[0])
                 except ValueError:
@@ -378,6 +420,8 @@ class H(BaseHTTPRequestHandler):
                                      off, seg, prio, png)
             m = re.match(r"^/s/([0-9a-fA-F]{40})/(\d+)$", p)
             if m:
+                if self._adult_blocked_hash(m.group(1)):
+                    return self._send(403, "当前处于纯净模式，无法访问成人资源")
                 return self.stream(m.group(1).lower(), int(m.group(2)), head)
             # ---- 会话路由（P2）：所有播放请求都能带 sid ----------------
             m = re.match(r"^/sv/([0-9a-f]{16})$", p)
@@ -426,6 +470,8 @@ class H(BaseHTTPRequestHandler):
             if p.startswith("/play/"):
                 m = re.match(r"^/play/([0-9a-fA-F]{40})/(\d+)$", p)
                 if m:
+                    if self._adult_blocked_hash(m.group(1)):
+                        return self._send(403, "当前处于纯净模式，无法访问成人资源")
                     try:
                         page = play_page(m.group(1).lower(), int(m.group(2)),
                                          self.headers.get("User-Agent") or "")
@@ -435,6 +481,8 @@ class H(BaseHTTPRequestHandler):
                 m = re.match(r"^/play/([0-9a-fA-F]{40})/?$", p)
                 if m:
                     h = m.group(1).lower()
+                    if self._adult_blocked_hash(h):
+                        return self._send(403, "当前处于纯净模式，无法访问成人资源")
                     media = media_files(h)
                     target = None
                     if media:
@@ -443,11 +491,10 @@ class H(BaseHTTPRequestHandler):
                         if len(media) <= 2 or max_sz <= 0:
                             target = biggest
                         else:
-                            # 剧集包优先挑第一集（体积 >= 最大文件 15%，避开 sample 预告片）
-                            target = next(
-                                (f for f in media if int(f.get("size") or 0) >= max_sz * 0.15),
-                                biggest,
-                            )
+                            # 剧集包优先挑「已有下载进度且体积 >= 最大文件 15%」的第一集，避开 0% 未落盘文件与 sample
+                            main_eps = [f for f in media if int(f.get("size") or 0) >= max_sz * 0.15] or media
+                            started_eps = [f for f in main_eps if float(f.get("progress") or 0) > 0.01]
+                            target = started_eps[0] if started_eps else main_eps[0]
                     if target is not None and target.get("index") is not None:
                         loc = "/play/%s/%d" % (h, int(target["index"]))
                     else:
@@ -455,7 +502,7 @@ class H(BaseHTTPRequestHandler):
                         if files and files[0].get("index") is not None:
                             loc = "/play/%s/%d" % (h, int(files[0]["index"]))
                         else:
-                            loc = "/stream/"
+                            loc = "/#/stream"
                     return self._send(302, b"", "text/plain; charset=utf-8", {"Location": loc})
             if p == "/favicon.ico":
                 return self._send(200, _FAV_SVG.encode("utf-8"), "image/svg+xml",
@@ -477,14 +524,22 @@ class H(BaseHTTPRequestHandler):
 
     # ---- 数据
     def list_torrents(self):
+        allow_adult = adult_allowed_for_handler(self)
         out = []
         for flt in ("downloading", "completed"):
             for t in (QB.japi("/api/v2/torrents/info?filter=" + flt) or []):
+                h = str(t.get("hash") or "").lower()
+                nm = t.get("name") or ""
+                sp = t.get("save_path") or ""
+                cat = t.get("category") or ""
+                adult = is_adult_torrent(h, name=nm, save_path=sp, category=cat)
+                if adult and not allow_adult:
+                    continue
                 out.append({
-                    "hash": t["hash"], "name": t.get("name"), "progress": t.get("progress"),
+                    "hash": t["hash"], "name": nm, "progress": t.get("progress"),
                     "state": t.get("state"), "size": t.get("size"),
                     "dlspeed": t.get("dlspeed"), "eta": t.get("eta"),
-                    "save_path": t.get("save_path"), "category": t.get("category"),
+                    "save_path": sp, "category": cat, "is_adult": adult,
                 })
         out.sort(key=lambda x: (x["progress"] >= 1, x["name"] or ""))
         return out
