@@ -5,7 +5,9 @@ export interface CatalogCategory {
   label: string
   mode: 'normal' | 'adult' | string
   adult: boolean
+  only_fav?: boolean
   categories: string[]
+  children?: CatalogCategory[]
   cached_count: number
   loaded_pages: number
   total_pages: number
@@ -17,6 +19,7 @@ export interface CatalogCategoriesResp {
   ok: boolean
   configured: boolean
   adult_allowed: boolean
+  tree_synced?: boolean
   categories: CatalogCategory[]
   error?: string
 }
@@ -51,6 +54,7 @@ export interface CatalogItem {
   stale: boolean
   stale_sec: number
   in_qb: boolean
+  is_fav?: boolean
   url: string
   page: string
   source: string
@@ -71,6 +75,8 @@ export interface CatalogItemsResp {
   ok: boolean
   configured?: boolean
   cat_id: string
+  parent_id?: string | null
+  only_fav?: boolean
   label: string
   mode: string
   adult: boolean
@@ -99,6 +105,15 @@ export interface CatalogSyncResp {
   error?: string
 }
 
+export interface CatalogFavoriteResp {
+  ok: boolean
+  tid?: string
+  is_fav?: boolean
+  msg?: string
+  throttled?: boolean
+  error?: string
+}
+
 export interface CatalogRefreshItemResp {
   ok: boolean
   deleted?: boolean
@@ -123,8 +138,10 @@ export interface CatalogQueryParams {
 }
 
 export const catalogApi = {
-  catalogCategories: () =>
-    apiFetch<CatalogCategoriesResp>('/api/mteam/catalog/categories'),
+  catalogCategories: (refreshTree = false) =>
+    apiFetch<CatalogCategoriesResp>(
+      `/api/mteam/catalog/categories${refreshTree ? '?refresh_tree=1' : ''}`,
+    ),
 
   catalogItems: (p: CatalogQueryParams) => {
     const sp = new URLSearchParams({ cat: p.cat })
@@ -142,6 +159,9 @@ export const catalogApi = {
 
   catalogSync: (cat: string, action: 'latest' | 'next' = 'latest') =>
     apiPost<CatalogSyncResp>('/api/mteam/catalog/sync', { cat, action }),
+
+  catalogFavorite: (tid: string, make: boolean) =>
+    apiPost<CatalogFavoriteResp>('/api/mteam/catalog/favorite', { tid, make }),
 
   catalogRefreshItem: (tid: string) =>
     apiPost<CatalogRefreshItemResp>('/api/mteam/catalog/refresh-item', { tid }),

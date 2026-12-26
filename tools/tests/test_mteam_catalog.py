@@ -225,14 +225,102 @@ class MteamCatalogTests(unittest.TestCase):
         self.assertEqual(q_tv_after["total"], 0)
 
     def test_l1_tier_hides_and_blocks_adult_catalog(self):
-        """L1 纯净模式：隐藏成人分类并拒绝查询成人数据。"""
+        """L1 纯净模式：隐藏成人分类与成人收藏，并拒绝查询成人数据。"""
         cats_l1 = mteam_catalog.list_categories(self.state_dir, include_adult=False)
         cats_l2 = mteam_catalog.list_categories(self.state_dir, include_adult=True)
         self.assertFalse(any(c["adult"] for c in cats_l1))
         self.assertTrue(any(c["adult"] for c in cats_l2))
+        self.assertTrue(any(c["id"] == "fav_normal" for c in cats_l1))
+        self.assertFalse(any(c["id"] == "fav_adult" for c in cats_l1))
+        self.assertTrue(any(c["id"] == "fav_adult" for c in cats_l2))
 
         with self.assertRaises(PermissionError):
             mteam_catalog.query_items(self.state_dir, "av_censored", include_adult=False)
+        with self.assertRaises(PermissionError):
+            mteam_catalog.query_items(self.state_dir, "fav_adult", include_adult=False)
+        with self.assertRaises(PermissionError):
+            mteam_catalog.query_items(self.state_dir, "410", include_adult=False)
+
+    def test_dynamic_category_tree_sync_and_subcategories(self):
+        """动态同步 /api/torrent/categoryList 两级树，并支持按二级子分类精准查询。"""
+        fake_tree = {
+            "adult": ["410", "431"],
+            "list": [
+                {"id": "100", "parent": None, "nameChs": "电影", "order": "1"},
+                {"id": "419", "parent": "100", "nameChs": "电影/HD", "order": "1"},
+                {"id": "421", "parent": "100", "nameChs": "电影/BluRay", "order": "2"},
+                {"id": "450", "parent": None, "nameChs": "其他", "order": "8"},
+                {"id": "427", "parent": "450", "nameChs": "电子书", "order": "1"},
+                {"id": "115", "parent": None, "nameChs": "AV(有码)", "order": "20"},
+                {"id": "410", "parent": "115", "nameChs": "AV(有码)/HD Censored", "order": "31"},
+                {"id": "431", "parent": "115", "nameChs": "AV(有码)/Blu-Ray Censored", "order": "37"},
+            ],
+        }
+        res = mteam_catalog.sync_category_tree(
+            self.state_dir,
+            mteam_call_fn=lambda path, payload, **kw: fake_tree,
+            force=True,
+            now_fn=lambda: 1_800_000_000.0,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["count"], 8)
+
+        cats = mteam_catalog.list_categories(self.state_dir, include_adult=True)
+        movie_cat = next(c for c in cats if c["id"] == "100")
+        self.assertEqual([ch["id"] for ch in movie_cat["children"]], ["419", "421"])
+        # 子分类自动精简展示名（去掉重复前缀）
+        self.assertEqual([ch["label"] for ch in movie_cat["children"]], ["HD", "BluRay"])
+
+        # 写入一条 HD(419) 和一条 BluRay(421)，按子分类 421 查询只命中 BluRay
+        mteam_catalog.sync_page(
+            self.state_dir,
+            "100",
+            action="latest",
+            mteam_call_fn=lambda *a, **kw: {
+                "total": 2,
+                "totalPages": 1,
+                "data": [
+                    _raw_torrent("501", "Movie.HD.1080p", category="419"),
+                    _raw_torrent("502", "Movie.BluRay.2160p", category="421"),
+                ],
+            },
+        )
+        q_parent = mteam_catalog.query_items(self.state_dir, "100")
+        q_sub = mteam_catalog.query_items(self.state_dir, "421")
+        self.assertEqual(q_parent["total"], 2)
+        self.assertEqual([it["tid"] for it in q_sub["items"]], ["502"])
+
+    def test_favorites_sync_and_toggle(self):
+        """我的收藏：支持 onlyFav=1 同步、星标收藏/取消收藏并同步本地缓存。"""
+        seen_payloads = []
+
+        def fake_call(path, payload=None, form=None, **kw):
+            seen_payloads.append((path, payload, form))
+            if path == "/api/torrent/search":
+                return {
+                    "total": 1,
+                    "totalPages": 1,
+                    "data": [_raw_torrent("601", "My.Fav.Movie.2160p", category="421")],
+                }
+            return {}
+
+        r = mteam_catalog.sync_page(self.state_dir, "fav_normal", action="latest", mteam_call_fn=fake_call)
+        self.assertTrue(r["ok"])
+        self.assertEqual(seen_payloads[0][1].get("onlyFav"), 1)
+
+        q = mteam_catalog.query_items(self.state_dir, "fav_normal")
+        self.assertEqual(q["total"], 1)
+        self.assertTrue(q["items"][0]["is_fav"])
+
+        # 取消收藏
+        tog = mteam_catalog.toggle_favorite(self.state_dir, "601", False, mteam_call_fn=fake_call)
+        self.assertTrue(tog["ok"])
+        self.assertFalse(tog["is_fav"])
+        self.assertEqual(seen_payloads[-1][0], "/api/torrent/collection")
+        self.assertEqual(seen_payloads[-1][2], {"id": "601", "make": "false"})
+
+        q_after = mteam_catalog.query_items(self.state_dir, "fav_normal")
+        self.assertEqual(q_after["total"], 0)
 
 
 if __name__ == "__main__":

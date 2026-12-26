@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""馒头分类库（M-Team Category Catalog）本地 SQLite 持久化引擎。
+"""馒头分类库（M-Team Category Catalog）本地 SQLite 持久化引擎（v2.9.1 动态两级分类树 + 收藏）。
 
-设计要点（覆盖站内缓存 8 类边界情况）：
-1. 全局主键 tid（PRIMARY KEY）：跨页漂移、分类变更、标题/标签修改时原位 UPSERT，零重复。
-2. 增量刷新扫描整页 200 条：绝不因顶部置顶种（toppingLevel > 0）已存在而提前截断。
-3. 促销实时过期判定：落库 discount_end_ts 与 mall_free_end_ts，渲染/筛选时按当前时间戳实时降级，
-   避免已过期的免费标签误导用户扣下载量。
-4. 兼容 promotionRule 与 mallSingleFree（免费商城）。
-5. 删种自动隐藏：单条刷新发现种子已被删时标记 deleted=1。
-6. 时效提示与单条刷新：记录 fetched_at，超过 24h 标记 stale=True，支持单条现查刷新。
-7. 严格分级隔离：adult 分类在 include_adult=False（L1 纯净模式）下完全隐藏并拒绝访问。
+设计要点：
+1. 动态拉取 M-Team 官方 `/api/torrent/categoryList` 两级分类树并缓存至 SQLite（24h 自动更新，
+   离线时自动降级到内置官方完整兜底表），100% 对齐官网所有大类与子分类。
+2. 支持「⭐ 我的收藏」（`fav_normal` / `fav_adult`），通过 `onlyFav=1` 拉取站内收藏并支持
+   站内收藏/取消收藏（`/api/torrent/collection`）。
+3. 全局主键 tid（PRIMARY KEY）：跨页漂移、分类变更、标题/标签修改时原位 UPSERT，零重复。
+4. 增量刷新扫描整页 200 条：绝不因顶部置顶种（toppingLevel > 0）已存在而提前截断。
+5. 促销实时过期判定：落库 discount_end_ts 与 mall_free_end_ts，渲染/筛选时按当前时间戳实时降级。
+6. 兼容 promotionRule 与 mallSingleFree（免费商城）。
+7. 删种自动隐藏、24h 陈旧提示 + 单条刷新、L1/L2 严格成人隔离。
 """
 
 from __future__ import annotations
@@ -30,32 +31,94 @@ from mteam_api import (
     MTEAM_DISCOUNT,
 )
 
-# 默认单页拉取条数：M-Team API 单次支持 200 条，1 次请求性价比最高
 DEFAULT_PAGE_SIZE = 200
-# 超过 24 小时视为做种人数可能陈旧，前端展示轻提示
 STALE_THRESHOLD_SEC = 86400
+TREE_TTL_SEC = 86400
 
-# 分类定义表（顺序即前端展示顺序）
-# mode="normal" 与 mode="adult" 为独立命名空间（如 410 在两区含义完全不同）
-CATALOG_DEFS = [
-    {"id": "normal_all", "label": "综合全部", "mode": "normal", "adult": False, "categories": []},
-    {"id": "movies", "label": "电影", "mode": "normal", "adult": False, "categories": ["401", "419", "420", "421", "439"]},
-    {"id": "tv", "label": "剧集", "mode": "normal", "adult": False, "categories": ["402", "435", "438"]},
-    {"id": "anime", "label": "动漫", "mode": "normal", "adult": False, "categories": ["405"]},
-    {"id": "variety", "label": "综艺", "mode": "normal", "adult": False, "categories": ["403"]},
-    {"id": "doc", "label": "纪录片", "mode": "normal", "adult": False, "categories": ["404"]},
-    {"id": "music", "label": "音乐", "mode": "normal", "adult": False, "categories": ["406", "434"]},
-    {"id": "books", "label": "电子书", "mode": "normal", "adult": False, "categories": ["410"]},
-    {"id": "adult_all", "label": "成人全部", "mode": "adult", "adult": True, "categories": []},
-    {"id": "av_censored", "label": "有码", "mode": "adult", "adult": True, "categories": ["410", "424", "431", "437"]},
-    {"id": "av_uncensored", "label": "无码", "mode": "adult", "adult": True, "categories": ["429", "430", "432", "426"]},
-    {"id": "av_0day", "label": "0Day", "mode": "adult", "adult": True, "categories": ["436"]},
-    {"id": "av_anime", "label": "H-动漫", "mode": "adult", "adult": True, "categories": ["412"]},
-    {"id": "av_game", "label": "H-游戏/漫画", "mode": "adult", "adult": True, "categories": ["411", "413"]},
-    {"id": "av_photo", "label": "写真", "mode": "adult", "adult": True, "categories": ["425", "433"]},
+# 内置官方完整两级分类兜底表（取自 M-Team `/api/torrent/categoryList` 实测数据）
+# 结构：(id, parent_id, mode, name, sort_order)
+DEFAULT_CATEGORY_NODES = [
+    # ---- 综合区一级大类 ----
+    ("100", None, "normal", "电影", 1),
+    ("105", None, "normal", "剧集/综艺", 2),
+    ("444", None, "normal", "纪录", 3),
+    ("110", None, "normal", "音乐", 4),
+    ("449", None, "normal", "动漫", 5),
+    ("447", None, "normal", "游戏", 6),
+    ("450", None, "normal", "其他", 7),
+    # ---- 成人区一级大类 ----
+    ("115", None, "adult", "AV(有码)", 20),
+    ("120", None, "adult", "AV(无码)", 21),
+    ("445", None, "adult", "IV(写真)", 22),
+    ("446", None, "adult", "H-ACG", 23),
+    # ---- 电影子分类 (100) ----
+    ("401", "100", "normal", "电影/SD", 1),
+    ("419", "100", "normal", "电影/HD", 2),
+    ("420", "100", "normal", "电影/DVDiSo", 3),
+    ("421", "100", "normal", "电影/BluRay", 4),
+    ("439", "100", "normal", "电影/Remux", 5),
+    # ---- 剧集/综艺子分类 (105) ----
+    ("403", "105", "normal", "剧集/综艺/SD", 1),
+    ("402", "105", "normal", "剧集/综艺/HD", 2),
+    ("438", "105", "normal", "剧集/综艺/BluRay", 3),
+    ("435", "105", "normal", "剧集/综艺/DVDiSo", 4),
+    # ---- 纪录 (444) ----
+    ("404", "444", "normal", "纪录", 1),
+    # ---- 音乐 (110) ----
+    ("434", "110", "normal", "无损音乐", 1),
+    ("406", "110", "normal", "演唱", 2),
+    # ---- 动漫 (449) ----
+    ("405", "449", "normal", "动画", 1),
+    ("453", "449", "normal", "动画/BluRay", 2),
+    # ---- 游戏 (447) ----
+    ("423", "447", "normal", "PC游戏", 1),
+    ("448", "447", "normal", "TV游戏", 2),
+    # ---- 其他 (450) ----
+    ("407", "450", "normal", "体育", 1),
+    ("427", "450", "normal", "电子书", 2),
+    ("422", "450", "normal", "软件", 3),
+    ("442", "450", "normal", "有声书", 4),
+    ("451", "450", "normal", "教育影片", 5),
+    ("409", "450", "normal", "其他", 6),
+    # ---- AV(有码) (115) ----
+    ("410", "115", "adult", "有码/HD", 31),
+    ("424", "115", "adult", "有码/SD", 33),
+    ("437", "115", "adult", "有码/DVDiSo", 36),
+    ("431", "115", "adult", "有码/Blu-Ray", 37),
+    # ---- AV(无码) (120) ----
+    ("429", "120", "adult", "无码/HD", 32),
+    ("430", "120", "adult", "无码/SD", 34),
+    ("426", "120", "adult", "无码/DVDiSo", 35),
+    ("432", "120", "adult", "无码/Blu-Ray", 38),
+    ("436", "120", "adult", "AV(网站)/0Day", 39),
+    ("440", "120", "adult", "AV(Gay)/HD", 40),
+    # ---- IV(写真) (445) ----
+    ("425", "445", "adult", "写真影集", 41),
+    ("433", "445", "adult", "写真图集", 42),
+    # ---- H-ACG (446) ----
+    ("411", "446", "adult", "H-游戏", 51),
+    ("412", "446", "adult", "H-动漫", 52),
+    ("413", "446", "adult", "H-漫画", 53),
 ]
 
-CATALOG_DEF_MAP = {c["id"]: c for c in CATALOG_DEFS}
+# 兼容 v2.9.0 旧分类别名
+LEGACY_CAT_ALIASES = {
+    "movies": "100",
+    "tv": "105",
+    "variety": "105",
+    "doc": "444",
+    "music": "110",
+    "anime": "449",
+    "books": "427",
+    "av_censored": "115",
+    "av_uncensored": "120",
+    "av_0day": "436",
+    "av_anime": "412",
+    "av_game": "446",
+    "av_photo": "445",
+}
+
+_ADULT_PARENT_FALLBACK = {"115", "120", "445", "446"}
 
 _DB_LOCK = threading.RLock()
 _RE_4K = re.compile(r"(?:2160p|4k|uhd)", re.I)
@@ -104,7 +167,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             labels_json TEXT NOT NULL DEFAULT '[]',
             res TEXT NOT NULL DEFAULT '',
             fetched_at REAL NOT NULL DEFAULT 0,
-            deleted INTEGER NOT NULL DEFAULT 0
+            deleted INTEGER NOT NULL DEFAULT 0,
+            is_fav INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_torrents_mode_cat
             ON torrents(mode, category_id, deleted, created_ts DESC);
@@ -119,12 +183,211 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             total_count INTEGER NOT NULL DEFAULT 0,
             last_sync_at REAL NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS cat_tree (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            mode TEXT NOT NULL,
+            name TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_leaf INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS cat_meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL DEFAULT ''
+        );
         """
+    )
+    # 兼容 v2.9.0 已有库：若缺少 is_fav 列则热迁移补齐
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(torrents)").fetchall()}
+    if "is_fav" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN is_fav INTEGER NOT NULL DEFAULT 0")
+
+
+def _clean_short_label(name: str, parent_name: str = "") -> str:
+    """为子分类生成精简展示名（如 '电影/BluRay' -> 'BluRay'，'AV(有码)/HD Censored' -> 'HD'）。"""
+    s = str(name or "").strip()
+    if not s:
+        return s
+    # 去掉常见重复前缀
+    for sep in ("/", "／"):
+        if sep in s:
+            parts = [p.strip() for p in s.split(sep) if p.strip()]
+            if len(parts) >= 2:
+                # 若前段包含父名或 AV/电影/影剧/动画 等，取末段更清爽
+                head = parts[0]
+                if (parent_name and (head in parent_name or parent_name in head)) or any(
+                    k in head for k in ("电影", "電影", "影剧", "影劇", "剧集", "劇集", "动画", "動畫", "AV(", "有码", "无码")
+                ):
+                    tail = parts[-1]
+                    tail = re.sub(r"\s+(?:Censored|Uncensored)$", "", tail, flags=re.I).strip()
+                    return tail or s
+    return s
+
+
+def _ensure_tree_seeded(conn: sqlite3.Connection) -> None:
+    cnt = int(conn.execute("SELECT COUNT(1) FROM cat_tree").fetchone()[0] or 0)
+    if cnt > 0:
+        return
+    rows = []
+    for cid, pid, mode, name, order in DEFAULT_CATEGORY_NODES:
+        rows.append((cid, pid, mode, name, order, 1 if pid else 0, 0.0))
+    conn.executemany(
+        "INSERT OR REPLACE INTO cat_tree (id, parent_id, mode, name, sort_order, is_leaf, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rows,
     )
 
 
+def _get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT v FROM cat_meta WHERE k = ?", (key,)).fetchone()
+    return str(row["v"]) if row else default
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, val: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO cat_meta (k, v) VALUES (?, ?)", (key, str(val)))
+
+
+def sync_category_tree(
+    state_dir: str,
+    mteam_call_fn=None,
+    *,
+    force: bool = False,
+    now_fn=None,
+) -> dict:
+    """动态同步 M-Team `/api/torrent/categoryList` 两级分类树并缓存至 SQLite（24h 有效期）。"""
+    now = float(now_fn()) if callable(now_fn) else time.time()
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            _ensure_tree_seeded(conn)
+            last_ts = float(_get_meta(conn, "tree_synced_at", "0") or 0)
+            if not force and last_ts > 0 and (now - last_ts) < TREE_TTL_SEC:
+                return {"ok": True, "cached": True, "updated_at": last_ts}
+        finally:
+            conn.close()
+
+    if not callable(mteam_call_fn):
+        return {"ok": False, "cached": True, "error": "未提供 M-Team 请求函数"}
+
+    data = mteam_call_fn("/api/torrent/categoryList", {}, timeout=15, tries=2, budget=25)
+    if not isinstance(data, dict):
+        raise RuntimeError("分类接口返回格式异常")
+    raw_list = data.get("list") or []
+    if not isinstance(raw_list, list) or not raw_list:
+        raise RuntimeError("分类接口返回为空")
+
+    adult_leaf_ids = {str(x).strip() for x in (data.get("adult") or []) if str(x).strip()}
+    # 找出哪些父节点属于成人区（其子节点命中 adult_leaf_ids 或 id 在兜底成人父集内）
+    adult_parents = set(_ADULT_PARENT_FALLBACK)
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        pid = str(item.get("parent") or "").strip() or None
+        if pid and cid in adult_leaf_ids:
+            adult_parents.add(pid)
+
+    rows = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            continue
+        raw_p = item.get("parent")
+        pid = str(raw_p).strip() if raw_p not in (None, "", "null", "0") else None
+        name = str(item.get("nameChs") or item.get("nameCht") or item.get("nameEng") or cid).strip()
+        try:
+            order = int(item.get("order") or 0)
+        except (TypeError, ValueError):
+            order = 0
+        is_adult = (cid in adult_leaf_ids) or (cid in adult_parents) or (pid in adult_parents)
+        mode = "adult" if is_adult else "normal"
+        is_leaf = 1 if pid else 0
+        rows.append((cid, pid, mode, name, order, is_leaf, now))
+
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            with conn:
+                conn.execute("DELETE FROM cat_tree")
+                conn.executemany(
+                    "INSERT OR REPLACE INTO cat_tree (id, parent_id, mode, name, sort_order, is_leaf, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                _set_meta(conn, "tree_synced_at", str(now))
+            return {"ok": True, "cached": False, "count": len(rows), "updated_at": now}
+        finally:
+            conn.close()
+
+
+def _resolve_category_spec(conn: sqlite3.Connection, cat_id: str) -> dict:
+    """把分类 ID（虚拟分类 / 一级父分类 / 二级子分类 / 旧别名）解析为统一查询规格。"""
+    _ensure_tree_seeded(conn)
+    raw = str(cat_id or "normal_all").strip() or "normal_all"
+    cid = LEGACY_CAT_ALIASES.get(raw, raw)
+
+    if cid == "normal_all":
+        return {"id": "normal_all", "label": "综合全部", "mode": "normal", "adult": False, "categories": [], "only_fav": False, "parent_id": None}
+    if cid == "adult_all":
+        return {"id": "adult_all", "label": "成人全部", "mode": "adult", "adult": True, "categories": [], "only_fav": False, "parent_id": None}
+    if cid == "fav_normal":
+        return {"id": "fav_normal", "label": "综合收藏", "mode": "normal", "adult": False, "categories": [], "only_fav": True, "parent_id": None}
+    if cid == "fav_adult":
+        return {"id": "fav_adult", "label": "成人收藏", "mode": "adult", "adult": True, "categories": [], "only_fav": True, "parent_id": None}
+
+    node = conn.execute("SELECT * FROM cat_tree WHERE id = ?", (cid,)).fetchone()
+    if not node:
+        raise ValueError(f"未知分类：{cat_id}")
+
+    mode = node["mode"]
+    adult = mode == "adult"
+    if node["parent_id"]:
+        # 二级子分类
+        return {
+            "id": cid,
+            "label": node["name"],
+            "mode": mode,
+            "adult": adult,
+            "categories": [cid],
+            "only_fav": False,
+            "parent_id": node["parent_id"],
+        }
+    # 一级父分类：聚合其下所有子分类 ID
+    children = conn.execute(
+        "SELECT id FROM cat_tree WHERE parent_id = ? ORDER BY sort_order ASC, CAST(id AS INTEGER) ASC",
+        (cid,),
+    ).fetchall()
+    leaf_ids = [r["id"] for r in children] or [cid]
+    return {
+        "id": cid,
+        "label": node["name"],
+        "mode": mode,
+        "adult": adult,
+        "categories": leaf_ids,
+        "only_fav": False,
+        "parent_id": None,
+    }
+
+
+def _spec_where_clause(spec: dict) -> tuple[str, list]:
+    clauses = ["deleted = 0", "mode = ?"]
+    params: list = [spec["mode"]]
+    if spec.get("only_fav"):
+        clauses.append("is_fav = 1")
+    cats = spec.get("categories") or []
+    if cats:
+        placeholders = ",".join("?" for _ in cats)
+        clauses.append(f"category_id IN ({placeholders})")
+        params.extend(cats)
+    return " AND ".join(clauses), params
+
+
 def _parse_ts(val) -> float:
-    """解析 M-Team 时间字段（支持毫秒/秒时间戳、'YYYY-MM-DD HH:MM:SS'、ISO8601）。"""
     if val is None or val == "":
         return 0.0
     if isinstance(val, (int, float)):
@@ -136,7 +399,6 @@ def _parse_ts(val) -> float:
     if s.isdigit():
         num = float(s)
         return num / 1000.0 if num > 1e12 else num
-    # 标准 M-Team 格式 "2026-12-26 18:30:00"
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
         try:
             return time.mktime(time.strptime(s[:19], fmt))
@@ -173,8 +435,14 @@ def _human_size(n: int) -> str:
     return f"{val:.1f} TB"
 
 
-def _parse_torrent_row(row: dict, mode: str, now: float, sub_info_fn=None) -> dict | None:
-    """把 M-Team 原始种子 dict 归一化为入库记录。"""
+def _parse_torrent_row(
+    row: dict,
+    mode: str,
+    now: float,
+    sub_info_fn=None,
+    cat_name_map: dict[str, str] | None = None,
+    force_fav: bool = False,
+) -> dict | None:
     if not isinstance(row, dict):
         return None
     tid = str(row.get("id") or "").strip()
@@ -190,12 +458,16 @@ def _parse_torrent_row(row: dict, mode: str, now: float, sub_info_fn=None) -> di
     else:
         cat_key, cat_label, _kind = MTEAM_CATS.get(cid, ("other", "其他", "other"))
         adult_tag = ""
+    if cat_name_map and cid in cat_name_map:
+        if adult:
+            adult_tag = adult_tag or cat_name_map[cid]
+        else:
+            cat_label = cat_name_map[cid]
 
     st = row.get("status") or {}
     if not isinstance(st, dict):
         st = {}
 
-    # 促销与到期时间：promotionRule 优先覆盖 status.discount
     discount = str(st.get("discount") or "").strip()
     discount_end_ts = _parse_ts(st.get("discountEndTime"))
     promo = st.get("promotionRule") or {}
@@ -205,7 +477,6 @@ def _parse_torrent_row(row: dict, mode: str, now: float, sub_info_fn=None) -> di
         if promo_end > 0:
             discount_end_ts = promo_end
 
-    # 免费商城（mallSingleFree）：单独记录到期时间；无法解析但 ONGOING 记 -1
     mall_free_end_ts = 0.0
     msf = st.get("mallSingleFree")
     if isinstance(msf, dict) and str(msf.get("status") or "").upper() == "ONGOING":
@@ -254,6 +525,8 @@ def _parse_torrent_row(row: dict, mode: str, now: float, sub_info_fn=None) -> di
 
     extra_labels = [lb for lb in labs if lb not in ("中字", "中文字幕")]
     res = _detect_res(name, str(row.get("standard") or ""))
+    # 接口行有时会带 collection=True
+    is_fav = 1 if (force_fav or bool(row.get("collection"))) else -1  # -1 表示不覆盖库里已有 is_fav
 
     return {
         "tid": tid,
@@ -278,6 +551,7 @@ def _parse_torrent_row(row: dict, mode: str, now: float, sub_info_fn=None) -> di
         "res": res,
         "fetched_at": now,
         "deleted": 0,
+        "is_fav": is_fav,
     }
 
 
@@ -289,12 +563,13 @@ def _upsert_rows(conn: sqlite3.Connection, parsed_rows: list[dict]) -> int:
             tid, mode, category_id, cat_key, cat_label, adult_tag,
             name, small_descr, size_bytes, seeders, leechers, created_ts,
             discount, discount_end_ts, mall_free_end_ts, topping_level,
-            sub_zh, sub_label, labels_json, res, fetched_at, deleted
+            sub_zh, sub_label, labels_json, res, fetched_at, deleted, is_fav
         ) VALUES (
             :tid, :mode, :category_id, :cat_key, :cat_label, :adult_tag,
             :name, :small_descr, :size_bytes, :seeders, :leechers, :created_ts,
             :discount, :discount_end_ts, :mall_free_end_ts, :topping_level,
-            :sub_zh, :sub_label, :labels_json, :res, :fetched_at, :deleted
+            :sub_zh, :sub_label, :labels_json, :res, :fetched_at, :deleted,
+            CASE WHEN :is_fav = 1 THEN 1 ELSE 0 END
         )
         ON CONFLICT(tid) DO UPDATE SET
             mode=excluded.mode,
@@ -317,25 +592,14 @@ def _upsert_rows(conn: sqlite3.Connection, parsed_rows: list[dict]) -> int:
             labels_json=excluded.labels_json,
             res=excluded.res,
             fetched_at=excluded.fetched_at,
-            deleted=0
+            deleted=0,
+            is_fav=CASE WHEN :is_fav >= 0 THEN :is_fav ELSE torrents.is_fav END
     """
     conn.executemany(sql, parsed_rows)
     return len(parsed_rows)
 
 
-def _cat_where_clause(cat_def: dict) -> tuple[str, list]:
-    clauses = ["deleted = 0", "mode = ?"]
-    params: list = [cat_def["mode"]]
-    cats = cat_def.get("categories") or []
-    if cats:
-        placeholders = ",".join("?" for _ in cats)
-        clauses.append(f"category_id IN ({placeholders})")
-        params.extend(cats)
-    return " AND ".join(clauses), params
-
-
 def _effective_discount(discount: str, discount_end_ts: float, mall_free_end_ts: float, now: float) -> tuple[str, bool]:
-    """按当前时间实时评估有效促销，已过期的促销自动降级。"""
     if mall_free_end_ts == -1.0 or (mall_free_end_ts > 0 and now <= mall_free_end_ts):
         return "FREE", True
     code = str(discount or "").strip()
@@ -403,6 +667,7 @@ def _format_item(row: sqlite3.Row, now: float, qb_tids: set[str] | None = None,
         "stale": stale_sec >= STALE_THRESHOLD_SEC,
         "stale_sec": stale_sec,
         "in_qb": bool(qb_tids and tid in qb_tids),
+        "is_fav": bool(row["is_fav"]),
         "url": "mteam:" + tid,
         "page": f"https://kp.m-team.cc/detail/{tid}",
         "source": "馒头·成人" if adult else "馒头",
@@ -410,36 +675,136 @@ def _format_item(row: sqlite3.Row, now: float, qb_tids: set[str] | None = None,
 
 
 def list_categories(state_dir: str, include_adult: bool = True) -> list[dict]:
-    """返回所有可见分类及各自本地缓存数与分页同步进度。"""
+    """返回两级分类树（含「综合全部」「成人全部」「⭐ 收藏」与动态一级/二级分类），附带本地缓存计数。"""
     with _DB_LOCK:
         conn = _connect(state_dir)
         try:
+            _ensure_tree_seeded(conn)
             prog_rows = {
                 r["cat_id"]: dict(r)
                 for r in conn.execute("SELECT * FROM cat_progress").fetchall()
             }
-            out = []
-            for cdef in CATALOG_DEFS:
-                if cdef["adult"] and not include_adult:
-                    continue
-                where_sql, params = _cat_where_clause(cdef)
-                cached = conn.execute(
-                    f"SELECT COUNT(1) FROM torrents WHERE {where_sql}", params
-                ).fetchone()[0]
-                prog = prog_rows.get(cdef["id"]) or {}
-                out.append({
-                    "id": cdef["id"],
-                    "label": cdef["label"],
-                    "mode": cdef["mode"],
-                    "adult": cdef["adult"],
-                    "categories": list(cdef["categories"]),
-                    "cached_count": int(cached or 0),
+            # 一次性统计各 (mode, category_id) 本地缓存条数
+            leaf_counts: dict[tuple[str, str], int] = {}
+            mode_totals: dict[str, int] = {"normal": 0, "adult": 0}
+            for r in conn.execute(
+                "SELECT mode, category_id, COUNT(1) AS cnt FROM torrents WHERE deleted = 0 GROUP BY mode, category_id"
+            ).fetchall():
+                m = r["mode"]
+                c = int(r["cnt"] or 0)
+                leaf_counts[(m, r["category_id"])] = c
+                mode_totals[m] = mode_totals.get(m, 0) + c
+
+            fav_counts: dict[str, int] = {"normal": 0, "adult": 0}
+            for r in conn.execute(
+                "SELECT mode, COUNT(1) AS cnt FROM torrents WHERE deleted = 0 AND is_fav = 1 GROUP BY mode"
+            ).fetchall():
+                fav_counts[r["mode"]] = int(r["cnt"] or 0)
+
+            tree_rows = conn.execute(
+                "SELECT * FROM cat_tree ORDER BY sort_order ASC, CAST(id AS INTEGER) ASC"
+            ).fetchall()
+
+            parents_by_mode: dict[str, list[sqlite3.Row]] = {"normal": [], "adult": []}
+            children_by_parent: dict[str, list[sqlite3.Row]] = {}
+            for r in tree_rows:
+                if r["parent_id"]:
+                    children_by_parent.setdefault(r["parent_id"], []).append(r)
+                else:
+                    parents_by_mode.setdefault(r["mode"], []).append(r)
+
+            def _build_entry(cid: str, label: str, mode: str, adult: bool, cached: int,
+                             cats: list[str], *, only_fav: bool = False,
+                             children: list[dict] | None = None) -> dict:
+                prog = prog_rows.get(cid) or {}
+                return {
+                    "id": cid,
+                    "label": label,
+                    "mode": mode,
+                    "adult": adult,
+                    "only_fav": only_fav,
+                    "categories": cats,
+                    "children": children or [],
+                    "cached_count": cached,
                     "loaded_pages": int(prog.get("loaded_pages") or 0),
                     "total_pages": int(prog.get("total_pages") or 0),
                     "total_count": int(prog.get("total_count") or 0),
                     "last_sync_at": float(prog.get("last_sync_at") or 0),
-                })
+                }
+
+            out: list[dict] = []
+            # 综合收藏 + 综合全部
+            out.append(_build_entry("fav_normal", "综合收藏", "normal", False, fav_counts.get("normal", 0), [], only_fav=True))
+            out.append(_build_entry("normal_all", "综合全部", "normal", False, mode_totals.get("normal", 0), []))
+
+            # 综合区动态一级大类 + 二级子分类
+            for p in parents_by_mode.get("normal", []):
+                pid = p["id"]
+                ch_rows = children_by_parent.get(pid, [])
+                child_items = []
+                leaf_ids = []
+                total_cached = 0
+                for ch in ch_rows:
+                    chid = ch["id"]
+                    leaf_ids.append(chid)
+                    c_cnt = leaf_counts.get(("normal", chid), 0)
+                    total_cached += c_cnt
+                    child_items.append(
+                        _build_entry(
+                            chid,
+                            _clean_short_label(ch["name"], p["name"]),
+                            "normal",
+                            False,
+                            c_cnt,
+                            [chid],
+                        )
+                    )
+                if not leaf_ids:
+                    leaf_ids = [pid]
+                    total_cached = leaf_counts.get(("normal", pid), 0)
+                out.append(_build_entry(pid, p["name"], "normal", False, total_cached, leaf_ids, children=child_items))
+
+            if include_adult:
+                out.append(_build_entry("fav_adult", "成人收藏", "adult", True, fav_counts.get("adult", 0), [], only_fav=True))
+                out.append(_build_entry("adult_all", "成人全部", "adult", True, mode_totals.get("adult", 0), []))
+                for p in parents_by_mode.get("adult", []):
+                    pid = p["id"]
+                    ch_rows = children_by_parent.get(pid, [])
+                    child_items = []
+                    leaf_ids = []
+                    total_cached = 0
+                    for ch in ch_rows:
+                        chid = ch["id"]
+                        leaf_ids.append(chid)
+                        c_cnt = leaf_counts.get(("adult", chid), 0)
+                        total_cached += c_cnt
+                        child_items.append(
+                            _build_entry(
+                                chid,
+                                _clean_short_label(ch["name"], p["name"]),
+                                "adult",
+                                True,
+                                c_cnt,
+                                [chid],
+                            )
+                        )
+                    if not leaf_ids:
+                        leaf_ids = [pid]
+                        total_cached = leaf_counts.get(("adult", pid), 0)
+                    out.append(_build_entry(pid, p["name"], "adult", True, total_cached, leaf_ids, children=child_items))
+
             return out
+        finally:
+            conn.close()
+
+
+def is_adult_category(state_dir: str, cat_id: str) -> bool:
+    """判断任意分类 ID（含动态子分类/收藏/旧别名）是否属于成人区。"""
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            spec = _resolve_category_spec(conn, cat_id)
+            return bool(spec["adult"])
         finally:
             conn.close()
 
@@ -454,27 +819,25 @@ def sync_page(
     page_size: int = DEFAULT_PAGE_SIZE,
     now_fn=None,
 ) -> dict:
-    """按需拉取指定分类的一页（200 条）并 UPSERT 进本地 SQLite。
-
-    action:
-      - "latest": 拉取第 1 页最新种子，扫描整页 200 条并全量 UPSERT（不被置顶种截断）。
-      - "next":   拉取 loaded_pages + 1 页（翻页扩充本地缓存）。
-    """
-    cdef = CATALOG_DEF_MAP.get(cat_id)
-    if not cdef:
-        raise ValueError(f"未知分类：{cat_id}")
+    """按需拉取指定分类（含二级子分类、我的收藏）的一页（200 条）并 UPSERT 进本地 SQLite。"""
     if not callable(mteam_call_fn):
         raise RuntimeError("未提供 M-Team 请求函数")
 
     with _DB_LOCK:
         conn = _connect(state_dir)
         try:
+            spec = _resolve_category_spec(conn, cat_id)
+            norm_id = spec["id"]
             prog = conn.execute(
-                "SELECT * FROM cat_progress WHERE cat_id = ?", (cat_id,)
+                "SELECT * FROM cat_progress WHERE cat_id = ?", (norm_id,)
             ).fetchone()
             loaded_pages = int(prog["loaded_pages"]) if prog else 0
             prev_total_pages = int(prog["total_pages"]) if prog else 0
             prev_total_count = int(prog["total_count"]) if prog else 0
+            cat_name_map = {
+                r["id"]: r["name"]
+                for r in conn.execute("SELECT id, name FROM cat_tree WHERE is_leaf = 1").fetchall()
+            }
         finally:
             conn.close()
 
@@ -485,16 +848,19 @@ def sync_page(
         act = "latest"
         page_num = 1
 
-    payload = {
+    payload: dict = {
         "keyword": "",
-        "categories": list(cdef["categories"]),
+        "categories": list(spec["categories"]),
         "pageNumber": page_num,
         "pageSize": int(page_size or DEFAULT_PAGE_SIZE),
         "visible": 1,
-        "mode": cdef["mode"],
+        "mode": spec["mode"],
         "sortField": "CREATED_DATE",
         "sortDirection": "DESC",
     }
+    if spec.get("only_fav"):
+        payload["onlyFav"] = 1
+
     data = mteam_call_fn("/api/torrent/search", payload, timeout=20, tries=2, budget=45)
     if not isinstance(data, dict):
         data = {}
@@ -517,7 +883,14 @@ def sync_page(
     now = float(now_fn()) if callable(now_fn) else time.time()
     parsed = []
     for raw in rows:
-        item = _parse_torrent_row(raw, cdef["mode"], now, sub_info_fn=sub_info_fn)
+        item = _parse_torrent_row(
+            raw,
+            spec["mode"],
+            now,
+            sub_info_fn=sub_info_fn,
+            cat_name_map=cat_name_map,
+            force_fav=bool(spec.get("only_fav")),
+        )
         if item:
             parsed.append(item)
 
@@ -525,6 +898,9 @@ def sync_page(
         conn = _connect(state_dir)
         try:
             with conn:
+                # 收藏列表单页全量刷新时，把已取消收藏的旧记录清理掉 is_fav=0
+                if spec.get("only_fav") and act == "latest" and total_pages <= 1:
+                    conn.execute("UPDATE torrents SET is_fav = 0 WHERE mode = ?", (spec["mode"],))
                 upserted = _upsert_rows(conn, parsed)
                 new_loaded = max(loaded_pages, page_num) if rows else loaded_pages
                 if act == "latest" and loaded_pages == 0 and rows:
@@ -540,15 +916,15 @@ def sync_page(
                         total_count=CASE WHEN excluded.total_count > 0 THEN excluded.total_count ELSE cat_progress.total_count END,
                         last_sync_at=excluded.last_sync_at
                     """,
-                    (cat_id, cdef["mode"], new_loaded, total_pages, total_count, now),
+                    (norm_id, spec["mode"], new_loaded, total_pages, total_count, now),
                 )
-            where_sql, params = _cat_where_clause(cdef)
+            where_sql, params = _spec_where_clause(spec)
             cached_count = int(
                 conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {where_sql}", params).fetchone()[0] or 0
             )
             return {
                 "ok": True,
-                "cat_id": cat_id,
+                "cat_id": norm_id,
                 "action": act,
                 "page": page_num,
                 "fetched": len(parsed),
@@ -562,6 +938,45 @@ def sync_page(
             }
         finally:
             conn.close()
+
+
+def toggle_favorite(
+    state_dir: str,
+    tid: str,
+    make: bool,
+    *,
+    mteam_call_fn=None,
+) -> dict:
+    """在馒头站内收藏 / 取消收藏指定种子，并同步更新本地 SQLite 缓存。"""
+    tid_s = str(tid or "").strip()
+    if not tid_s or not tid_s.isdigit():
+        raise ValueError("无效的种子 ID")
+    if not callable(mteam_call_fn):
+        raise RuntimeError("未提供 M-Team 请求函数")
+
+    mteam_call_fn(
+        "/api/torrent/collection",
+        form={"id": tid_s, "make": "true" if make else "false"},
+        timeout=15,
+        tries=2,
+        budget=25,
+    )
+    with _DB_LOCK:
+        conn = _connect(state_dir)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE torrents SET is_fav = ? WHERE tid = ?",
+                    (1 if make else 0, tid_s),
+                )
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "tid": tid_s,
+        "is_fav": bool(make),
+        "msg": "已加入馒头收藏" if make else "已取消馒头收藏",
+    }
 
 
 def query_items(
@@ -582,63 +997,61 @@ def query_items(
     cat_path_fn=None,
     now_fn=None,
 ) -> dict:
-    """毫秒级查询本地分类缓存，支持实时促销过期判定与多维过滤。"""
-    cdef = CATALOG_DEF_MAP.get(cat_id)
-    if not cdef:
-        raise ValueError(f"未知分类：{cat_id}")
-    if cdef["adult"] and not include_adult:
-        raise PermissionError("当前处于纯净模式，无法访问成人分类")
-
+    """毫秒级查询本地分类缓存（支持动态一级/二级分类与收藏），实时判定促销过期。"""
     now = float(now_fn()) if callable(now_fn) else time.time()
-    where_sql, params = _cat_where_clause(cdef)
-    clauses = [where_sql]
-
-    if only_4k:
-        clauses.append("res = '4k'")
-    elif only_1080p:
-        clauses.append("res = '1080p'")
-    if only_sub:
-        clauses.append("sub_zh = 1")
-
-    kw = str(keyword or "").strip()
-    if kw:
-        like = f"%{kw}%"
-        clauses.append("(name LIKE ? OR small_descr LIKE ? OR labels_json LIKE ? OR adult_tag LIKE ?)")
-        params.extend([like, like, like, like])
-
-    if only_free:
-        # 实时过滤：有效商城免费 OR (有效免费折扣且未过期)
-        clauses.append(
-            "((mall_free_end_ts = -1 OR mall_free_end_ts >= ?) "
-            "OR (discount IN ('FREE', '_2X_FREE') AND (discount_end_ts = 0 OR discount_end_ts >= ?)))"
-        )
-        params.extend([now, now])
-
-    sort_key = str(sort or "newest").strip().lower()
-    if sort_key == "seeders":
-        order_sql = "seeders DESC, created_ts DESC"
-    elif sort_key == "size":
-        order_sql = "size_bytes DESC, created_ts DESC"
-    else:
-        order_sql = "created_ts DESC, tid DESC"
-
-    full_where = " AND ".join(clauses)
-    lim = max(1, min(200, int(limit or 60)))
-    off = max(0, int(offset or 0))
 
     with _DB_LOCK:
         conn = _connect(state_dir)
         try:
+            spec = _resolve_category_spec(conn, cat_id)
+            if spec["adult"] and not include_adult:
+                raise PermissionError("当前处于纯净模式，无法访问成人分类")
+
+            norm_id = spec["id"]
+            where_sql, params = _spec_where_clause(spec)
+            clauses = [where_sql]
+
+            if only_4k:
+                clauses.append("res = '4k'")
+            elif only_1080p:
+                clauses.append("res = '1080p'")
+            if only_sub:
+                clauses.append("sub_zh = 1")
+
+            kw = str(keyword or "").strip()
+            if kw:
+                like = f"%{kw}%"
+                clauses.append("(name LIKE ? OR small_descr LIKE ? OR labels_json LIKE ? OR adult_tag LIKE ?)")
+                params.extend([like, like, like, like])
+
+            if only_free:
+                clauses.append(
+                    "((mall_free_end_ts = -1 OR mall_free_end_ts >= ?) "
+                    "OR (discount IN ('FREE', '_2X_FREE') AND (discount_end_ts = 0 OR discount_end_ts >= ?)))"
+                )
+                params.extend([now, now])
+
+            sort_key = str(sort or "newest").strip().lower()
+            if sort_key == "seeders":
+                order_sql = "seeders DESC, created_ts DESC"
+            elif sort_key == "size":
+                order_sql = "size_bytes DESC, created_ts DESC"
+            else:
+                order_sql = "created_ts DESC, tid DESC"
+
+            full_where = " AND ".join(clauses)
+            lim = max(1, min(200, int(limit or 60)))
+            off = max(0, int(offset or 0))
+
             prog = conn.execute(
-                "SELECT * FROM cat_progress WHERE cat_id = ?", (cat_id,)
+                "SELECT * FROM cat_progress WHERE cat_id = ?", (norm_id,)
             ).fetchone()
-            base_where, base_params = _cat_where_clause(cdef)
+            base_where, base_params = _spec_where_clause(spec)
             cached_count = int(
                 conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {base_where}", base_params).fetchone()[0] or 0
             )
 
             if only_undownloaded and qb_tids:
-                # 需要在 Python 侧剔除已在 qB 中的 tid 后再分页
                 all_rows = conn.execute(
                     f"SELECT * FROM torrents WHERE {full_where} ORDER BY {order_sql}",
                     params,
@@ -664,10 +1077,12 @@ def query_items(
 
             return {
                 "ok": True,
-                "cat_id": cat_id,
-                "label": cdef["label"],
-                "mode": cdef["mode"],
-                "adult": cdef["adult"],
+                "cat_id": norm_id,
+                "parent_id": spec.get("parent_id"),
+                "only_fav": bool(spec.get("only_fav")),
+                "label": spec["label"],
+                "mode": spec["mode"],
+                "adult": spec["adult"],
                 "items": items,
                 "total": total_matched,
                 "limit": lim,
@@ -688,7 +1103,6 @@ def query_items(
 
 
 def mark_deleted(state_dir: str, tid: str) -> bool:
-    """将指定 tid 标记为已删种（不再展示在分类列表中）。"""
     tid_s = str(tid or "").strip()
     if not tid_s:
         return False
@@ -724,6 +1138,10 @@ def refresh_item(
         try:
             existing = conn.execute("SELECT * FROM torrents WHERE tid = ?", (tid_s,)).fetchone()
             existing_mode = existing["mode"] if existing else "normal"
+            cat_name_map = {
+                r["id"]: r["name"]
+                for r in conn.execute("SELECT id, name FROM cat_tree WHERE is_leaf = 1").fetchall()
+            }
         finally:
             conn.close()
 
@@ -740,11 +1158,10 @@ def refresh_item(
         mark_deleted(state_dir, tid_s)
         return {"ok": True, "deleted": True, "tid": tid_s, "msg": "该种子在站内已不存在，已从列表隐藏"}
 
-    # 判断详情所属分区：若详情带 mode 则优先采用，否则保留原有 mode
     det_mode = str(detail.get("mode") or existing_mode or "normal").lower()
     if det_mode not in ("normal", "adult"):
         det_mode = existing_mode
-    parsed = _parse_torrent_row(detail, det_mode, now, sub_info_fn=sub_info_fn)
+    parsed = _parse_torrent_row(detail, det_mode, now, sub_info_fn=sub_info_fn, cat_name_map=cat_name_map)
     if not parsed:
         mark_deleted(state_dir, tid_s)
         return {"ok": True, "deleted": True, "tid": tid_s, "msg": "种子信息解析失败"}

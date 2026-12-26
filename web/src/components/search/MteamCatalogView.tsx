@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   CloudDownload,
+  CornerDownRight,
   Database,
   Download,
   ExternalLink,
@@ -16,11 +17,13 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Star,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   api,
+  type CatalogCategory,
   type CatalogItem,
   type SearchRow,
 } from '@/lib/api'
@@ -82,7 +85,11 @@ export function MteamCatalogView() {
   const qc = useQueryClient()
   const { adultAllowed } = useTier()
 
-  const [catId, setCatId] = useState<string>('movies')
+  // 一级选中大类（默认 100 = 电影）与二级选中子分类（空字符串表示当前大类的「全部」）
+  const [parentCatId, setParentCatId] = useState<string>('100')
+  const [subCatId, setSubCatId] = useState<string>('')
+  const activeCatId = subCatId || parentCatId
+
   const [onlyFree, setOnlyFree] = useState(false)
   const [only4k, setOnly4k] = useState(false)
   const [only1080p, setOnly1080p] = useState(false)
@@ -95,6 +102,7 @@ export function MteamCatalogView() {
 
   const [syncingAction, setSyncingAction] = useState<'latest' | 'next' | null>(null)
   const [refreshingTid, setRefreshingTid] = useState<string | null>(null)
+  const [starringTid, setStarringTid] = useState<string | null>(null)
   const [queuedUrls, setQueuedUrls] = useState<Record<string, boolean>>({})
   const [dlRows, setDlRows] = useState<SearchRow[] | null>(null)
   const [filesTarget, setFilesTarget] = useState<{
@@ -106,7 +114,6 @@ export function MteamCatalogView() {
 
   const autoSyncedRef = useRef<Set<string>>(new Set())
 
-  // Debounce keyword input for instant SQLite filtering
   useEffect(() => {
     const t = window.setTimeout(() => {
       setDebouncedKw(keyword.trim())
@@ -117,30 +124,43 @@ export function MteamCatalogView() {
 
   const catsQ = useQuery({
     queryKey: ['mteam-catalog-cats', adultAllowed],
-    queryFn: api.catalogCategories,
+    queryFn: () => api.catalogCategories(false),
     staleTime: 15_000,
   })
 
   const categories = useMemo(() => catsQ.data?.categories || [], [catsQ.data])
   const normalCats = useMemo(() => categories.filter((c) => !c.adult), [categories])
-  const adultCats = useMemo(() => (adultAllowed ? categories.filter((c) => c.adult) : []), [categories, adultAllowed])
+  const adultCats = useMemo(
+    () => (adultAllowed ? categories.filter((c) => c.adult) : []),
+    [categories, adultAllowed],
+  )
   const configured = catsQ.data?.configured ?? true
 
-  // If user locks back to L1 while viewing an adult category, bounce to movies immediately
+  const activeParent: CatalogCategory | undefined = useMemo(
+    () => categories.find((c) => c.id === parentCatId),
+    [categories, parentCatId],
+  )
+  const activeChildren = useMemo(() => {
+    const ch = activeParent?.children || []
+    return ch.length > 1 ? ch : []
+  }, [activeParent])
+
+  // L1 纯净模式切回时，若当前停留在成人分类则自动切回电影
   useEffect(() => {
     if (!adultAllowed && categories.length > 0) {
-      const cur = categories.find((c) => c.id === catId)
+      const cur = categories.find((c) => c.id === parentCatId)
       if (!cur || cur.adult) {
-        setCatId('movies')
+        setParentCatId('100')
+        setSubCatId('')
         setOffset(0)
       }
     }
-  }, [adultAllowed, categories, catId])
+  }, [adultAllowed, categories, parentCatId])
 
   const itemsQ = useQuery({
     queryKey: [
       'mteam-catalog-items',
-      catId,
+      activeCatId,
       onlyFree,
       only4k,
       only1080p,
@@ -153,7 +173,7 @@ export function MteamCatalogView() {
     ],
     queryFn: () =>
       api.catalogItems({
-        cat: catId,
+        cat: activeCatId,
         free: onlyFree,
         res4k: only4k,
         res1080p: only1080p,
@@ -200,16 +220,16 @@ export function MteamCatalogView() {
     [qc, syncingAction],
   )
 
-  // Auto-fetch page 1 on first visit to an uncached category
+  // 首次进入某个尚未缓存的分类/子分类/收藏时自动拉取第 1 页
   useEffect(() => {
     if (!configured || syncingAction) return
     const prog = itemsQ.data?.progress
     if (!prog || itemsQ.isFetching) return
-    if (prog.loaded_pages === 0 && prog.cached_count === 0 && !autoSyncedRef.current.has(catId)) {
-      autoSyncedRef.current.add(catId)
-      void runSync(catId, 'latest', true)
+    if (prog.loaded_pages === 0 && prog.cached_count === 0 && !autoSyncedRef.current.has(activeCatId)) {
+      autoSyncedRef.current.add(activeCatId)
+      void runSync(activeCatId, 'latest', true)
     }
-  }, [configured, syncingAction, itemsQ.data, itemsQ.isFetching, catId, runSync])
+  }, [configured, syncingAction, itemsQ.data, itemsQ.isFetching, activeCatId, runSync])
 
   const handleRefreshItem = async (tid: string) => {
     if (refreshingTid) return
@@ -239,9 +259,38 @@ export function MteamCatalogView() {
     }
   }
 
-  const selectCategory = (id: string) => {
-    if (id === catId) return
-    setCatId(id)
+  const handleToggleFav = async (it: CatalogItem) => {
+    if (starringTid) return
+    setStarringTid(it.tid)
+    const nextFav = !it.is_fav
+    try {
+      const res = await api.catalogFavorite(it.tid, nextFav)
+      if (!res.ok) {
+        toast.error(res.error || '收藏操作失败')
+        return
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['mteam-catalog-items'] }),
+        qc.invalidateQueries({ queryKey: ['mteam-catalog-cats'] }),
+      ])
+      toast.success(res.msg || (nextFav ? '已加入馒头收藏' : '已取消馒头收藏'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '收藏操作失败')
+    } finally {
+      setStarringTid(null)
+    }
+  }
+
+  const selectParent = (id: string) => {
+    if (id === parentCatId && subCatId === '') return
+    setParentCatId(id)
+    setSubCatId('')
+    setOffset(0)
+  }
+
+  const selectSub = (id: string) => {
+    if (id === subCatId) return
+    setSubCatId(id)
     setOffset(0)
   }
 
@@ -262,13 +311,13 @@ export function MteamCatalogView() {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-slate-100">馒头分类库（本地缓存）</h2>
+                <h2 className="text-sm font-semibold text-slate-100">馒头分类库（同步官网两级分类）</h2>
                 <Badge variant="primary" className="text-[11px]">
                   按需翻页 · 每页 200 条
                 </Badge>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                已拉取的数据持久保存在本地 SQLite，筛选排序零延迟；免费促销按到期时间实时校验。
+                动态同步官网大类、子分类与我的收藏；已拉数据持久保存在本地，免费促销按到期时间实时校验。
               </p>
             </div>
           </div>
@@ -279,7 +328,7 @@ export function MteamCatalogView() {
               size="sm"
               variant="outline"
               disabled={!configured || syncingAction !== null}
-              onClick={() => void runSync(catId, 'latest')}
+              onClick={() => void runSync(activeCatId, 'latest')}
               className="gap-1.5"
             >
               {syncingAction === 'latest' ? (
@@ -293,7 +342,7 @@ export function MteamCatalogView() {
               type="button"
               size="sm"
               disabled={!configured || syncingAction !== null || (progress != null && !progress.has_more)}
-              onClick={() => void runSync(catId, 'next')}
+              onClick={() => void runSync(activeCatId, 'next')}
               className="gap-1.5"
             >
               {syncingAction === 'next' ? (
@@ -313,30 +362,40 @@ export function MteamCatalogView() {
           </div>
         )}
 
-        {/* Normal Categories */}
-        <div className="space-y-2">
+        {/* Level 1: Normal Categories + Favorites */}
+        <div className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] font-medium text-slate-500 mr-1">综合区</span>
             {normalCats.map((c) => {
-              const active = c.id === catId
+              const active = c.id === parentCatId
+              const isFav = !!c.only_fav
               return (
                 <button
                   key={c.id}
                   type="button"
-                  onClick={() => selectCategory(c.id)}
+                  onClick={() => selectParent(c.id)}
                   className={cn(
                     'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all cursor-pointer border',
                     active
-                      ? 'bg-blue-600 text-white border-blue-500 shadow-sm shadow-blue-600/30'
-                      : 'bg-white/[0.03] text-slate-300 border-white/[0.06] hover:bg-white/[0.07] hover:text-white',
+                      ? isFav
+                        ? 'bg-amber-500/90 text-slate-950 border-amber-400 shadow-sm shadow-amber-500/30'
+                        : 'bg-blue-600 text-white border-blue-500 shadow-sm shadow-blue-600/30'
+                      : isFav
+                        ? 'bg-amber-500/10 text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
+                        : 'bg-white/[0.03] text-slate-300 border-white/[0.06] hover:bg-white/[0.07] hover:text-white',
                   )}
                 >
+                  {isFav && <Star className={cn('h-3 w-3', active ? 'fill-slate-950' : 'fill-amber-400')} />}
                   <span>{c.label}</span>
                   {c.cached_count > 0 && (
                     <span
                       className={cn(
                         'rounded px-1.5 py-0.2 text-[10px] tabular-nums',
-                        active ? 'bg-white/20 text-white' : 'bg-white/[0.06] text-slate-400',
+                        active
+                          ? isFav
+                            ? 'bg-black/15 text-slate-950'
+                            : 'bg-white/20 text-white'
+                          : 'bg-white/[0.06] text-slate-400',
                       )}
                     >
                       {c.cached_count}
@@ -347,34 +406,91 @@ export function MteamCatalogView() {
             })}
           </div>
 
-          {/* Adult Categories (L2 only) */}
+          {/* Level 1: Adult Categories (L2 only) */}
           {adultCats.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/[0.05]">
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/[0.05]">
               <span className="text-[11px] font-medium text-rose-400/80 mr-1">成人区</span>
               {adultCats.map((c) => {
-                const active = c.id === catId
+                const active = c.id === parentCatId
+                const isFav = !!c.only_fav
                 return (
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => selectCategory(c.id)}
+                    onClick={() => selectParent(c.id)}
                     className={cn(
                       'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all cursor-pointer border',
                       active
-                        ? 'bg-rose-600 text-white border-rose-500 shadow-sm shadow-rose-600/30'
-                        : 'bg-rose-500/[0.05] text-slate-300 border-rose-500/15 hover:bg-rose-500/15 hover:text-white',
+                        ? isFav
+                          ? 'bg-amber-500/90 text-slate-950 border-amber-400 shadow-sm shadow-amber-500/30'
+                          : 'bg-rose-600 text-white border-rose-500 shadow-sm shadow-rose-600/30'
+                        : isFav
+                          ? 'bg-amber-500/10 text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
+                          : 'bg-rose-500/[0.05] text-slate-300 border-rose-500/15 hover:bg-rose-500/15 hover:text-white',
                     )}
                   >
+                    {isFav && <Star className={cn('h-3 w-3', active ? 'fill-slate-950' : 'fill-amber-400')} />}
                     <span>{c.label}</span>
                     {c.cached_count > 0 && (
                       <span
                         className={cn(
                           'rounded px-1.5 py-0.2 text-[10px] tabular-nums',
-                          active ? 'bg-white/20 text-white' : 'bg-rose-500/15 text-rose-300',
+                          active
+                            ? isFav
+                              ? 'bg-black/15 text-slate-950'
+                              : 'bg-white/20 text-white'
+                            : 'bg-rose-500/15 text-rose-300',
                         )}
                       >
                         {c.cached_count}
                       </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {/* Level 2: Dynamic Sub-Categories Strip */}
+          {activeChildren.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-white/[0.025] border border-white/[0.06] px-3 py-2">
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 mr-1">
+                <CornerDownRight className="h-3 w-3" />
+                {activeParent?.label}子分类
+              </span>
+              <button
+                type="button"
+                onClick={() => selectSub('')}
+                className={cn(
+                  'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer border',
+                  subCatId === ''
+                    ? activeParent?.adult
+                      ? 'bg-rose-500/25 text-rose-200 border-rose-500/40'
+                      : 'bg-blue-500/25 text-blue-200 border-blue-500/40'
+                    : 'bg-transparent text-slate-400 border-transparent hover:bg-white/[0.05] hover:text-slate-200',
+                )}
+              >
+                全部
+              </button>
+              {activeChildren.map((ch) => {
+                const subActive = subCatId === ch.id
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => selectSub(ch.id)}
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer border',
+                      subActive
+                        ? activeParent?.adult
+                          ? 'bg-rose-500/25 text-rose-200 border-rose-500/40'
+                          : 'bg-blue-500/25 text-blue-200 border-blue-500/40'
+                        : 'bg-transparent text-slate-400 border-transparent hover:bg-white/[0.05] hover:text-slate-200',
+                    )}
+                  >
+                    <span>{ch.label}</span>
+                    {ch.cached_count > 0 && (
+                      <span className="text-[10px] text-slate-500 tabular-nums">{ch.cached_count}</span>
                     )}
                   </button>
                 )
@@ -536,25 +652,27 @@ export function MteamCatalogView() {
       ) : syncingAction && items.length === 0 ? (
         <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-400">
           <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
-          首次访问该分类，正在向馒头拉取最新 200 条资源…
+          正在向馒头拉取最新资源…
         </div>
       ) : items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-white/[0.08] bg-[#111520]/50 py-14 text-center space-y-3">
           <Sparkles className="mx-auto h-7 w-7 text-slate-600" />
           <p className="text-sm text-slate-400">
-            {progress && progress.cached_count > 0
-              ? '当前筛选条件下暂无匹配结果，可尝试放宽过滤标签或清空关键词。'
-              : '该分类暂未缓存数据，点击上方「刷新最新」拉取第 1 页（200 条）。'}
+            {activeParent?.only_fav
+              ? '你在馒头站内该分区暂无收藏资源；在官网或此处点星标收藏后，点「刷新最新」即可同步。'
+              : progress && progress.cached_count > 0
+                ? '当前筛选条件下暂无匹配结果，可尝试放宽过滤标签或清空关键词。'
+                : '该分类暂未缓存数据，点击上方「刷新最新」拉取第 1 页（200 条）。'}
           </p>
           {(!progress || progress.cached_count === 0) && configured && (
             <Button
               type="button"
               size="sm"
               disabled={syncingAction !== null}
-              onClick={() => void runSync(catId, 'latest')}
+              onClick={() => void runSync(activeCatId, 'latest')}
             >
               <CloudDownload className="h-4 w-4" />
-              立即拉取第 1 页（200 条）
+              立即拉取第 1 页
             </Button>
           )}
         </div>
@@ -563,6 +681,7 @@ export function MteamCatalogView() {
           {items.map((it) => {
             const downloaded = it.in_qb || !!queuedUrls[it.url]
             const refreshing = refreshingTid === it.tid
+            const starring = starringTid === it.tid
             return (
               <div
                 key={it.tid}
@@ -679,6 +798,26 @@ export function MteamCatalogView() {
                       type="button"
                       size="sm"
                       variant="ghost"
+                      title={it.is_fav ? '取消馒头收藏' : '加入馒头收藏'}
+                      disabled={starring || !configured}
+                      onClick={() => void handleToggleFav(it)}
+                      className={cn(
+                        'h-8 w-8 p-0',
+                        it.is_fav
+                          ? 'text-amber-400 hover:text-amber-300'
+                          : 'text-slate-400 hover:text-amber-300',
+                      )}
+                    >
+                      {starring ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Star className={cn('h-3.5 w-3.5', it.is_fav && 'fill-amber-400')} />
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
                       title="实时刷新此种子的做种人数与促销状态"
                       disabled={refreshing || !configured}
                       onClick={() => void handleRefreshItem(it.tid)}
@@ -757,7 +896,7 @@ export function MteamCatalogView() {
               size="sm"
               variant="secondary"
               disabled={syncingAction !== null}
-              onClick={() => void runSync(catId, 'next')}
+              onClick={() => void runSync(activeCatId, 'next')}
               className="gap-1.5"
             >
               {syncingAction === 'next' ? (

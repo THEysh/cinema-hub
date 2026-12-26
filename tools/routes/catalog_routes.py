@@ -45,11 +45,24 @@ def handle_get(handler, path, qs, srv) -> bool:
     if path == "/api/mteam/catalog/categories":
         try:
             allow_adult = tier_guard.adult_allowed_for_handler(handler)
+            configured = bool(getattr(srv, "MTEAM_API_KEY", ""))
+            force_tree = (qs.get("refresh_tree") or [""])[0] in ("1", "true", "yes")
+            tree_synced = False
+            if configured:
+                try:
+                    res_tree = mteam_catalog.sync_category_tree(
+                        srv.STATE_DIR, srv._mteam_call, force=force_tree
+                    )
+                    tree_synced = bool(res_tree.get("ok"))
+                except Exception:  # noqa: BLE001
+                    # 分类树同步失败时静默降级使用本地缓存/内置官方兜底表，不阻断页面打开
+                    pass
             cats = mteam_catalog.list_categories(srv.STATE_DIR, include_adult=allow_adult)
             handler._json({
                 "ok": True,
-                "configured": bool(getattr(srv, "MTEAM_API_KEY", "")),
+                "configured": configured,
                 "adult_allowed": allow_adult,
+                "tree_synced": tree_synced,
                 "categories": cats,
             })
         except Exception as exc:  # noqa: BLE001
@@ -106,20 +119,35 @@ def handle_post(handler, path, payload, srv) -> bool:
             return True
         cat_id = str((payload or {}).get("cat") or "normal_all").strip() or "normal_all"
         action = str((payload or {}).get("action") or "latest").strip().lower()
-        cdef = mteam_catalog.CATALOG_DEF_MAP.get(cat_id)
-        if not cdef:
-            handler._json({"ok": False, "error": f"未知分类：{cat_id}"}, 400)
-            return True
-        if cdef["adult"] and not tier_guard.adult_allowed_for_handler(handler):
-            handler._json({"ok": False, "error": "当前处于纯净模式，无法同步成人分类"}, 403)
-            return True
         try:
+            if mteam_catalog.is_adult_category(srv.STATE_DIR, cat_id) and not tier_guard.adult_allowed_for_handler(handler):
+                handler._json({"ok": False, "error": "当前处于纯净模式，无法同步成人分类"}, 403)
+                return True
             res = mteam_catalog.sync_page(
                 srv.STATE_DIR,
                 cat_id,
                 action=action,
                 mteam_call_fn=srv._mteam_call,
                 sub_info_fn=srv.sub_info,
+            )
+            handler._json(res)
+        except MteamThrottled as exc:
+            handler._json({"ok": False, "error": str(exc), "throttled": True}, 429)
+        except ValueError as exc:
+            handler._json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:  # noqa: BLE001
+            handler._json({"ok": False, "error": str(exc)}, 502)
+        return True
+
+    if path == "/api/mteam/catalog/favorite":
+        if not getattr(srv, "MTEAM_API_KEY", ""):
+            handler._json({"ok": False, "error": "请先在「系统设置」中配置 M-Team API Key"}, 400)
+            return True
+        tid = str((payload or {}).get("tid") or "").strip()
+        make = bool((payload or {}).get("make", True))
+        try:
+            res = mteam_catalog.toggle_favorite(
+                srv.STATE_DIR, tid, make, mteam_call_fn=srv._mteam_call
             )
             handler._json(res)
         except MteamThrottled as exc:
@@ -143,7 +171,6 @@ def handle_post(handler, path, payload, srv) -> bool:
                 sub_info_fn=srv.sub_info,
                 cat_path_fn=_make_cat_path_fn(srv),
             )
-            # 若刷新回的是成人资源而当前在 L1 纯净模式，屏蔽返回
             if not res.get("deleted") and (res.get("item") or {}).get("adult"):
                 if not tier_guard.adult_allowed_for_handler(handler):
                     handler._json({"ok": False, "error": "当前处于纯净模式"}, 403)

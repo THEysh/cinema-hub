@@ -65,6 +65,7 @@ export type {
   CatalogProgress,
   CatalogItemsResp,
   CatalogSyncResp,
+  CatalogFavoriteResp,
   CatalogRefreshItemResp,
   CatalogQueryParams,
 } from './api/catalog'
