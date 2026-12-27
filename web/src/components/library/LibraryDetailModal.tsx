@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Film,
   HardDrive,
+  Link2,
   Loader2,
   Play,
   Plus,
@@ -20,7 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiUrl, jfOpenUrl, type LibraryGroup, type SubtitleStatusResp } from '@/lib/api'
+import { api, apiUrl, jfOpenUrl, mediaServerDisplayName, type LibraryGroup, type SubtitleStatusResp } from '@/lib/api'
 import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { useAppStore } from '@/store/app'
 import { Button } from '@/components/ui/button'
@@ -58,6 +59,13 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
   const [subDrawerOpen, setSubDrawerOpen] = useState(false)
   const [playingKey, setPlayingKey] = useState<string | null>(null)
 
+  const portalQ = useQuery({
+    queryKey: ['portal'],
+    queryFn: api.portal,
+    staleTime: 60_000,
+  })
+  const mediaName = mediaServerDisplayName(portalQ.data)
+
   const subsQ = useQuery({
     queryKey: ['subs'],
     queryFn: api.subs,
@@ -73,6 +81,8 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
   })
 
   const [deletingSrcs, setDeletingSrcs] = useState<Record<string, boolean>>({})
+  const [epClickMode, setEpClickMode] = useState<'play' | 'copy'>('play')
+  const [copiedUrlOk, setCopiedUrlOk] = useState(false)
 
   const startBackgroundDelete = (src: string) => {
     const label = group?.title || src
@@ -261,7 +271,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
   const formatEpLabel = (s: number, e: number) =>
     `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')}`
 
-  const playTarget = async (opts?: { season?: number; episode?: number }) => {
+  const playTarget = async (opts?: { season?: number; episode?: number; forceCopy?: boolean }) => {
     if (!group) return
     const hasEp = opts?.season != null && opts?.episode != null
     const season = opts?.season
@@ -271,8 +281,8 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       ? seasons.find((s) => s.season === season)?.ep_ids?.[String(episode)]
       : undefined
 
-    // 网页 / Jellyfin 模式：直接打开 Jellyfin 对应影片或具体单集页面
-    if (extPlayer === 'web') {
+    // 网页 / Jellyfin / Emby 模式：直接打开媒体服务器对应影片或具体单集页面（强制复制直链时不拦截）
+    if (!opts?.forceCopy && extPlayer === 'web') {
       const url = jfOpenUrl({
         jfId: epJfId || group.jf_id,
         title: group.title,
@@ -285,9 +295,9 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       return
     }
 
-    // 外部播放器模式（VLC / Infuse / VidHub / SenPlayer）
+    // 外部播放器模式 / 复制直链
     if (!group.jf_id) {
-      toast.error('该影片尚未被 Jellyfin 索引，暂无法生成外部播放器直链')
+      toast.error(`该影片尚未被 ${mediaName} 索引，暂无法生成原画直链`)
       return
     }
     const lockKey = hasEp ? `${season}-${episode}` : 'main'
@@ -309,24 +319,28 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
         target = { kind: 'jf', id: group.jf_id, title: group.title }
       }
 
-      const res = await launchExternalPlayer(target, extPlayer)
+      const res = await launchExternalPlayer(target, opts?.forceCopy ? 'copy_url' : extPlayer)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
+      const playHint = hasEp
+        ? epLabel
+        : group.kind === 'tv' && defaultTvEp
+          ? formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
+          : '原画'
       if (res.player === 'copy_url') {
+        if (!hasEp) {
+          setCopiedUrlOk(true)
+          window.setTimeout(() => setCopiedUrlOk(false), 2000)
+        }
         toast.success(
           res.copied
-            ? '已复制原画播放直链，可粘贴至任意播放器打开'
-            : '已生成原画播放直链，请点右侧按钮复制',
+            ? `已复制 ${playHint} 视频直链，可粘贴至任意播放器打开`
+            : `已生成 ${playHint} 视频直链，请点右侧按钮复制`,
           {
             action: res.url ? { label: '再次复制', onClick: () => copyPath(res.url!) } : undefined,
           },
         )
         return
       }
-      const playHint = hasEp
-        ? epLabel
-        : group.kind === 'tv' && defaultTvEp
-          ? formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
-          : '原画'
       const subSuffix = res.hasSub ? '（已附带外挂字幕）' : ''
       toast.success(`正在唤起 ${playerDisplayName(res.player)} 播放 ${playHint}${subSuffix}…`, {
         action: res.url
@@ -460,13 +474,36 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                           rel="noopener noreferrer"
                         >
                           <ExternalLink className="h-4 w-4" />
-                          在 Jellyfin 中播放
+                          在 {mediaName} 中播放
                         </a>
                       </Button>
                       <PlayerPicker variant="split" />
                     </div>
                   ) : (
                     <PlayerPicker variant="button" />
+                  )}
+                  {group?.jf_id && (
+                    <Button
+                      variant="secondary"
+                      size="default"
+                      disabled={playingKey === 'main'}
+                      onClick={() => void playTarget({ forceCopy: true })}
+                      title={
+                        group.kind === 'tv' && defaultTvEp
+                          ? `复制 ${formatEpLabel(defaultTvEp.season, defaultTvEp.episode)} 原画视频直链，可粘贴到任意播放器打开`
+                          : '复制原画视频直链，可粘贴到任意播放器打开'
+                      }
+                      className={copiedUrlOk ? 'border-emerald-500/40 text-emerald-300' : undefined}
+                    >
+                      {playingKey === 'main' ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : copiedUrlOk ? (
+                        <Check className="h-4 w-4 text-emerald-400" />
+                      ) : (
+                        <Link2 className="h-4 w-4 text-sky-400" />
+                      )}
+                      {copiedUrlOk ? '已复制直链' : '复制直链'}
+                    </Button>
                   )}
                   {jellyfinUrl && group && group.jf_id && extPlayer !== 'web' && (
                     <Button asChild size="default" variant="secondary">
@@ -483,7 +520,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                         rel="noopener noreferrer"
                       >
                         <ExternalLink className="h-4 w-4" />
-                        在 Jellyfin 中打开
+                        在 {mediaName} 中打开
                       </a>
                     </Button>
                   )}
@@ -540,8 +577,29 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                       分季剧集清单（共 {seasons.length} 季 · {totalEps} 集）
                     </h3>
-                    <span className="text-[11px] text-slate-500">· 点击集数播放</span>
-                    <PlayerPicker variant="inline" />
+                    <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setEpClickMode('play')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          epClickMode === 'play' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Play className="h-2.5 w-2.5" />
+                        点集播放
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEpClickMode('copy')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          epClickMode === 'copy' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Link2 className="h-2.5 w-2.5" />
+                        点集复制直链
+                      </button>
+                    </div>
+                    {epClickMode === 'play' && <PlayerPicker variant="inline" />}
                   </div>
                   {missingInSeason.length > 0 && (
                     <span className="tnum rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
@@ -608,8 +666,18 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                             key={epKey}
                             type="button"
                             disabled={busy}
-                            onClick={() => void playTarget({ season: currentSeasonObj.season, episode: e })}
-                            title={`已入库 · 用 ${extPlayer === 'web' ? 'Jellyfin' : playerDisplayName(extPlayer)} 播放 ${epLbl}`}
+                            onClick={() =>
+                              void playTarget({
+                                season: currentSeasonObj.season,
+                                episode: e,
+                                forceCopy: epClickMode === 'copy',
+                              })
+                            }
+                            title={
+                              epClickMode === 'copy'
+                                ? `已入库 · 点击复制 ${epLbl} 原画视频直链`
+                                : `已入库 · 用 ${extPlayer === 'web' ? mediaName : playerDisplayName(extPlayer)} 播放 ${epLbl}`
+                            }
                             className="tnum group rounded-lg border border-emerald-500/40 bg-emerald-500/18 px-1.5 py-1.5 text-center text-xs font-medium text-emerald-200 transition-all hover:border-emerald-400/70 hover:bg-emerald-500/30 active:scale-95 cursor-pointer disabled:opacity-60"
                           >
                             <div className="flex items-center justify-center gap-0.5">

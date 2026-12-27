@@ -197,9 +197,9 @@ export function AdultFolderBrowser({
   const [immersive, setImmersive] = useState(false)
   const [playbackRate, setPlaybackRate] = useState<number>(1)
 
-  const openInExternalPlayer = async (videoRel: string, title?: string) => {
+  const openInExternalPlayer = async (videoRel: string, title?: string, forcePlayer?: 'copy_url') => {
     try {
-      const targetPlayer = extPlayer === 'web' ? 'vlc' : extPlayer
+      const targetPlayer = forcePlayer || (extPlayer === 'web' ? 'vlc' : extPlayer)
       const res = await launchExternalPlayer({ kind: 'adult', rel: videoRel, title }, targetPlayer)
       if (!res.ok) {
         toast.error(res.error || '唤起外部播放器失败')
@@ -1157,6 +1157,14 @@ export function AdultFolderBrowser({
                               <Smartphone className="h-3.5 w-3.5" />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => openInExternalPlayer(v.rel, v.stem, 'copy_url')}
+                            className="rounded-md p-1 text-sky-300/80 hover:bg-sky-500/15 hover:text-sky-200 cursor-pointer"
+                            title="复制原画播放直链（可粘贴至任意播放器）"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
                           {v.host_path && (
                             <button
                               type="button"

@@ -464,9 +464,9 @@ export function AdultMovieWall({
     }
   }
 
-  const openExternal = async (rel: string, title: string) => {
+  const openExternal = async (rel: string, title: string, forcePlayer?: 'copy_url') => {
     try {
-      const target = extPlayer === 'web' ? 'vlc' : extPlayer
+      const target = forcePlayer || (extPlayer === 'web' ? 'vlc' : extPlayer)
       const res = await launchExternalPlayer({ kind: 'adult', rel, title }, target)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
       if (res.player === 'copy_url') {
@@ -1112,6 +1112,17 @@ export function AdultMovieWall({
                       >
                         <Smartphone className="h-4 w-4 text-sky-400" />
                         {`用 ${playerDisplayName(extPlayer === 'web' ? 'vlc' : extPlayer)} 播原画`}
+                      </Button>
+                    )}
+                    {selected.videos[0] && (
+                      <Button
+                        variant="secondary"
+                        size="default"
+                        onClick={() => openExternal(selected.videos[0].rel, `${selected.code} ${selected.title}`, 'copy_url')}
+                        title="复制原画视频直链，可粘贴到任意播放器打开"
+                      >
+                        <Copy className="h-4 w-4 text-sky-400" />
+                        复制直链
                       </Button>
                     )}
                     {selected.videos.length > 0 && <PlayerPicker variant="inline" includeWeb={false} />}
