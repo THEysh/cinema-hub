@@ -311,6 +311,17 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
 
       const res = await launchExternalPlayer(target, extPlayer)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
+      if (res.player === 'copy_url') {
+        toast.success(
+          res.copied
+            ? '已复制原画播放直链，可粘贴至任意播放器打开'
+            : '已生成原画播放直链，请点右侧按钮复制',
+          {
+            action: res.url ? { label: '再次复制', onClick: () => copyPath(res.url!) } : undefined,
+          },
+        )
+        return
+      }
       const playHint = hasEp
         ? epLabel
         : group.kind === 'tv' && defaultTvEp

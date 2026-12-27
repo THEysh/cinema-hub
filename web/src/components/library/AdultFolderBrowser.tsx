@@ -205,6 +205,15 @@ export function AdultFolderBrowser({
         toast.error(res.error || '唤起外部播放器失败')
         return
       }
+      if (res.player === 'copy_url') {
+        toast.success(
+          res.copied
+            ? '已复制原画播放直链，可粘贴至任意播放器打开'
+            : '已生成原画播放直链，请点右侧按钮复制',
+          { action: res.url ? { label: '再次复制', onClick: () => copyText(res.url!) } : undefined },
+        )
+        return
+      }
       toast.success(`正在唤起 ${playerDisplayName(res.player)} 播放${res.hasSub ? '（已附带外挂字幕）' : ''}…`, {
         action: res.url
           ? {

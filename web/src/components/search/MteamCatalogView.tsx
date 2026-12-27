@@ -725,28 +725,38 @@ export function MteamCatalogView() {
                 </div>
               )}
 
-              {/* Title */}
-              <div className="flex items-start gap-1.5">
-                <a
-                  href={it.page}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-sm font-medium text-slate-100 hover:text-blue-300 transition-colors break-all leading-snug"
+              {/* Title & Small description (click opens same detail modal as cover) */}
+              {canOpenDetail ? (
+                <button
+                  type="button"
+                  onClick={() => openMetaDetail(meta)}
+                  title="点击查看影片详情与简介"
+                  className="block w-full text-left space-y-1 cursor-pointer group/title"
                 >
-                  {it.title}
-                </a>
-                <ExternalLink className="h-3 w-3 shrink-0 mt-1 text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity" />
-              </div>
-
-              {/* Small description */}
-              {it.small_descr && (
-                <p className="text-xs text-slate-400 line-clamp-2 break-all">{it.small_descr}</p>
+                  <div className="text-sm font-medium text-slate-100 group-hover/title:text-blue-300 transition-colors break-all leading-snug">
+                    {it.title}
+                  </div>
+                  {it.small_descr && (
+                    <p className="text-xs text-slate-400 group-hover/title:text-slate-300 transition-colors line-clamp-2 break-all">
+                      {it.small_descr}
+                    </p>
+                  )}
+                </button>
+              ) : (
+                <div className="space-y-1">
+                  <div className="text-sm font-medium text-slate-100 break-all leading-snug">
+                    {it.title}
+                  </div>
+                  {it.small_descr && (
+                    <p className="text-xs text-slate-400 line-clamp-2 break-all">{it.small_descr}</p>
+                  )}
+                </div>
               )}
             </div>
           </div>
 
           {/* Actions */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <Button
               type="button"
               size="sm"
@@ -778,6 +788,18 @@ export function MteamCatalogView() {
             >
               <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin text-blue-400')} />
             </Button>
+            {it.page && (
+              <a
+                href={it.page}
+                target="_blank"
+                rel="noreferrer"
+                title="在 M-Team 馒头官网打开此种子详情页"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 text-xs font-medium text-slate-300 transition-colors hover:border-blue-400/40 hover:bg-blue-500/10 hover:text-blue-200 whitespace-nowrap"
+              >
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                馒头
+              </a>
+            )}
             <Button
               type="button"
               size="sm"

@@ -4,17 +4,23 @@ import { api, getApiBase } from '@/lib/api'
 export type ExternalPlayerId =
   | 'web'
   | 'vlc'
+  | 'vidhub'
+  | 'copy_url'
   | 'outplayer'
   | 'nplayer'
   | 'fileball'
   | 'infuse'
-  | 'vidhub'
   | 'senplayer'
+  | 'mpvkt'
+  | 'nextplayer'
+  | 'nova'
+  | 'justplayer'
+  | 'reex'
   | 'mpv'
   | 'mxplayer'
   | 'android_chooser'
 
-export type PlayerPlatform = 'all' | 'ios' | 'android'
+export type PlayerPlatform = 'all' | 'ios' | 'android' | 'mobile'
 
 export interface ExternalPlayerOption {
   id: ExternalPlayerId
@@ -39,7 +45,22 @@ export const EXTERNAL_PLAYERS: ExternalPlayerOption[] = [
     badge: '全平台',
     platform: 'all',
     supportsSub: true,
-    desc: '唤起 iOS / Android / 桌面 VLC 播放任意封装格式，移动端支持外挂字幕',
+    desc: '唤起 iOS / Android / 鸿蒙 / 桌面 VLC 播放任意封装格式，移动端支持外挂字幕',
+  },
+  {
+    id: 'vidhub',
+    name: 'VidHub',
+    badge: '全平台 / 鸿蒙',
+    platform: 'all',
+    supportsSub: true,
+    desc: '唤起 iOS / Mac / Android / 鸿蒙 VidHub 播放原画直链，支持杜比视界与外挂字幕',
+  },
+  {
+    id: 'copy_url',
+    name: '复制原画直链',
+    badge: '全平台 / 鸿蒙',
+    platform: 'all',
+    desc: '复制短期签名 HTTP 原画直链，可粘贴至纯血鸿蒙（爆米花/恒星/华为视频）或任意网络串流播放器',
   },
   {
     id: 'outplayer',
@@ -51,9 +72,9 @@ export const EXTERNAL_PLAYERS: ExternalPlayerOption[] = [
   {
     id: 'nplayer',
     name: 'nPlayer',
-    badge: 'iOS',
-    platform: 'ios',
-    desc: '唤起 iOS nPlayer 硬解直放，完整支持内封中文字幕',
+    badge: 'iOS / Android',
+    platform: 'mobile',
+    desc: '唤起 iOS / Android nPlayer 硬解直放，完整支持内封中文字幕',
   },
   {
     id: 'fileball',
@@ -71,14 +92,6 @@ export const EXTERNAL_PLAYERS: ExternalPlayerOption[] = [
     desc: '唤起 iPhone / iPad / Mac 的 Infuse 直放 4K / MKV / WMV 原画',
   },
   {
-    id: 'vidhub',
-    name: 'VidHub',
-    badge: 'iOS / Mac',
-    platform: 'ios',
-    supportsSub: true,
-    desc: '唤起 VidHub 播放原画直链，支持杜比视界与外挂字幕',
-  },
-  {
     id: 'senplayer',
     name: 'SenPlayer',
     badge: 'iOS',
@@ -87,11 +100,46 @@ export const EXTERNAL_PLAYERS: ExternalPlayerOption[] = [
     desc: '唤起 SenPlayer 硬解直放，轻量流畅并支持外挂字幕',
   },
   {
+    id: 'mpvkt',
+    name: 'mpvKt',
+    badge: 'Android',
+    platform: 'android',
+    desc: '新一代开源 mpv 播放器，现代界面，4K HDR 与 ASS 特效中文字幕表现极佳',
+  },
+  {
+    id: 'nextplayer',
+    name: 'Next Player',
+    badge: 'Android',
+    platform: 'android',
+    desc: '轻量无广告开源播放器（Media3/ExoPlayer 内核），手势与倍速切换流畅',
+  },
+  {
+    id: 'nova',
+    name: 'Nova Video Player',
+    badge: 'Android / TV',
+    platform: 'android',
+    desc: '安卓手机 / 平板 / TV 经典开源播放器，硬件解码兼容性强',
+  },
+  {
+    id: 'justplayer',
+    name: 'Just Player',
+    badge: 'Android',
+    platform: 'android',
+    desc: '极简开源 ExoPlayer 播放器，杜比视界与 HDR10+ 直出口碑极佳',
+  },
+  {
+    id: 'reex',
+    name: 'Reex',
+    badge: 'Android',
+    platform: 'android',
+    desc: '热门 libmpv 播放器，高码率 4K 原画与 ASS 特效字幕友好',
+  },
+  {
     id: 'mpv',
     name: 'mpv-android',
     badge: 'Android',
     platform: 'android',
-    desc: '基于 mpv 内核，对 4K MKV 与 ASS 特效中文字幕支持极佳',
+    desc: '经典 mpv 内核安卓版，对 4K MKV 与 ASS 特效中文字幕支持极佳',
   },
   {
     id: 'mxplayer',
@@ -168,6 +216,16 @@ export function isAndroidDevice(): boolean {
   return /Android/i.test(navigator.userAgent || '')
 }
 
+/**
+ * Detect HarmonyOS NEXT (5.x+ OpenHarmony) where Android intent:// is removed.
+ * Note: HarmonyOS 4.x includes "Android" in UA and continues to support Android intent://.
+ */
+export function isHarmonyDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /OpenHarmony/i.test(ua) && !/Android/i.test(ua)
+}
+
 export function isStandalonePwa(): boolean {
   if (typeof window === 'undefined') return false
   const nav = window.navigator as Navigator & { standalone?: boolean }
@@ -184,10 +242,18 @@ export function getGroupedPlayers(includeWeb = true): {
   secondary: ExternalPlayerOption[]
 } {
   const list = includeWeb ? EXTERNAL_PLAYERS : EXTERNAL_PLAYERS.filter((p) => p.id !== 'web')
+  if (isHarmonyDevice()) {
+    return {
+      primaryLabel: '当前设备可用（纯血鸿蒙 / 全平台）',
+      primary: list.filter((p) => p.platform === 'all'),
+      secondaryLabel: 'Android / iOS 播放器',
+      secondary: list.filter((p) => p.platform !== 'all'),
+    }
+  }
   if (isIosDevice()) {
     return {
       primaryLabel: '当前设备可用（全平台 / iOS）',
-      primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios'),
+      primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios' || p.platform === 'mobile'),
       secondaryLabel: '安卓端播放器',
       secondary: list.filter((p) => p.platform === 'android'),
     }
@@ -195,14 +261,14 @@ export function getGroupedPlayers(includeWeb = true): {
   if (isAndroidDevice()) {
     return {
       primaryLabel: '当前设备可用（全平台 / Android）',
-      primary: list.filter((p) => p.platform === 'all' || p.platform === 'android'),
+      primary: list.filter((p) => p.platform === 'all' || p.platform === 'android' || p.platform === 'mobile'),
       secondaryLabel: 'iOS / Mac 播放器',
       secondary: list.filter((p) => p.platform === 'ios'),
     }
   }
   return {
     primaryLabel: '全平台 / iOS / Mac',
-    primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios'),
+    primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios' || p.platform === 'mobile'),
     secondaryLabel: 'Android 播放器',
     secondary: list.filter((p) => p.platform === 'android'),
   }
@@ -256,6 +322,31 @@ export function buildExternalPlayerUrl(
       }
       return { url: `vlc://${absoluteMediaUrl}`, passedSub: false }
     }
+    case 'mpvkt':
+      return {
+        url: `intent://${stripped}#Intent;scheme=${scheme};package=com.github.abdallahmehiz.mpvkt;type=video/*;end`,
+        passedSub: false,
+      }
+    case 'nextplayer':
+      return {
+        url: `intent://${stripped}#Intent;scheme=${scheme};package=dev.anilbeesetti.nextplayer;type=video/*;end`,
+        passedSub: false,
+      }
+    case 'nova':
+      return {
+        url: `intent://${stripped}#Intent;scheme=${scheme};package=org.courville.nova;type=video/*;end`,
+        passedSub: false,
+      }
+    case 'justplayer':
+      return {
+        url: `intent://${stripped}#Intent;scheme=${scheme};package=com.brouken.player;type=video/*;end`,
+        passedSub: false,
+      }
+    case 'reex':
+      return {
+        url: `intent://${stripped}#Intent;scheme=${scheme};package=xyz.re.player.ex;type=video/*;end`,
+        passedSub: false,
+      }
     case 'mpv':
       return {
         url: `intent://${stripped}#Intent;scheme=${scheme};package=is.xyz.mpv;type=video/*;end`,
@@ -274,8 +365,34 @@ export function buildExternalPlayerUrl(
         url: `intent://${stripped}#Intent;scheme=${scheme};type=video/*;end`,
         passedSub: false,
       }
+    case 'copy_url':
     default:
       return { url: absoluteMediaUrl, passedSub: false }
+  }
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fallback for non-HTTPS LAN origins
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
   }
 }
 
@@ -285,12 +402,19 @@ export type ExternalPlayTarget =
 
 /**
  * Request a short-lived signed stream URL (no browser cookie required for external apps)
- * and invoke the selected iOS / Android / desktop native player via URL Scheme.
+ * and invoke the selected iOS / Android / HarmonyOS / desktop native player via URL Scheme.
  */
 export async function launchExternalPlayer(
   target: ExternalPlayTarget,
   explicitPlayer?: ExternalPlayerId,
-): Promise<{ ok: boolean; error?: string; player: ExternalPlayerId; url?: string; hasSub?: boolean }> {
+): Promise<{
+  ok: boolean
+  error?: string
+  player: ExternalPlayerId
+  url?: string
+  hasSub?: boolean
+  copied?: boolean
+}> {
   const chosen = explicitPlayer || getExternalPlayer()
   const player: ExternalPlayerId = chosen === 'web' ? 'vlc' : chosen
   const res = await api.createPlayTicket(
@@ -305,6 +429,12 @@ export async function launchExternalPlayer(
   const baseOrigin = origin.endsWith('/') ? origin : origin + '/'
   const absUrl = new URL(res.url, baseOrigin).toString()
   const absSubUrl = res.sub_url ? new URL(res.sub_url, baseOrigin).toString() : undefined
+
+  if (player === 'copy_url') {
+    const copied = await copyTextSafe(absUrl)
+    return { ok: true, player, url: absUrl, hasSub: false, copied }
+  }
+
   const { url: schemeUrl, passedSub } = buildExternalPlayerUrl(player, absUrl, absSubUrl)
   // Safari / Chrome handle location.href for custom URL schemes cleanly without opening a blank tab
   window.location.href = schemeUrl
