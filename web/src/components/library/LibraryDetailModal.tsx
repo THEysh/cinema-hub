@@ -23,6 +23,7 @@ import {
 import { toast } from 'sonner'
 import { api, apiUrl, jfOpenUrl, mediaServerDisplayName, type LibraryGroup, type SubtitleStatusResp } from '@/lib/api'
 import {
+  copyTextSafe,
   copyTextSync,
   getCachedPlayUrl,
   launchExternalPlayer,
@@ -256,12 +257,9 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
   const seasonLabel = (s: number) => (s === 0 ? '特别篇 S00' : `第 ${s} 季`)
 
   const copyPath = async (p: string) => {
-    try {
-      await navigator.clipboard.writeText(p)
-      toast.success('已复制路径')
-    } catch {
-      toast.info(p)
-    }
+    const ok = await copyTextSafe(p)
+    if (ok) toast.success('已复制到剪贴板')
+    else toast.info(p)
   }
 
   const defaultTvEp = useMemo(() => {

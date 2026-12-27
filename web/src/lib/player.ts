@@ -395,39 +395,44 @@ function resolveShareableOrigin(): string {
 }
 
 /**
- * Synchronous clipboard copy with full iOS Safari / PWA compatibility
- * (contentEditable + setSelectionRange + Range selection + 16px font to avoid zoom).
+ * Synchronous clipboard copy that works inside Radix UI Dialog focus traps,
+ * on non-HTTPS LAN HTTP origins, and on iOS Safari / PWA.
  */
 export function copyTextSync(text: string): boolean {
   if (!text) return false
   try {
+    // Mount inside active Radix Dialog ([role="dialog"]) so FocusScope never steals focus away
+    const active = document.activeElement as HTMLElement | null
+    const container = (active?.closest?.('[role="dialog"]') as HTMLElement | null) || document.body
+
     const ta = document.createElement('textarea')
     ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.contentEditable = 'true'
-    ta.readOnly = false
+    ta.setAttribute('aria-hidden', 'true')
     ta.style.position = 'fixed'
     ta.style.top = '0'
-    ta.style.left = '-9999px'
+    ta.style.left = '0'
+    ta.style.width = '1px'
+    ta.style.height = '1px'
+    ta.style.padding = '0'
+    ta.style.border = 'none'
+    ta.style.outline = 'none'
+    ta.style.boxShadow = 'none'
+    ta.style.background = 'transparent'
     ta.style.fontSize = '16px'
     ta.style.opacity = '0.01'
-    document.body.appendChild(ta)
-    ta.focus()
+    container.appendChild(ta)
+
+    ta.focus({ preventScroll: true })
     ta.select()
     try {
       ta.setSelectionRange(0, text.length)
     } catch {
       // ignore
     }
-    const sel = window.getSelection?.()
-    if (sel) {
-      const range = document.createRange()
-      range.selectNodeContents(ta)
-      sel.removeAllRanges()
-      sel.addRange(range)
-    }
     const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
+    container.removeChild(ta)
+    // Restore focus to previously focused trigger button
+    active?.focus?.({ preventScroll: true })
     return ok
   } catch {
     return false
