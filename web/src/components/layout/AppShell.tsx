@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isEmbyServer, mediaServerDisplayName, resolvePortalUrls } from '@/lib/api'
+import { setLanBaseOrigin } from '@/lib/player'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
@@ -211,6 +212,9 @@ export function AppShell() {
     }, 380)
   }
   const lanUrl = (pingQ.data?.lan_url || '').trim()
+  useEffect(() => {
+    if (lanUrl) setLanBaseOrigin(lanUrl)
+  }, [lanUrl])
   const lanDisplay = lanUrl.replace(/^https?:\/\//i, '')
   const portalUrls = resolvePortalUrls(portalQ.data)
   const mediaLabel = mediaServerDisplayName(portalQ.data)

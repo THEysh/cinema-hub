@@ -22,7 +22,14 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, apiUrl, jfOpenUrl, mediaServerDisplayName, type LibraryGroup, type SubtitleStatusResp } from '@/lib/api'
-import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
+import {
+  copyTextSync,
+  getCachedPlayUrl,
+  launchExternalPlayer,
+  playerDisplayName,
+  prefetchPlayUrl,
+  useExternalPlayer,
+} from '@/lib/player'
 import { useAppStore } from '@/store/app'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -268,6 +275,21 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
     return null
   }, [group?.kind, currentSeasonObj, eps])
 
+  // 打开详情弹窗或切季时后台预取当前默认直链，保证 iOS Safari 点「复制直链」可在同步点击栈内一次成功
+  useEffect(() => {
+    if (!group?.jf_id) return
+    if (group.kind === 'tv' && defaultTvEp) {
+      const defEpId = seasons.find((s) => s.season === defaultTvEp.season)?.ep_ids?.[String(defaultTvEp.episode)]
+      void prefetchPlayUrl(
+        defEpId
+          ? { kind: 'jf', id: defEpId }
+          : { kind: 'jf', id: group.jf_id, season: defaultTvEp.season, episode: defaultTvEp.episode },
+      )
+    } else {
+      void prefetchPlayUrl({ kind: 'jf', id: group.jf_id })
+    }
+  }, [group?.jf_id, group?.kind, defaultTvEp, seasons])
+
   const formatEpLabel = (s: number, e: number) =>
     `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')}`
 
@@ -300,43 +322,84 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       toast.error(`该影片尚未被 ${mediaName} 索引，暂无法生成原画直链`)
       return
     }
+    const buildTarget = (): { kind: 'jf'; id: string; season?: number; episode?: number; title?: string } => {
+      if (hasEp) {
+        return epJfId
+          ? { kind: 'jf', id: epJfId, title: `${group.title} ${epLabel}` }
+          : { kind: 'jf', id: group.jf_id!, season, episode, title: `${group.title} ${epLabel}` }
+      }
+      if (group.kind === 'tv' && defaultTvEp) {
+        const defEpId = seasons.find((s) => s.season === defaultTvEp.season)?.ep_ids?.[String(defaultTvEp.episode)]
+        const defLbl = formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
+        return defEpId
+          ? { kind: 'jf', id: defEpId, title: `${group.title} ${defLbl}` }
+          : { kind: 'jf', id: group.jf_id!, season: defaultTvEp.season, episode: defaultTvEp.episode, title: `${group.title} ${defLbl}` }
+      }
+      return { kind: 'jf', id: group.jf_id!, title: group.title }
+    }
+
+    const playHint = hasEp
+      ? epLabel
+      : group.kind === 'tv' && defaultTvEp
+        ? formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
+        : '原画'
+
+    // iOS Safari 同步快速路径：若直链已预取，直接在点击事件同步栈内复制（零 await）
+    const target = buildTarget()
+    if (opts?.forceCopy || extPlayer === 'copy_url') {
+      const cachedUrl = getCachedPlayUrl(target)
+      if (cachedUrl) {
+        const ok = copyTextSync(cachedUrl)
+        if (!hasEp && ok) {
+          setCopiedUrlOk(true)
+          window.setTimeout(() => setCopiedUrlOk(false), 2000)
+        }
+        toast.success(
+          ok
+            ? `已复制 ${playHint} 视频直链，可粘贴至任意播放器打开`
+            : `已生成 ${playHint} 视频直链，请点右侧按钮复制`,
+          {
+            duration: ok ? 4000 : 10000,
+            action: {
+              label: ok ? '再次复制' : '点此复制',
+              onClick: () => {
+                const ok2 = copyTextSync(cachedUrl)
+                if (ok2) toast.success('已复制视频直链')
+              },
+            },
+          },
+        )
+        return
+      }
+    }
+
     const lockKey = hasEp ? `${season}-${episode}` : 'main'
     if (playingKey === lockKey) return
     setPlayingKey(lockKey)
     try {
-      let target: { kind: 'jf'; id: string; season?: number; episode?: number; title?: string }
-      if (hasEp) {
-        target = epJfId
-          ? { kind: 'jf', id: epJfId, title: `${group.title} ${epLabel}` }
-          : { kind: 'jf', id: group.jf_id, season, episode, title: `${group.title} ${epLabel}` }
-      } else if (group.kind === 'tv' && defaultTvEp) {
-        const defEpId = seasons.find((s) => s.season === defaultTvEp.season)?.ep_ids?.[String(defaultTvEp.episode)]
-        const defLbl = formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
-        target = defEpId
-          ? { kind: 'jf', id: defEpId, title: `${group.title} ${defLbl}` }
-          : { kind: 'jf', id: group.jf_id, season: defaultTvEp.season, episode: defaultTvEp.episode, title: `${group.title} ${defLbl}` }
-      } else {
-        target = { kind: 'jf', id: group.jf_id, title: group.title }
-      }
-
       const res = await launchExternalPlayer(target, opts?.forceCopy ? 'copy_url' : extPlayer)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
-      const playHint = hasEp
-        ? epLabel
-        : group.kind === 'tv' && defaultTvEp
-          ? formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
-          : '原画'
       if (res.player === 'copy_url') {
-        if (!hasEp) {
+        if (!hasEp && res.copied) {
           setCopiedUrlOk(true)
           window.setTimeout(() => setCopiedUrlOk(false), 2000)
         }
         toast.success(
           res.copied
             ? `已复制 ${playHint} 视频直链，可粘贴至任意播放器打开`
-            : `已生成 ${playHint} 视频直链，请点右侧按钮复制`,
+            : `已生成 ${playHint} 视频直链（iOS 需点右侧按钮完成复制）`,
           {
-            action: res.url ? { label: '再次复制', onClick: () => copyPath(res.url!) } : undefined,
+            duration: res.copied ? 4000 : 12000,
+            action: res.url
+              ? {
+                  label: res.copied ? '再次复制' : '点此复制',
+                  onClick: () => {
+                    const ok2 = copyTextSync(res.url!)
+                    if (ok2) toast.success('已复制视频直链')
+                    else copyPath(res.url!)
+                  },
+                }
+              : undefined,
           },
         )
         return

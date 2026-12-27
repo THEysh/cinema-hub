@@ -371,23 +371,61 @@ export function buildExternalPlayerUrl(
   }
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
+let _lanBaseOrigin = ''
+
+export function setLanBaseOrigin(lanUrl?: string) {
+  const s = (lanUrl || '').trim().replace(/\/+$/, '')
+  if (/^https?:\/\//i.test(s)) {
+    _lanBaseOrigin = s
+  }
+}
+
+function resolveShareableOrigin(): string {
+  const raw = (getApiBase() || window.location.origin).trim().replace(/\/+$/, '')
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
+    const u = new URL(raw)
+    const h = u.hostname.toLowerCase()
+    if ((h === 'localhost' || h === '127.0.0.1' || h === '[::1]') && _lanBaseOrigin) {
+      return _lanBaseOrigin
     }
   } catch {
-    // fallback for non-HTTPS LAN origins
+    // ignore
   }
+  return raw
+}
+
+/**
+ * Synchronous clipboard copy with full iOS Safari / PWA compatibility
+ * (contentEditable + setSelectionRange + Range selection + 16px font to avoid zoom).
+ */
+export function copyTextSync(text: string): boolean {
+  if (!text) return false
   try {
     const ta = document.createElement('textarea')
     ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.contentEditable = 'true'
+    ta.readOnly = false
     ta.style.position = 'fixed'
-    ta.style.opacity = '0'
+    ta.style.top = '0'
+    ta.style.left = '-9999px'
+    ta.style.fontSize = '16px'
+    ta.style.opacity = '0.01'
     document.body.appendChild(ta)
     ta.focus()
     ta.select()
+    try {
+      ta.setSelectionRange(0, text.length)
+    } catch {
+      // ignore
+    }
+    const sel = window.getSelection?.()
+    if (sel) {
+      const range = document.createRange()
+      range.selectNodeContents(ta)
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }
     const ok = document.execCommand('copy')
     document.body.removeChild(ta)
     return ok
@@ -396,9 +434,64 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fallback for non-HTTPS LAN origins or iOS Safari
+  }
+  return copyTextSync(text)
+}
+
 export type ExternalPlayTarget =
   | { kind: 'adult'; rel: string; title?: string }
   | { kind: 'jf'; id: string; season?: number; episode?: number; title?: string }
+
+const _ticketCache = new Map<string, { url: string; subUrl?: string; ts: number }>()
+const TICKET_CACHE_TTL_MS = 90_000
+
+function targetCacheKey(target: ExternalPlayTarget): string {
+  if (target.kind === 'adult') return `adult:${target.rel}`
+  return `jf:${target.id}:${target.season ?? ''}:${target.episode ?? ''}`
+}
+
+export function getCachedPlayUrl(target: ExternalPlayTarget): string | null {
+  const hit = _ticketCache.get(targetCacheKey(target))
+  if (!hit) return null
+  if (Date.now() - hit.ts > TICKET_CACHE_TTL_MS) {
+    _ticketCache.delete(targetCacheKey(target))
+    return null
+  }
+  return hit.url
+}
+
+/**
+ * Background prefetch of a short-lived signed play URL so clicking "Copy URL" on iOS
+ * can execute synchronously inside the user tap handler without losing gesture activation.
+ */
+export async function prefetchPlayUrl(target: ExternalPlayTarget): Promise<string | null> {
+  const existing = getCachedPlayUrl(target)
+  if (existing) return existing
+  try {
+    const res = await api.createPlayTicket(
+      target.kind === 'adult'
+        ? { kind: 'adult', rel: target.rel }
+        : { kind: 'jf', id: target.id, season: target.season, episode: target.episode },
+    )
+    if (!res.ok || !res.url) return null
+    const baseOrigin = resolveShareableOrigin() + '/'
+    const absUrl = new URL(res.url, baseOrigin).toString()
+    const absSubUrl = res.sub_url ? new URL(res.sub_url, baseOrigin).toString() : undefined
+    _ticketCache.set(targetCacheKey(target), { url: absUrl, subUrl: absSubUrl, ts: Date.now() })
+    return absUrl
+  } catch {
+    return null
+  }
+}
 
 /**
  * Request a short-lived signed stream URL (no browser cookie required for external apps)
@@ -417,6 +510,16 @@ export async function launchExternalPlayer(
 }> {
   const chosen = explicitPlayer || getExternalPlayer()
   const player: ExternalPlayerId = chosen === 'web' ? 'vlc' : chosen
+
+  // Fast synchronous path for copy_url when ticket was prefetched (critical for iOS Safari!)
+  if (player === 'copy_url') {
+    const cached = getCachedPlayUrl(target)
+    if (cached) {
+      const copied = copyTextSync(cached)
+      return { ok: true, player, url: cached, hasSub: false, copied }
+    }
+  }
+
   const res = await api.createPlayTicket(
     target.kind === 'adult'
       ? { kind: 'adult', rel: target.rel }
@@ -425,10 +528,10 @@ export async function launchExternalPlayer(
   if (!res.ok || !res.url) {
     return { ok: false, error: res.error || '无法生成播放直链', player }
   }
-  const origin = getApiBase() || window.location.origin
-  const baseOrigin = origin.endsWith('/') ? origin : origin + '/'
+  const baseOrigin = resolveShareableOrigin() + '/'
   const absUrl = new URL(res.url, baseOrigin).toString()
   const absSubUrl = res.sub_url ? new URL(res.sub_url, baseOrigin).toString() : undefined
+  _ticketCache.set(targetCacheKey(target), { url: absUrl, subUrl: absSubUrl, ts: Date.now() })
 
   if (player === 'copy_url') {
     const copied = await copyTextSafe(absUrl)
