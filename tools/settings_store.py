@@ -41,7 +41,8 @@ FIELD_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("qb_pass", "QB_PASS", "", True, "str"),
     ("qb_public_url", "QB_PUBLIC_URL", "", False, "url"),
     ("save_path", "SAVE_PATH", "/data/downloads", False, "path"),
-    # 3. Jellyfin
+    # 3. 媒体服务器（Jellyfin / Emby）
+    ("media_server_type", "MEDIA_SERVER_TYPE", "auto", False, "str"),
     ("jellyfin_url", "JELLYFIN_URL", "http://jellyfin:8096", False, "url"),
     ("jellyfin_api_key", "JELLYFIN_API_KEY", "", True, "str"),
     ("jellyfin_public_url", "JELLYFIN_PUBLIC_URL", "", False, "url"),
@@ -205,6 +206,14 @@ def _save_raw(data: Dict[str, Any], override_state_dir: Optional[str] = None) ->
             raise
 
 
+_ENV_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "jellyfin_url": ("MEDIA_SERVER_URL", "EMBY_URL"),
+    "jellyfin_api_key": ("MEDIA_SERVER_API_KEY", "EMBY_API_KEY"),
+    "jellyfin_public_url": ("MEDIA_SERVER_PUBLIC_URL", "EMBY_PUBLIC_URL"),
+    "jf_media_root": ("MEDIA_SERVER_ROOT", "EMBY_MEDIA_ROOT"),
+}
+
+
 def _migrate_env_once(raw: Dict[str, Any], override_state_dir: Optional[str] = None) -> Dict[str, Any]:
     """一次性迁移：仅在首次升级到纯系统设置模式（无 env_migrated 标记）时，
     把当前容器环境变量里已配好的凭据落盘进 settings.json，之后彻底脱离 .env，
@@ -218,6 +227,11 @@ def _migrate_env_once(raw: Dict[str, Any], override_state_dir: Optional[str] = N
         if key in saved and saved[key] is not None and str(saved[key]).strip() != "":
             continue
         ev = (os.environ.get(env_name) or "").strip()
+        if not ev:
+            for alias in _ENV_ALIASES.get(key, ()):
+                ev = (os.environ.get(alias) or "").strip()
+                if ev:
+                    break
         if ev:
             saved[key] = ev.rstrip("/") if kind == "url" else ev
             changed = True
@@ -486,15 +500,24 @@ def apply_to_runtime(
                     pass
 
     # ---- organizer.py 全局变量 ----
+    import media_server as _ms
+    ms_type = _ms.normalize_server_type(vals.get("media_server_type"))
+    ms_type_changed = os.environ.get("MEDIA_SERVER_TYPE", "") != ms_type
+    os.environ["MEDIA_SERVER_TYPE"] = ms_type
+    if ms_type_changed:
+        _ms.invalidate_cache()
     if organizer_mod is not None:
-        jf_changed = False
+        jf_changed = ms_type_changed
         if vals["jellyfin_url"] and getattr(organizer_mod, "JF_URL", "") != vals["jellyfin_url"]:
             organizer_mod.JF_URL = vals["jellyfin_url"]
+            os.environ["JELLYFIN_URL"] = vals["jellyfin_url"]
             jf_changed = True
         if getattr(organizer_mod, "JF_KEY", "") != vals["jellyfin_api_key"]:
             organizer_mod.JF_KEY = vals["jellyfin_api_key"]
             os.environ["JELLYFIN_API_KEY"] = vals["jellyfin_api_key"]
             jf_changed = True
+        if jf_changed:
+            _ms.invalidate_cache()
         if jf_changed and server_mod is not None:
             if hasattr(server_mod, "_jf_lib_invalidate"):
                 try:
@@ -745,30 +768,16 @@ def sync_qb_save_path(
     }
 
 
-def _probe_jellyfin(url: str, key: str, timeout: float = 8.0) -> Dict[str, Any]:
-    t0 = time.time()
+def _probe_jellyfin(
+    url: str,
+    key: str,
+    timeout: float = 8.0,
+    server_type: str = "auto",
+) -> Dict[str, Any]:
+    import media_server as _ms
     op = _http_opener()
-    # Jellyfin 10.10+ / 12.x 统一要求 Authorization: MediaBrowser Token="..."（X-Emby-Token 已废弃返回 401）
-    req = urllib.request.Request(
-        url + "/System/Info",
-        headers={
-            "Authorization": f'MediaBrowser Token="{key}"',
-            "Accept": "application/json",
-        },
-    )
-    with op.open(req, timeout=timeout) as resp:
-        info = json.loads(resp.read().decode("utf-8", "replace"))
-    name = info.get("ServerName") or "Jellyfin"
-    ver = info.get("Version") or ""
-    ms = int((time.time() - t0) * 1000)
-    return {
-        "ok": True,
-        "target": "jellyfin",
-        "server_name": name,
-        "version": ver,
-        "latency_ms": ms,
-        "message": f"连接成功！{name} v{ver}（{ms}ms）",
-    }
+    client = _ms.make_client(url, key, configured_type=server_type, timeout=min(timeout, 3.0))
+    return client.probe(timeout=timeout, opener=op)
 
 
 def _try_docker_fallbacks(
@@ -891,14 +900,19 @@ def test_connection(
         if t == "jellyfin":
             url = _validate_url(pick("jellyfin_url"), allow_empty=False)
             key = pick_secret("jellyfin_api_key", "jellyfin_url")
+            stype = pick("media_server_type") or "auto"
             if not key:
-                return {"ok": False, "target": t, "error": "请先填写 Jellyfin API Key（更改地址时需重新输入密钥）"}
+                return {"ok": False, "target": t, "error": "请先填写媒体服务器 API Key（更改地址时需重新输入密钥）"}
             try:
-                return _probe_jellyfin(url, key, 8.0)
+                return _probe_jellyfin(url, key, 8.0, server_type=stype)
             except urllib.error.HTTPError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                return _try_docker_fallbacks("jellyfin", "jellyfin_url", url, lambda u, tm: _probe_jellyfin(u, key, tm), exc, t0)
+                return _try_docker_fallbacks(
+                    "jellyfin", "jellyfin_url", url,
+                    lambda u, tm: _probe_jellyfin(u, key, tm, server_type=stype),
+                    exc, t0,
+                )
 
         if t == "tmdb":
             raw_keys = pick_secret("tmdb_api_key", "tmdb_proxy")
@@ -1192,29 +1206,9 @@ _COMMON_PROXY_PORTS: Tuple[Tuple[int, str], ...] = (
 
 
 def _fingerprint_jellyfin(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
-    """通过免鉴权公开接口 /System/Info/Public 精准识别 Jellyfin 服务（零误报）。"""
-    t0 = time.time()
-    op = _http_opener()
-    try:
-        req = urllib.request.Request(
-            url.rstrip("/") + "/System/Info/Public",
-            headers={"Accept": "application/json", "User-Agent": "CinemaHub/2.3"},
-        )
-        with op.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return None
-            info = json.loads(resp.read(8192).decode("utf-8", "replace") or "{}")
-            if isinstance(info, dict) and info.get("Version") and (info.get("ServerName") or info.get("ProductName")):
-                return {
-                    "url": url.rstrip("/"),
-                    "server_name": str(info.get("ServerName") or info.get("ProductName") or "Jellyfin"),
-                    "version": str(info.get("Version") or ""),
-                    "is_builtin": url.rstrip("/") == "http://jellyfin:8096",
-                    "latency_ms": int((time.time() - t0) * 1000),
-                }
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+    """通过免鉴权公开接口 /System/Info/Public（及 /emby 前缀）精准识别 Jellyfin / Emby 服务。"""
+    import media_server as _ms
+    return _ms.fingerprint_server(url, timeout=timeout, opener=_http_opener())
 
 
 def detect_jellyfin_services(
@@ -1245,6 +1239,7 @@ def detect_jellyfin_services(
 
     if _in_docker():
         add_host("jellyfin")
+        add_host("emby")
         add_host("host.docker.internal")
     else:
         add_host("127.0.0.1")
@@ -1269,8 +1264,8 @@ def detect_jellyfin_services(
 
     candidates: List[str] = []
     for h in hosts:
-        if h == "jellyfin":
-            candidates.append("http://jellyfin:8096")
+        if h in ("jellyfin", "emby"):
+            candidates.append(f"http://{h}:8096")
         else:
             for p in ports:
                 candidates.append(f"http://{h}:{p}")

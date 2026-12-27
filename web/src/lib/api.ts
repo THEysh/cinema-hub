@@ -97,15 +97,35 @@ export interface PingResp {
   lan_url?: string
 }
 
+export interface PortalMediaServerMeta {
+  type?: 'jellyfin' | 'emby' | string
+  configured_type?: 'auto' | 'jellyfin' | 'emby' | string
+  display_name?: string
+  server_name?: string
+  version?: string
+}
+
 export interface PortalResp {
   ok?: boolean
   jellyfin?: number | string
   qbittorrent?: number | string
   streamer?: number | string
   jellyfin_url?: string
+  media_server?: PortalMediaServerMeta
   qb_url?: string
   scope?: 'lan' | 'wan' | string
   stream_same?: boolean
+}
+
+export function isEmbyServer(portal?: PortalResp | null, explicitType?: string): boolean {
+  const t = (explicitType || '').trim().toLowerCase()
+  if (t === 'emby') return true
+  if (t === 'jellyfin') return false
+  return (portal?.media_server?.type || '').toLowerCase() === 'emby'
+}
+
+export function mediaServerDisplayName(portal?: PortalResp | null, explicitType?: string): 'Emby' | 'Jellyfin' {
+  return isEmbyServer(portal, explicitType) ? 'Emby' : 'Jellyfin'
 }
 
 /**
@@ -152,8 +172,11 @@ export function buildJellyfinApiKeysUrl(
   jellyfinUrl?: string,
   jellyfinPublicUrl?: string,
   portal?: PortalResp | null,
+  serverType?: string,
 ): string {
-  const suffix = '/web/index.html#!/apikeys.html'
+  const suffix = isEmbyServer(portal, serverType)
+    ? '/web/index.html#!/apikeys'
+    : '/web/index.html#!/apikeys.html'
   const pub = (jellyfinPublicUrl || '').trim().replace(/\/+$/, '')
   if (pub && /^https?:\/\//i.test(pub)) {
     return `${pub}${suffix}`
@@ -163,12 +186,12 @@ export function buildJellyfinApiKeysUrl(
   try {
     if (raw) {
       const u = new URL(raw)
-      if (u.hostname === 'jellyfin') {
+      if (u.hostname === 'jellyfin' || u.hostname === 'emby') {
         const resolved = resolvePortalUrls(portal).jellyfin
         if (resolved) return `${resolved}${suffix}`
       }
       const host =
-        u.hostname === 'jellyfin' || u.hostname === 'host.docker.internal'
+        u.hostname === 'jellyfin' || u.hostname === 'emby' || u.hostname === 'host.docker.internal'
           ? browserHost
           : u.hostname
       const port = u.port || (u.protocol === 'https:' ? '' : '8096')
@@ -1154,6 +1177,7 @@ export interface DetectJellyfinResp {
   ok: boolean
   found: Array<{
     url: string
+    server_type?: 'jellyfin' | 'emby' | string
     server_name?: string
     version?: string
     is_builtin?: boolean

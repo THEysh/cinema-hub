@@ -41,13 +41,13 @@
 ## ✨ 核心亮点
 
 - **🎬 发现热榜 & 精准搜片**：内置 TMDB 热门影视榜与 M-Team（馒头）PT 官方 API 直连，自动识别 4K / 1080P / HDR / 杜比视界 / 中文字幕并智能推荐最佳种子，支持剧集勾选单集下载。
-- **🔗 零空间硬链入库 & 改名永不掉种**：下载完成后秒级硬链接整理进 Jellyfin 媒体库（**不占双倍磁盘空间**）；后台维护隐藏保种仓库 `.seed_vault`，在片库里任意改名、归类都不会掉种，并支持三向删除同步。
-- **▶️ 边下边播 & 全平台原画直放**：种子刚下几分钟即可在线流畅播放（内置 H.264 自动转码与内嵌字幕抽取，兼容 qB 稀疏下载文件）；支持 iPhone PWA 全屏安装，一键唤起 **Infuse / VidHub / Fileball / VLC / SenPlayer / mpv** 播放原画直链与外挂字幕。
+- **🔗 零空间硬链入库 & 改名永不掉种（支持 Jellyfin / Emby）**：下载完成后秒级硬链接整理进 **Jellyfin 或 Emby** 媒体库（**不占双倍磁盘空间**），系统可自动识别媒体服务器类型；后台维护隐藏保种仓库 `.seed_vault`，在片库里任意改名、归类都不会掉种，并支持三向删除同步。
+- **▶️ 边下边播 & 全平台原画直放（iOS / Android / 纯血鸿蒙）**：种子刚下几分钟即可在线流畅播放（内置 H.264 自动转码与内嵌字幕抽取，支持顺序下载预热与封面五态可播提示）；支持手机 PWA 全屏安装，一键唤起 **Infuse / VidHub / Fileball / VLC / SenPlayer / mpvKt / Next Player / Nova / Just Player / Reex / nPlayer / MX Player**，并提供 **纯血鸿蒙（OpenHarmony）识别与「复制原画直链」兜底**。
 - **🔥 PT 自动刷流 & 刷时魔双模式引擎**：
   - **🚀 刷上传模式**：专追免费首发热门新种，支持高产保护、无 Peer 提前换血、用户看片自动让路；
-  - **✨ 刷时魔模式**：锁定 `10~50` 人免费老种甜蜜区（避开孤种 0 速陷阱），下完 0 上传永久保种，内置下载期 15/30 分钟断源快踢与 7 天防复抓黑名单，并实时对接站方真实每小时时魔；
-  - **🛡️ 家宽与账号护栏**：内置**每日全机上传上限（24h 00:00 自动重置，达标压至 1 KB/s 保活不掉时魔）**、**代理出口防风控保护**、**qB 家宽参数一键体检优化**，以及 **M-Team 每日 03:00 自动网页登录保活**（防 40 天删号）。
-- **📺 自动追剧订阅 & 磁盘健康巡检**：一键订阅连载剧集/番剧，新集发布自动补齐；内置磁盘 SMART 温度/健康监控与跨盘容量管理。
+  - **✨ 刷时魔模式**：默认锁定 `50~500` 人免费老种甜蜜区（单种 `5~100 GB`），下完 0 上传永久保种、满盘自动停手养老不删种，并实时对接站方真实每小时时魔；
+  - **🛡️ 家宽与账号护栏**：内置**低分享率防封号拦截（默认 0.30，免费/刷流不受影响）**、**每日全机上传上限（24h 00:00 自动重置，达标压至 1 KB/s 保活不掉时魔）**、**代理出口防风控保护**、**qB 家宽参数一键体检优化**，以及 **M-Team 每日 03:00 自动网页登录保活**（防 40 天删号）。
+- **📺 自动追剧订阅 · 内容分级锁 · 多端通知推送**：一键订阅连载剧集/番剧；支持 **6 位 PIN 码分级锁（L1 纯净模式 ↔ L2 完整模式）**；支持 **Bark（iOS）与 MeoW（安卓/鸿蒙）** 入库与告警消息推送；内置磁盘 SMART 温度/健康监控与跨盘容量管理。
 - **⚡ 零手改配置 & 网页一键升级**：首次打开自动弹出 5 步可视化向导，全程网页点选；新版本支持**多镜像源并发测速自动选源**、带实时速度与进度条的一键升级（支持随时取消与失败自动回滚）。
 
 ---
@@ -96,8 +96,8 @@ flowchart LR
     B -->|"智能挑种 / 自动追剧 / 刷流"| C["qBittorrent"]
     C -->|"下载中实时分片"| D["Streamer 边下边播"]
     C -->|"下载完成"| E[".seed_vault 硬链入库"]
-    E -->|"0 空间双份 · 改名不掉种"| F["Jellyfin 媒体库"]
-    D & F --> G["网页 / iPhone PWA / Infuse / Fileball / VLC"]
+    E -->|"0 空间双份 · 改名不掉种"| F["Jellyfin / Emby 媒体库"]
+    D & F --> G["网页 / PWA / Infuse / VidHub / mpvKt / VLC / 纯血鸿蒙直链"]
 ```
 
 ---
@@ -148,9 +148,9 @@ cd cinema-hub
 
 #### 方式 B：手动启动（两种接入模式）
 
-如果你习惯直接用 `docker compose` 命令，按是否已有 Jellyfin 选择一种：
+如果你习惯直接用 `docker compose` 命令，按是否已有 Jellyfin / Emby 选择一种：
 
-**模式一：完整 3 容器（`finder` + `streamer` + `jellyfin`）** — 适合还没装 Jellyfin 的用户
+**模式一：完整 3 容器（`finder` + `streamer` + `jellyfin`）** — 适合还没装媒体服务器的用户
 
 ```bash
 git clone https://github.com/THEysh/cinema-hub.git
@@ -168,17 +168,21 @@ $env:D1_ROOT="D:/media"; docker compose up -d
   2. 进入 **控制台 → 高级 → API 密钥 → `+`**，新建一把 API Key 复制备用。
 - 然后打开 Cinema Hub（影视助手）：`http://<你的IP>:8899`。
 
-**模式二：轻量 2 容器（`finder` + `streamer`）** — 适合已有 Jellyfin 的用户
+**模式二：轻量 2 容器（`finder` + `streamer`）** — 适合已有 **Jellyfin** 或 **Emby** 的用户
 
 ```bash
 mkdir cinema-hub && cd cinema-hub
 curl -fsSLO https://raw.githubusercontent.com/THEysh/cinema-hub/main/docker-compose.lite.yml
 
-# 把 /volume1/media 换成你的大容量硬盘目录：
+# 接入已有 Jellyfin 或 Emby（默认自动识别，也可加 MEDIA_SERVER_TYPE=emby / EMBY_URL=...）：
+# Linux / NAS（把 /volume1/media 换成你的大容量硬盘目录）：
 D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
+
+# Windows PowerShell：
+$env:D1_ROOT="D:/media"; docker compose -f docker-compose.lite.yml up -d
 ```
 
-- 启动后打开 Cinema Hub（影视助手）：`http://<你的IP>:44881`。
+- 启动后打开 Cinema Hub（影视助手）：`http://<你的IP>:44881`（向导或「管理中心 → 系统设置」中点击 **「自动检测」** 即可自动识别宿主机/局域网的 Jellyfin 或 Emby 服务）。
 
 ---
 
@@ -191,9 +195,9 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
    - 点击右上角 **「自动检测端口」**，系统会自动找到你的 qB 地址并填入；
    - 填好第 1 步设置的用户名和密码 → 点 **「测试连接」**；
    - 如果下方提示 qB 保存路径不一致，直接点 **「一键对齐保存路径」** 即可（宿主机原生 qB 会自动完成路径映射，无需手动折腾）。
-3. **连接 Jellyfin**：
-   - 模式一地址保持默认 `http://jellyfin:8096`，模式二填你现有 Jellyfin 的局域网地址；
-   - 粘贴 Jellyfin API Key → 点 **「测试连接」** 通过。
+3. **连接媒体服务器（Jellyfin / Emby）**：
+   - 模式一地址保持默认 `http://jellyfin:8096`，模式二可点 **「自动检测端口」** 或直接填写现有 Jellyfin / Emby 的局域网地址（服务类型默认 **「自动识别」**，也可手动切换 `Jellyfin` / `Emby`）；
+   - 粘贴控制台生成的 API Key → 点 **「测试连接」** 通过。
 4. **片源与刮削**：
    - **TMDB**：已内置公共体验 Key，直接就能显示海报和热榜（有空建议去 [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api) 免费申请一把自己的 Key）；
    - **M-Team（馒头 PT）**（向导与系统设置内均内置 **「📖 图文教程」** 弹窗）：
@@ -247,8 +251,9 @@ D1_ROOT=/volume1/media docker compose -f docker-compose.lite.yml up -d
    - 容器里的 `localhost` 指的是容器自己，不是你的电脑。请直接点 **「自动检测端口」**，或改成 `http://host.docker.internal:8080` / 电脑局域网 IP（如 `http://192.168.1.10:8080`）。
 2. **下载完成后没自动入库，或者占了双倍硬盘空间？**
    - 请确保 qB 的默认保存路径与 `D1_ROOT` 在**同一块物理硬盘**下的 `downloads` 目录；在开机向导或系统设置里点一下 **「测试连接」**，按提示点 **「一键对齐保存路径」** 即可。
-3. **手机（iPhone / Android）怎么用最方便？**
-   - iPhone 用 Safari 打开 Cinema Hub 地址 → 点底部「分享」→ **「添加到主屏幕」** 即可像独立 App 一样全屏使用；在影片详情页点击播放器切换按钮，可一键唤起 **Infuse / VidHub / Fileball / VLC / SenPlayer / mpv** 原画直放。
+3. **手机（iPhone / Android / 鸿蒙）怎么用最方便？**
+   - iPhone 用 Safari 打开 Cinema Hub 地址 → 点底部「分享」→ **「添加到主屏幕」** 即可像独立 App 一样全屏使用；
+   - 在影片详情页点击播放器切换按钮，iOS 可一键唤起 **Infuse / VidHub / Fileball / VLC / SenPlayer / Outplayer / nPlayer**，Android 可唤起 **mpvKt / Next Player / Nova / Just Player / Reex / VLC / VidHub / nPlayer / MX Player**，纯血鸿蒙（HarmonyOS NEXT）支持自动识别并提供 **VidHub / VLC / 复制原画直链**。
 4. **网页点「立即更新」拉镜像报错或很慢，或者开了 v2rayN 怕刷流扣机场流量？**
    - 网页一键更新内置**多源并发测速自动选源**（直连 GHCR + 国内加速源）；如本机开了 v2rayN 代理，请在 **Docker Desktop → Settings → Resources → Proxies** 中将上方 `Docker Desktop proxy` 设为 `Manual`（HTTP 与 HTTPS 均填 `http://127.0.0.1:10808`，Bypass 填 `localhost,127.0.0.1,.local`），下方 `Containers proxy` 保持 **`No proxy`**。
    - 在 **管理中心 → 刷流中心** 点击 **「v2rayN TUN 分流指南」**，可直接一键复制 4 条直连规则并实时验证出口。

@@ -17,7 +17,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, buildJellyfinApiKeysUrl, type SettingsTestResp } from '@/lib/api'
+import { api, buildJellyfinApiKeysUrl, isEmbyServer, mediaServerDisplayName, type SettingsTestResp } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -57,7 +57,7 @@ export function SettingsSection() {
   const [detectingQb, setDetectingQb] = useState(false)
   const [qbCandidates, setQbCandidates] = useState<Array<{ url: string; version?: string; latency_ms?: number }>>([])
   const [detectingJf, setDetectingJf] = useState(false)
-  const [jfCandidates, setJfCandidates] = useState<Array<{ url: string; server_name?: string; version?: string; is_builtin?: boolean }>>([])
+  const [jfCandidates, setJfCandidates] = useState<Array<{ url: string; server_type?: string; server_name?: string; version?: string; is_builtin?: boolean }>>([])
   const [detectingProxy, setDetectingProxy] = useState(false)
   const [proxyCandidates, setProxyCandidates] = useState<Array<{ url: string; label: string; port: number }>>([])
   const [pickerField, setPickerField] = useState<{ key: string; title: string } | null>(null)
@@ -138,15 +138,17 @@ export function SettingsSection() {
       const r = await api.detectJellyfin(form.jellyfin_url)
       if (r.found && r.found.length > 0) {
         setJfCandidates(r.found)
-        setVal('jellyfin_url', r.found[0].url)
+        const first = r.found[0]
+        setVal('jellyfin_url', first.url)
+        const kindLbl = first.server_type === 'emby' ? 'Emby' : 'Jellyfin'
         toast.success(
-          `已检测到 ${r.found.length} 个 Jellyfin 服务，已自动填入 ${r.found[0].url}${r.found[0].server_name ? ` (${r.found[0].server_name})` : ''}`,
+          `已检测到 ${r.found.length} 个媒体服务器，已自动填入 ${kindLbl} · ${first.url}${first.server_name ? ` (${first.server_name})` : ''}`,
         )
       } else {
-        toast.info(`已扫描 ${r.scanned} 个常见地址/端口（${r.elapsed_ms}ms），未发现 Jellyfin 服务`)
+        toast.info(`已扫描 ${r.scanned} 个常见地址/端口（${r.elapsed_ms}ms），未发现 Jellyfin / Emby 服务`)
       }
     } catch (e) {
-      toast.error((e as Error).message || '自动检测 Jellyfin 失败')
+      toast.error((e as Error).message || '自动检测媒体服务器失败')
     } finally {
       setDetectingJf(false)
     }
@@ -171,7 +173,15 @@ export function SettingsSection() {
     }
   }
 
-  const jfKeyPageUrl = buildJellyfinApiKeysUrl(form.jellyfin_url, form.jellyfin_public_url, portalQ.data)
+  const mediaType = (form.media_server_type || 'auto').toLowerCase()
+  const activeMediaEmby = isEmbyServer(portalQ.data, mediaType === 'auto' ? undefined : mediaType)
+  const activeMediaName = mediaServerDisplayName(portalQ.data, mediaType === 'auto' ? undefined : mediaType)
+  const jfKeyPageUrl = buildJellyfinApiKeysUrl(
+    form.jellyfin_url,
+    form.jellyfin_public_url,
+    portalQ.data,
+    mediaType === 'auto' ? undefined : mediaType,
+  )
 
   const saveAll = async () => {
     setSaving(true)
@@ -391,12 +401,12 @@ export function SettingsSection() {
           {renderTestResult('qb')}
         </section>
 
-        {/* Card 2: Jellyfin */}
+        {/* Card 2: Media Server (Jellyfin / Emby) */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 sm:p-5 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Film className="h-4 w-4 shrink-0 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-white whitespace-nowrap">Jellyfin 媒体服务器</h3>
+              <Film className={cn('h-4 w-4 shrink-0', activeMediaEmby ? 'text-emerald-400' : 'text-indigo-400')} />
+              <h3 className="text-sm font-semibold text-white whitespace-nowrap">媒体服务器（Jellyfin / Emby）</h3>
             </div>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="ghost" disabled={detectingJf} onClick={() => void runDetectJf()}>
@@ -409,17 +419,61 @@ export function SettingsSection() {
               </Button>
             </div>
           </div>
+
+          {/* Server Type Selector: auto / jellyfin / emby */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'auto', label: '自动识别' },
+                  { id: 'jellyfin', label: 'Jellyfin' },
+                  { id: 'emby', label: 'Emby' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVal('media_server_type', opt.id)}
+                  className={cn(
+                    'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                    mediaType === opt.id
+                      ? opt.id === 'emby'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200',
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {portalQ.data?.media_server?.type && (
+              <span className="text-[11px] text-slate-400">
+                当前运行：
+                <strong className={activeMediaEmby ? 'text-emerald-300' : 'text-indigo-300'}>
+                  {portalQ.data.media_server.display_name || activeMediaName}
+                  {portalQ.data.media_server.version ? ` ${portalQ.data.media_server.version}` : ''}
+                </strong>
+              </span>
+            )}
+          </div>
+
           {jfCandidates.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-              <span>发现多个 Jellyfin：</span>
+              <span>发现多个媒体服务器：</span>
               {jfCandidates.map((c) => (
                 <button
                   key={c.url}
                   type="button"
                   onClick={() => setVal('jellyfin_url', c.url)}
-                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
+                  className={cn(
+                    'rounded-md border px-2 py-0.5 cursor-pointer',
+                    c.server_type === 'emby'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                      : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300 hover:bg-indigo-500/20',
+                  )}
                 >
-                  {c.url}
+                  {c.server_type === 'emby' ? 'Emby' : 'Jellyfin'} · {c.url}
                   {c.is_builtin ? ' · 内置' : ''}
                   {c.server_name ? ` (${c.server_name})` : ''}
                 </button>
@@ -429,18 +483,22 @@ export function SettingsSection() {
           <div className="space-y-3">
             <div>
               <div className="mb-1 flex items-center justify-between">
-                <label className="text-[11px] text-slate-400">服务地址 (JELLYFIN_URL)</label>
+                <label className="text-[11px] text-slate-400">服务地址 (JELLYFIN_URL / EMBY_URL)</label>
                 <SourceTag source={sources.jellyfin_url} />
               </div>
-              <Input value={form.jellyfin_url || ''} onChange={(e) => setVal('jellyfin_url', e.target.value)} placeholder="http://jellyfin:8096" />
+              <Input
+                value={form.jellyfin_url || ''}
+                onChange={(e) => setVal('jellyfin_url', e.target.value)}
+                placeholder={activeMediaEmby ? 'http://emby:8096 或 http://192.168.1.10:8096' : 'http://jellyfin:8096'}
+              />
               <p className="mt-1 text-[10px] text-slate-500">
-                Docker 内请填服务名（如 <code className="text-slate-300">http://jellyfin:8096</code>）或宿主机地址（<code className="text-slate-300">http://host.docker.internal:端口</code> / 局域网 IP），可点上方「自动检测」。
+                支持 Jellyfin 与 Emby（默认端口 8096）；Docker 内填服务名或宿主机地址（<code className="text-slate-300">http://host.docker.internal:端口</code> / 局域网 IP），可点上方「自动检测」。
               </p>
             </div>
             <div>
-              {renderSecretInput('jellyfin_api_key', 'Jellyfin API Key', '粘贴 Jellyfin 控制台生成的 API Key')}
+              {renderSecretInput('jellyfin_api_key', `${activeMediaName} API Key`, `粘贴 ${activeMediaName} 控制台生成的 API Key`)}
               <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-500">
-                <span>在 Jellyfin 控制台 → 高级 → API 密钥 中点「+」新建并复制。</span>
+                <span>在 {activeMediaName} 控制台 → 高级 → API 密钥 中点「+」新建并复制。</span>
                 <a
                   href={jfKeyPageUrl}
                   target="_blank"

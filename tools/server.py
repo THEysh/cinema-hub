@@ -6420,15 +6420,24 @@ def _jf_norm(s):
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (s or "").lower())
 
 
+def _media_client():
+    import media_server as _ms
+    return _ms.make_client(
+        organizer.JF_URL,
+        organizer.JF_KEY,
+        configured_type=os.environ.get("MEDIA_SERVER_TYPE", "auto"),
+    )
+
+
 def jf_server_id():
-    """Jellyfin 的 serverId（深链里要带，不然 web 端不知道该连哪个服务器）。"""
+    """Jellyfin / Emby 的 serverId（深链里要带，不然 web 端不知道该连哪个服务器）。"""
     if _JF_SID["id"] and time.time() - _JF_SID["ts"] < 3600:
         return _JF_SID["id"]
+    sid = ""
     try:
-        with urllib.request.urlopen(organizer.JF_URL + "/System/Info/Public",
-                                    timeout=3) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))
-        sid = str((d or {}).get("Id") or "")
+        import media_server as _ms
+        fp = _ms.fingerprint_server(organizer.JF_URL, timeout=3)
+        sid = str((fp or {}).get("server_id") or "")
     except Exception:                  # noqa: BLE001 —— 拿不到就让前端落首页
         sid = ""
     if sid:
@@ -6504,12 +6513,7 @@ def _jf_api_get(path, timeout=4):
     if not organizer.JF_KEY:
         return None
     try:
-        req = urllib.request.Request(
-            organizer.JF_URL + path,
-            headers={"Authorization": 'MediaBrowser Token="%s"' % organizer.JF_KEY},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "ignore"))
+        return _media_client().request_json(path, timeout=timeout)
     except Exception:                  # noqa: BLE001
         return None
 
@@ -9665,12 +9669,15 @@ class Handler(BaseHTTPRequestHandler):
                 ip_jf = "http://%s:%d" % (host_fmt, HOST_PORT_JELLYFIN)
             pub_jf = custom_jf or public_from_host(raw_host, proto) or ip_jf
             pub_qb = custom_qb or public_from_host(raw_host, proto, LINK_SWAP_QB)
+            import media_server as _ms
             import tier_guard
             _tstate = tier_guard.tier_state_for_handler(self)
+            _ms_meta = _ms.detected_meta(organizer.JF_URL, os.environ.get("MEDIA_SERVER_TYPE", "auto"))
             self._json({"jellyfin": HOST_PORT_JELLYFIN,
                         "qbittorrent": HOST_PORT_QB,
                         "streamer": HOST_PORT_STREAMER,
                         "jellyfin_url": (custom_jf or (pub_jf if pub else lan_jf)),
+                        "media_server": _ms_meta,
                         "qb_url": (custom_qb or (pub_qb if pub else lan_qb)),
                         "scope_src": client_scope_detail(self)[1],
                         "stream_same": STREAM_VIA_FINDER,
@@ -10824,8 +10831,10 @@ class Handler(BaseHTTPRequestHandler):
                 base_root = "http://%s:%s" % (host, HOST_PORT_JELLYFIN)
             base = base_root + "/web/"
 
+            import media_server as _ms
+            _mc = _media_client()
             sid = jf_server_id()
-            iid = jf_direct_id if re.match(r"^[0-9a-fA-F]{16,64}$", jf_direct_id) else ""
+            iid = jf_direct_id if _ms.is_valid_item_id(jf_direct_id) else ""
             if not iid:
                 iid = jf_find_item_smart(title=t, year=y, tmdb_id=tmdb, kind=kind, media_path=mpath)
             if not iid and t:
@@ -10838,12 +10847,11 @@ class Handler(BaseHTTPRequestHandler):
                     if iid:
                         t = guess
             if iid:
-                url = base + "#/details?id=%s&serverId=%s" % (iid, sid)
+                url = _mc.web_item_url(base_root, iid, sid)
             elif t:
-                url = base + "#/search?query=%s&serverId=%s" % (
-                    urllib.parse.quote(t), sid)
+                url = _mc.web_search_url(base_root, t, sid)
             else:
-                url = base + "#/home"
+                url = _mc.web_home_url(base_root)
             self.send_response(302)
             self.send_header("Location", url)
             self.send_header("Content-Length", "0")
@@ -10912,14 +10920,16 @@ class Handler(BaseHTTPRequestHandler):
                     jid = rest_parts[0].strip()
                 if len(rest_parts) > 1:
                     url_fname = urllib.parse.unquote(rest_parts[1]).strip()
-            if not re.match(r"^[0-9a-fA-F]{16,64}$", jid) or not organizer.JF_KEY:
+            import media_server as _ms
+            if not _ms.is_valid_item_id(jid) or not organizer.JF_KEY:
                 self._send(404, "找不到视频", "text/plain; charset=utf-8", cache="no-store")
                 return
+            _mc = _media_client()
             u = urllib.parse.urlparse(organizer.JF_URL)
             jhost = u.hostname or "jellyfin"
             jport = u.port or (443 if u.scheme == "https" else 8096)
             method = "HEAD" if getattr(self, "_head", False) else "GET"
-            hdrs = {"Authorization": 'MediaBrowser Token="%s"' % organizer.JF_KEY}
+            hdrs = _mc.auth_headers()
             for k in ("Range", "If-Range", "If-None-Match", "If-Modified-Since"):
                 v = self.headers.get(k)
                 if v:
@@ -10933,7 +10943,7 @@ class Handler(BaseHTTPRequestHandler):
                     else http.client.HTTPConnection(jhost, jport, timeout=STREAM_PROXY_TIMEOUT))
             headers_sent = False
             try:
-                conn.request(method, f"/Videos/{jid}/stream?static=true", headers=hdrs)
+                conn.request(method, _mc.stream_path(jid), headers=hdrs)
                 r = conn.getresponse()
                 self.send_response(r.status, r.reason)
                 ct = (r.getheader("Content-Type") or "").strip()
@@ -10988,15 +10998,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/jf/poster":
-            # 兜底海报：对 Jellyfin 中没有 TMDB ID 的电影/剧集，直接代理 Jellyfin 自身主海报
+            # 兜底海报：对 Jellyfin / Emby 中没有 TMDB ID 的电影/剧集，直接代理媒体服务器自身主海报
+            import media_server as _ms
             jid = (qs.get("id") or [""])[0].strip()
-            if not re.match(r"^[0-9a-fA-F]{16,64}$", jid) or not organizer.JF_KEY:
+            if not _ms.is_valid_item_id(jid) or not organizer.JF_KEY:
                 self._send(404, "没有海报", "text/plain; charset=utf-8", cache="no-store")
                 return
             try:
+                _mc = _media_client()
                 req = urllib.request.Request(
-                    f"{organizer.JF_URL}/Items/{jid}/Images/Primary?maxWidth=400&quality=88",
-                    headers={"Authorization": 'MediaBrowser Token="%s"' % organizer.JF_KEY},
+                    _mc.poster_url(jid, width=400, quality=88),
+                    headers=_mc.auth_headers(),
                 )
                 with urllib.request.urlopen(req, timeout=5) as r:
                     data = r.read()
@@ -11023,12 +11035,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not (jf_fb and organizer.JF_URL and organizer.JF_KEY):
                     return False
                 try:
-                    jurl = (organizer.JF_URL.rstrip("/")
-                            + "/Items/%s/Images/Primary?fillWidth=420&quality=88"
-                            % urllib.parse.quote(jf_fb))
+                    _mc = _media_client()
                     jreq = urllib.request.Request(
-                        jurl,
-                        headers={"Authorization": f'MediaBrowser Token="{organizer.JF_KEY}"'},
+                        _mc.poster_url(jf_fb, width=420, quality=88),
+                        headers=_mc.auth_headers(),
                     )
                     with urllib.request.urlopen(jreq, timeout=5) as jr:
                         jdata = jr.read()
@@ -13483,9 +13493,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(resp)
                 return
             if kind == "jf":
+                import media_server as _ms
                 jid = str(payload.get("id") or "").strip()
-                if not re.match(r"^[0-9a-fA-F]{16,64}$", jid):
-                    self._json({"ok": False, "error": "无效的 Jellyfin 条目 ID"}, 400)
+                if not _ms.is_valid_item_id(jid):
+                    self._json({"ok": False, "error": "无效的媒体服务器条目 ID"}, 400)
                     return
                 season_arg = payload.get("season")
                 episode_arg = payload.get("episode")

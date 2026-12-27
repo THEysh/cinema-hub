@@ -587,9 +587,9 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-white">3. 连接 Jellyfin 媒体服务器</h3>
+                  <h3 className="text-sm font-semibold text-white">3. 连接媒体服务器（Jellyfin / Emby）</h3>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    在 Jellyfin 控制台 → API 密钥 中新建一把密钥填入即可同步片库与直连播放。
+                    支持 Jellyfin 与 Emby：在控制台 → API 密钥 中新建一把密钥填入即可同步片库与直连播放。
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -612,6 +612,32 @@ export function SetupWizardModal({ open, onOpenChange, initialData }: SetupWizar
                     测试连接
                   </Button>
                 </div>
+              </div>
+
+              <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16] p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'auto', label: '自动识别' },
+                    { id: 'jellyfin', label: 'Jellyfin' },
+                    { id: 'emby', label: 'Emby' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setVal('media_server_type', opt.id)}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer',
+                      (form.media_server_type || 'auto') === opt.id
+                        ? opt.id === 'emby'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200',
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               {jfCandidates.length > 1 && (

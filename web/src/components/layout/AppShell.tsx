@@ -20,7 +20,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, resolvePortalUrls } from '@/lib/api'
+import { api, isEmbyServer, mediaServerDisplayName, resolvePortalUrls } from '@/lib/api'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
@@ -211,6 +211,8 @@ export function AppShell() {
   const lanUrl = (pingQ.data?.lan_url || '').trim()
   const lanDisplay = lanUrl.replace(/^https?:\/\//i, '')
   const portalUrls = resolvePortalUrls(portalQ.data)
+  const mediaLabel = mediaServerDisplayName(portalQ.data)
+  const isEmby = isEmbyServer(portalQ.data)
 
   const copyLanUrl = async () => {
     if (!lanUrl) return
@@ -321,8 +323,8 @@ export function AppShell() {
               className="flex items-center justify-between rounded-lg px-3 py-2 text-xs text-slate-300 transition-colors hover:bg-white/[0.06] hover:text-white"
             >
               <span className="flex items-center gap-2">
-                <Flame className="h-3.5 w-3.5 text-indigo-400" />
-                打开 Jellyfin
+                <Flame className={cn('h-3.5 w-3.5', isEmby ? 'text-emerald-400' : 'text-indigo-400')} />
+                打开 {mediaLabel}
               </span>
               <ExternalLink className="h-3 w-3 opacity-60" />
             </a>
@@ -414,9 +416,12 @@ export function AppShell() {
                 href={portalUrls.jellyfin}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hidden min-[430px]:inline-flex md:hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/[0.09] bg-white/[0.04] px-2 py-1.5 text-[11px] text-indigo-300 min-h-[34px]"
+                className={cn(
+                  'hidden min-[430px]:inline-flex md:hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/[0.09] bg-white/[0.04] px-2 py-1.5 text-[11px] min-h-[34px]',
+                  isEmby ? 'text-emerald-300' : 'text-indigo-300',
+                )}
               >
-                Jellyfin
+                {mediaLabel}
               </a>
             )}
             {scope === 'lan' && lanUrl && (

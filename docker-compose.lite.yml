@@ -1,7 +1,8 @@
-# Cinema Hub 轻量接入模式（适合 NAS 上已有 qBittorrent 与 Jellyfin 的玩家）
+# Cinema Hub 轻量接入模式（适合 NAS 上已有 qBittorrent 与 Jellyfin / Emby 的玩家）
 # 免 .env 开箱即用：
 #   docker compose -f docker-compose.lite.yml up -d
 # 启动后访问 http://<你的IP>:44881，首次打开自动弹出 Web 配置向导！
+# （支持 Jellyfin 与 Emby，向导或系统设置可自动识别，也可用 MEDIA_SERVER_TYPE=emby 指定）
 # （可选：设置环境变量 D1_ROOT=/volume1/media 指定宿主机媒体目录，默认挂载 ./data）
 
 services:
@@ -21,8 +22,9 @@ services:
       - QB_URL=${QB_URL:-http://host.docker.internal:8080}
       - QB_USER=${QB_USER:-admin}
       - QB_PASS=${QB_PASS:-}
-      - JELLYFIN_URL=${JELLYFIN_URL:-http://host.docker.internal:8096}
-      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - MEDIA_SERVER_TYPE=${MEDIA_SERVER_TYPE:-auto}
+      - JELLYFIN_URL=${JELLYFIN_URL:-${EMBY_URL:-http://host.docker.internal:8096}}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-${EMBY_API_KEY:-}}
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - MTEAM_API_KEY=${MTEAM_API_KEY:-}
       - FINDER_USER=${FINDER_USER:-}

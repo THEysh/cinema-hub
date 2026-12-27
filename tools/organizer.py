@@ -6973,11 +6973,23 @@ def scan_once(force=False):
     return added
 
 
+def _ms_req(path, method="GET", data=None, extra_headers=None):
+    """构造兼容 Jellyfin 与 Emby 的统一 HTTP 请求（自动适配 /emby 前缀与 X-Emby-Token）。"""
+    import media_server as _ms
+    mc = _ms.make_client(JF_URL, JF_KEY, configured_type=os.environ.get("MEDIA_SERVER_TYPE", "auto"))
+    return urllib.request.Request(
+        mc.api_url(path),
+        data=data,
+        method=method,
+        headers=mc.auth_headers(extra_headers),
+    )
+
+
 def notify_jellyfin(force=False):
-    """通知 Jellyfin 刷新媒体库，JF_REFRESH_GAP 秒内最多一次。
+    """通知 Jellyfin / Emby 刷新媒体库，JF_REFRESH_GAP 秒内最多一次。
 
     被节流或请求失败时记下 pending，主循环会在窗口放开后自动补发，
-    避免出现「入库成功了、Jellyfin 却一直不刷新」的漏刷。
+    避免出现「入库成功了、媒体服务器却一直不刷新」的漏刷。
     """
     if not JF_KEY:
         return False
@@ -6986,9 +6998,7 @@ def notify_jellyfin(force=False):
         _jf_pending["flag"] = True
         return False
     try:
-        req = urllib.request.Request(
-            JF_URL + "/Library/Refresh", data=b"", method="POST",
-            headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"'})
+        req = _ms_req("/Library/Refresh", method="POST", data=b"")
         with OPENER.open(req, timeout=15) as resp:
             resp.read()
         with _lock:                 # 快照必须在锁内取，否则可能写到旧状态
@@ -7287,9 +7297,8 @@ def jf_sync_library_paths(force=False):
     sig = (tuple(sorted(want)), prune_roots)
     if not force and _JF_LIB_SIG["sig"] == sig:
         return 0                       # 盘配置没变，本进程已同步过，零请求
-    hdrs = {"Authorization": f'MediaBrowser Token="{JF_KEY}"'}
     try:
-        req = urllib.request.Request(JF_URL + "/Library/VirtualFolders", headers=hdrs)
+        req = _ms_req("/Library/VirtualFolders")
         with OPENER.open(req, timeout=15) as resp:
             folders = json.loads(resp.read().decode("utf-8") or "[]")
     except Exception as exc:  # noqa: BLE001
@@ -7332,9 +7341,12 @@ def jf_sync_library_paths(force=False):
                 continue
             try:
                 body = json.dumps({"Name": name, "Path": jf}).encode("utf-8")
-                req = urllib.request.Request(
-                    JF_URL + "/Library/VirtualFolders/Paths", data=body, method="POST",
-                    headers={**hdrs, "Content-Type": "application/json"})
+                req = _ms_req(
+                    "/Library/VirtualFolders/Paths",
+                    method="POST",
+                    data=body,
+                    extra_headers={"Content-Type": "application/json"},
+                )
                 with OPENER.open(req, timeout=15) as resp:
                     resp.read()
                 added += 1
@@ -7355,9 +7367,7 @@ def jf_sync_library_paths(force=False):
                     continue
                 try:
                     qs = urllib.parse.urlencode({"name": name, "path": loc, "refreshLibrary": "false"})
-                    req = urllib.request.Request(
-                        JF_URL + "/Library/VirtualFolders/Paths?" + qs,
-                        method="DELETE", headers=hdrs)
+                    req = _ms_req("/Library/VirtualFolders/Paths?" + qs, method="DELETE")
                     with OPENER.open(req, timeout=15) as resp:
                         resp.read()
                     removed += 1
@@ -7457,8 +7467,7 @@ def jf_ghost_scan():
              "&EnableTotalRecordCount=false&ImageTypeLimit=0"
              "&CollapseBoxSetItems=false"
              "&IncludeItemTypes=" + JF_GHOST_TYPES)
-        req = urllib.request.Request(
-            JF_URL + q, headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"'})
+        req = _ms_req(q)
         with OPENER.open(req, timeout=45) as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception as exc:  # noqa: BLE001
@@ -7588,9 +7597,7 @@ def jf_purge_missing(dry_run=False, cap=None):
         if not iid:
             continue
         try:
-            dreq = urllib.request.Request(
-                f"{JF_URL}/Items/{iid}", method="DELETE",
-                headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"'})
+            dreq = _ms_req(f"/Items/{iid}", method="DELETE")
             with OPENER.open(dreq, timeout=20) as resp:
                 resp.read()
             deleted.append(nm)
@@ -7648,8 +7655,7 @@ def jf_items(force=False):
     q = ("/Items?Recursive=true&Limit=20000&IncludeItemTypes=Movie,Series"
          "&Fields=Path,ProviderIds,ProductionYear")
     try:
-        req = urllib.request.Request(
-            JF_URL + q, headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"'})
+        req = _ms_req(q)
         with OPENER.open(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
     except Exception:                  # noqa: BLE001 —— Jellyfin 不可达就当没有
@@ -7699,10 +7705,12 @@ def jf_remote_search(kind, name, year="", item_id=""):
             pass
     body = json.dumps({"SearchInfo": info, "ItemId": item_id or ""}).encode()
     try:
-        req = urllib.request.Request(
-            JF_URL + "/Items/RemoteSearch/" + typ, data=body, method="POST",
-            headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"',
-                     "Content-Type": "application/json"})
+        req = _ms_req(
+            "/Items/RemoteSearch/" + typ,
+            method="POST",
+            data=body,
+            extra_headers={"Content-Type": "application/json"},
+        )
         with OPENER.open(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore") or "[]")
     except Exception:                  # noqa: BLE001
@@ -7719,11 +7727,12 @@ def jf_apply_identify(item_id, result):
     """
     body = json.dumps(result or {}).encode()
     try:
-        req = urllib.request.Request(
-            JF_URL + f"/Items/RemoteSearch/Apply/{item_id}?replaceAllImages=false",
-            data=body, method="POST",
-            headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"',
-                     "Content-Type": "application/json"})
+        req = _ms_req(
+            f"/Items/RemoteSearch/Apply/{item_id}?replaceAllImages=false",
+            method="POST",
+            data=body,
+            extra_headers={"Content-Type": "application/json"},
+        )
         with OPENER.open(req, timeout=20) as resp:
             resp.read()
     except Exception as exc:           # noqa: BLE001
@@ -7796,9 +7805,7 @@ def jf_refresh_item(item_id, want_tmdb="", wait=15.0):
     q = ("/Items/%s/Refresh?metadataRefreshMode=FullRefresh"
          "&imageRefreshMode=Default&replaceAllMetadata=false&replaceAllImages=false")
     try:
-        req = urllib.request.Request(
-            JF_URL + (q % item_id), data=b"", method="POST",
-            headers={"Authorization": f'MediaBrowser Token="{JF_KEY}"'})
+        req = _ms_req(q % item_id, method="POST", data=b"")
         with OPENER.open(req, timeout=15) as resp:
             resp.read()
     except Exception as exc:           # noqa: BLE001
