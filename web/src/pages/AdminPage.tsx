@@ -1,19 +1,20 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Flame, HardDrive, Layers, Loader2, ShieldCheck, Sliders } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import { ErrorBoundary, lazyWithRetry } from '@/components/shared/ErrorBoundary'
 
-const DisksSection = lazy(() => import('@/components/admin/DisksSection').then((m) => ({ default: m.DisksSection })))
-const ResourcesSection = lazy(() =>
+const DisksSection = lazyWithRetry(() => import('@/components/admin/DisksSection').then((m) => ({ default: m.DisksSection })))
+const ResourcesSection = lazyWithRetry(() =>
   import('@/components/admin/ResourcesSection').then((m) => ({ default: m.ResourcesSection })),
 )
-const BrushSection = lazy(() => import('@/components/admin/BrushSection').then((m) => ({ default: m.BrushSection })))
-const MteamCardsSection = lazy(() =>
+const BrushSection = lazyWithRetry(() => import('@/components/admin/BrushSection').then((m) => ({ default: m.BrushSection })))
+const MteamCardsSection = lazyWithRetry(() =>
   import('@/components/admin/MteamCardsSection').then((m) => ({ default: m.MteamCardsSection })),
 )
-const SettingsSection = lazy(() =>
+const SettingsSection = lazyWithRetry(() =>
   import('@/components/admin/SettingsSection').then((m) => ({ default: m.SettingsSection })),
 )
 
@@ -136,13 +137,15 @@ export function AdminPage() {
         </div>
       </div>
 
-      <Suspense fallback={<SectionFallback />}>
-        {tab === 'disks' && <DisksSection />}
-        {tab === 'resources' && <ResourcesSection />}
-        {tab === 'brush' && <BrushSection />}
-        {tab === 'cards' && <MteamCardsSection />}
-        {tab === 'settings' && <SettingsSection />}
-      </Suspense>
+      <ErrorBoundary resetKey={tab} compact>
+        <Suspense fallback={<SectionFallback />}>
+          {tab === 'disks' && <DisksSection />}
+          {tab === 'resources' && <ResourcesSection />}
+          {tab === 'brush' && <BrushSection />}
+          {tab === 'cards' && <MteamCardsSection />}
+          {tab === 'settings' && <SettingsSection />}
+        </Suspense>
+      </ErrorBoundary>
     </div>
   )
 }

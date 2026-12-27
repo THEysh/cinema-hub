@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -12,6 +12,7 @@ import {
   Film,
   Flame,
   HardDrive,
+  Loader2,
   Lock,
   PlayCircle,
   Search,
@@ -26,6 +27,7 @@ import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
 import { DownloadDrawer } from '@/components/downloads/DownloadDrawer'
 import { SetupWizardModal } from '@/components/settings/SetupWizardModal'
+import { ErrorBoundary } from '@/components/shared/ErrorBoundary'
 import { RatioGuardModal } from '@/components/shared/RatioGuardModal'
 import { useTier } from '@/components/shared/TierProvider'
 import { Badge } from '@/components/ui/badge'
@@ -540,9 +542,20 @@ export function AppShell() {
           </div>
         )}
 
-        {/* Page Outlet */}
+        {/* Page Outlet (wrapped in ErrorBoundary + Suspense so sidebar/topbar never blank out) */}
         <main className="flex-1 px-3.5 py-4 pb-24 md:px-6 md:py-6 md:pb-10 lg:px-7 max-w-[1440px] w-full mx-auto">
-          <Outlet />
+          <ErrorBoundary resetKey={routeKey} compact>
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-2 py-20 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+                  正在加载页面…
+                </div>
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
