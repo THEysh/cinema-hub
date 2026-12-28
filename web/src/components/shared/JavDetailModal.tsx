@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, apiUrl } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { ModalShell } from '@/components/ui/ModalShell'
@@ -107,12 +108,9 @@ export function JavDetailModal({ code, onClose }: JavDetailModalProps) {
   }, [previewIdx, code])
 
   const copyCode = async (txt: string) => {
-    try {
-      await navigator.clipboard.writeText(txt)
-      toast.success(`已复制番号 ${txt}`)
-    } catch {
-      toast.info(txt)
-    }
+    const ok = await copyTextSafe(txt)
+    if (ok) toast.success(`已复制番号 ${txt}`)
+    else toast.info(txt)
   }
 
   const jumpSearch = (q: string) => {

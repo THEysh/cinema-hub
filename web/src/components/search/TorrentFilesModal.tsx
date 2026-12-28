@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, splitCategoryPath, type MetaItem, type TorrentFileItem } from '@/lib/api'
 import { fileMatchesIntent, type SearchIntent } from '@/lib/episodeIntent'
 import { cn, fmtBytes } from '@/lib/utils'
@@ -1055,8 +1056,10 @@ export function TorrentFilesModal({ target, intent, onClose, onQueued }: Torrent
                   size="xs"
                   variant="secondary"
                   onClick={() => {
-                    navigator.clipboard?.writeText(namePeek.name)
-                    toast.success('已复制文件名')
+                    void copyTextSafe(namePeek.name).then((ok) => {
+                      if (ok) toast.success('已复制文件名')
+                      else toast.error('复制失败')
+                    })
                   }}
                 >
                   <Copy className="h-3.5 w-3.5" />

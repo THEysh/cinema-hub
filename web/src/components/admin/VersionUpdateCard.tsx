@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, type SystemUpdateJob } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -183,12 +184,9 @@ export function VersionUpdateCard() {
   }
 
   const copyCmd = async (cmd: string) => {
-    try {
-      await navigator.clipboard.writeText(cmd)
-      toast.success('更新命令已复制到剪贴板')
-    } catch {
-      toast.error('复制失败，请手动选中复制')
-    }
+    const ok = await copyTextSafe(cmd)
+    if (ok) toast.success('更新命令已复制到剪贴板')
+    else toast.error('复制失败，请手动选中复制')
   }
 
   const curVer = data?.current_version || '2.6.3'

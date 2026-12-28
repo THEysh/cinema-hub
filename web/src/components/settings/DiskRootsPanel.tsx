@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, type DiskItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -143,12 +144,9 @@ export function DiskRootsPanel({
   const editBareSuggestion = suggestSafeDrivePath(editPath)
 
   const copyCmd = async (txt: string) => {
-    try {
-      await navigator.clipboard.writeText(txt)
-      toast.success('已复制应用命令')
-    } catch {
-      toast.info(txt)
-    }
+    const ok = await copyTextSafe(txt)
+    if (ok) toast.success('已复制应用命令')
+    else toast.info(txt)
   }
 
   const startEdit = (d: DiskItem) => {

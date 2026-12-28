@@ -12,6 +12,7 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Copy, KeyRound, Loader2, Lock, ShieldCheck, Terminal, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -364,10 +365,10 @@ export function TierProvider({ children }: { children: ReactNode }) {
                         <button
                           type="button"
                           onClick={() => {
-                            navigator.clipboard
-                              ?.writeText(CLI_RESET_CMD)
-                              .then(() => toast.success('已复制重置命令'))
-                              .catch(() => toast.error('复制失败'))
+                            void copyTextSafe(CLI_RESET_CMD).then((ok) => {
+                              if (ok) toast.success('已复制重置命令')
+                              else toast.error('复制失败')
+                            })
                           }}
                           className="mt-0.5 shrink-0 text-slate-400 hover:text-white cursor-pointer"
                           title="复制命令"

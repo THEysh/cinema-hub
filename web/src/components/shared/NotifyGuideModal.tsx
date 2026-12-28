@@ -1,5 +1,6 @@
 import { AlertTriangle, Bell, CheckCircle2, Copy, ExternalLink, Sparkles, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { ModalShell } from '@/components/ui/ModalShell'
 import barkIcon from '@/assets/bark-icon.jpg'
 import meowIcon from '@/assets/meow-icon.ico'
@@ -10,10 +11,10 @@ interface NotifyGuideModalProps {
 }
 
 function copyHint(text: string, label: string) {
-  navigator.clipboard
-    ?.writeText(text)
-    .then(() => toast.success(`已复制 ${label}`))
-    .catch(() => toast.error('复制失败，请手动复制'))
+  void copyTextSafe(text).then((ok) => {
+    if (ok) toast.success(`已复制 ${label}`)
+    else toast.error('复制失败，请手动复制')
+  })
 }
 
 export function NotifyGuideModal({ open, onOpenChange }: NotifyGuideModalProps) {

@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { api, type DiskItem, type SmartDisk } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -284,12 +285,9 @@ export function DisksSection() {
                 size="xs"
                 onClick={async () => {
                   const cmd = disksQ.data?.apply_cmd || '.\\apply-disks.bat'
-                  try {
-                    await navigator.clipboard.writeText(cmd)
-                    toast.success(`已复制：${cmd}`)
-                  } catch {
-                    toast.info(cmd)
-                  }
+                  const ok = await copyTextSafe(cmd)
+                  if (ok) toast.success(`已复制：${cmd}`)
+                  else toast.info(cmd)
                 }}
               >
                 <Copy className="h-3.5 w-3.5" />

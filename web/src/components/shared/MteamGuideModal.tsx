@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Copy, KeyRound, ShieldCheck, Smartphone, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { ModalShell } from '@/components/ui/ModalShell'
 
 interface MteamGuideModalProps {
@@ -8,10 +9,10 @@ interface MteamGuideModalProps {
 }
 
 function copyHint(text: string, label: string) {
-  navigator.clipboard
-    ?.writeText(text)
-    .then(() => toast.success(`已复制 ${label}`))
-    .catch(() => toast.error('复制失败，请手动复制'))
+  void copyTextSafe(text).then((ok) => {
+    if (ok) toast.success(`已复制 ${label}`)
+    else toast.error('复制失败，请手动复制')
+  })
 }
 
 export function MteamGuideModal({ open, onOpenChange }: MteamGuideModalProps) {

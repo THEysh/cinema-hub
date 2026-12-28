@@ -5,46 +5,30 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  BookmarkCheck,
   ChevronDown,
   ChevronUp,
   Clock,
-  Film,
-  Flame,
-  FolderInput,
   Gauge,
   Globe,
   HardDrive,
   Info,
-  KeyRound,
-  ListChecks,
-  Pause,
-  Play,
   RefreshCw,
   ScrollText,
-  Settings2,
   ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Star,
-  Trash2,
-  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyTextSafe } from '@/lib/clipboard'
 import { V2raySplitGuidePanel } from '@/components/shared/V2raySplitGuidePanel'
 import {
   api,
-  posterUrl,
   streamMetaBatch,
   type BrushGcResp,
-  type BrushItem,
   type MetaItem,
   type SearchRow,
   type TmdbItem,
 } from '@/lib/api'
 import { parseTorrentTags } from '@/lib/torrentTags'
-import { parseAdultTags } from '@/lib/adultTags'
-import { cn, fmtBytes, fmtSpeed, qbStateLabel } from '@/lib/utils'
+import { cn, fmtBytes, fmtSpeed } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -52,17 +36,12 @@ import { MediaDetailModal } from '@/components/media/MediaDetailModal'
 import { JavDetailModal } from '@/components/shared/JavDetailModal'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
 import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
-import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { BrushAccountHeader } from './BrushAccountHeader'
+import { BrushStrategyPanel } from './BrushStrategyPanel'
+import { BrushActiveList } from './BrushActiveList'
 import { BrushQbTunePanel } from './BrushQbTunePanel'
 import { BrushCandidatePool } from './BrushCandidatePool'
-import {
-  SpeedChart,
-  TRAFFIC_UNITS,
-  type TrafficUnit,
-  fmtTrafficUnit,
-  clampPct,
-  KEEP_STATE_META,
-} from './BrushSpeedChart'
+import { SpeedChart, TRAFFIC_UNITS, type TrafficUnit } from './BrushSpeedChart'
 
 export function BrushSection() {
   const qc = useQueryClient()
@@ -798,22 +777,10 @@ export function BrushSection() {
     })
   }
 
-  const renderActiveBadge = (it: BrushItem) => {
-    const pct = clampPct(it.progress)
-    if (it.hold === 'free_over') return <Badge variant="danger">免费已过·已扣停</Badge>
-    if (it.keep) return <Badge variant="warn">保留转正中</Badge>
-    if (it.paused) return <Badge variant="warn">已暂停</Badge>
-    if (pct >= 99.9) return <Badge variant="ok">做种上传中</Badge>
-    return <Badge variant="primary">{qbStateLabel(it.state)}</Badge>
-  }
-
   const copyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast.success(`已复制：${label}`)
-    } catch {
-      toast.error('复制失败，请手动选中复制')
-    }
+    const ok = await copyTextSafe(text)
+    if (ok) toast.success(`已复制：${label}`)
+    else toast.error('复制失败，请手动选中复制')
   }
 
   const net = st?.net
@@ -1073,291 +1040,37 @@ export function BrushSection() {
       {/* Main Dashboard Card */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111520]/90 p-5 shadow-lg shadow-black/25 space-y-5">
         {/* Top Row: Engine Control + Account/Traffic + Keepalive */}
-        <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-[minmax(0,3.6fr)_minmax(0,6.4fr)_minmax(0,2fr)]">
-          {/* 1. Engine Control Card */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
-                  <Flame className={cn('h-4 w-4', enabled ? 'text-amber-400' : 'text-slate-500')} />
-                  自动刷流引擎
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {st?.config?.brush_mode === 'archive' && <Badge variant="primary">刷流并入库</Badge>}
-                  <Badge variant={enabled ? 'ok' : 'muted'}>{enabled ? '自动运行中' : '已暂停'}</Badge>
-                </div>
-              </div>
-              <p className="text-[11px] leading-relaxed text-slate-400">
-                {enabled
-                  ? st?.config?.brush_mode === 'archive'
-                    ? `刷流并入库模式：自动抢首发免费种（并发 ${st?.config?.max_active ?? 2} 个），下完后立即按分区默认位置同盘零拷贝入库，qB 继续做种，盘满前自动暂停拉新。`
-                    : st?.config?.recycle_goal === 'bonus'
-                      ? `刷时魔模式：专捞 ${st?.config?.bonus_min_seeders ?? 50}~${st?.config?.bonus_max_seeders ?? 500} 人免费老种（并发 ${st?.config?.max_active ?? 2} 个），下完 0 上传永久保种，满盘后自动停手养老不删种。`
-                      : `刷上传模式：自动抢首发免费热种（并发 ${st?.config?.max_active ?? 2} 个，下完转做种不占名额），红海低速自动换血，保种满 ${st?.config?.keep_hours ?? 24}h 自动清理。`
-                  : `已暂停未完成下载${st?.paused_count ? `（${st.paused_count} 个）` : ''}，已下完的种子继续做种上传，不影响分享率。`}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                size="xs"
-                className="flex-1 min-w-[104px] whitespace-nowrap"
-                variant={enabled ? 'secondary' : 'default'}
-                disabled={toggleMut.isPending}
-                onClick={() => toggleMut.mutate(!enabled)}
-              >
-                {enabled ? <Pause className="h-3.5 w-3.5 shrink-0" /> : <Play className="h-3.5 w-3.5 shrink-0" />}
-                {enabled ? '暂停自动刷流' : '开启自动刷流'}
-              </Button>
-              <Button
-                size="xs"
-                className="shrink-0 whitespace-nowrap"
-                variant={showCfg ? 'secondary' : 'ghost'}
-                onClick={() => {
-                  setCfgDirty(false)
-                  setShowCfg((v) => !v)
-                }}
-              >
-                <Settings2 className="h-3.5 w-3.5 shrink-0" />
-                策略
-              </Button>
-              <Button
-                size="xs"
-                className="shrink-0 whitespace-nowrap"
-                variant={showQbTune ? 'secondary' : 'ghost'}
-                title="体检并一键优化 qBittorrent 家宽刷流参数（上传算法/槽位/连接数/磁盘I/O）"
-                onClick={() => setShowQbTune((v) => !v)}
-              >
-                <Gauge className="h-3.5 w-3.5 shrink-0" />
-                qB 体检
-              </Button>
-            </div>
-          </div>
-
-          {/* 2. M-Team Site Account + Local Cumulative Traffic */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-4 flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-              <span className="font-medium text-slate-200">
-                {acc ? `M-Team 账号 · ${acc.username || '已连接'}` : '本机 qB 累计流量'}
-              </span>
-              <div
-                className="inline-flex rounded-lg border border-white/[0.08] bg-black/40 p-0.5 text-[10px]"
-                title="切换流量显示单位（TB / GB / MB）"
-              >
-                {TRAFFIC_UNITS.map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    onClick={() => selectUnit(u)}
-                    className={cn(
-                      'rounded-md px-1.5 py-0.5 font-semibold transition-all cursor-pointer',
-                      trafficUnit === u ? 'bg-blue-500/25 text-blue-300' : 'text-slate-500 hover:text-slate-200',
-                    )}
-                  >
-                    {u}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {acc ? (() => {
-              const realHourly =
-                acc.bonus_per_hour != null && Number.isFinite(Number(acc.bonus_per_hour))
-                  ? Number(acc.bonus_per_hour)
-                  : null
-              const displayHourly = realHourly ?? Number(st?.bonus_summary?.hourly ?? 0)
-              const displayDaily =
-                realHourly != null ? Math.round(realHourly * 24) : Number(st?.bonus_summary?.daily ?? 0)
-              return (
-                <div className="grid grid-cols-2 items-start gap-x-3 gap-y-2.5 sm:grid-cols-5">
-                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                    <div className="text-[11px] text-slate-500">站内分享率</div>
-                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-emerald-300">
-                      {Number(acc.ratio || 0).toFixed(2)}
-                    </div>
-                  </button>
-                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                    <div className="text-[11px] text-slate-500">站内总上传</div>
-                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-white group-hover:text-blue-300">
-                      {fmtTrafficUnit(acc.uploaded, trafficUnit)}
-                    </div>
-                  </button>
-                  <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                    <div className="text-[11px] text-slate-500">站内总下载</div>
-                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-white group-hover:text-sky-300">
-                      {fmtTrafficUnit(acc.downloaded, trafficUnit)}
-                    </div>
-                  </button>
-                  <div>
-                    <div className="text-[11px] text-slate-500">魔力值</div>
-                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-amber-300">
-                      {Math.round(acc.bonus || 0).toLocaleString()}
-                    </div>
-                  </div>
-                  <div
-                    title={
-                      realHourly != null
-                        ? `M-Team 站方实时每小时魔力产出（全机 ${st?.bonus_summary?.seeding_count ?? 0} 做种）`
-                        : `按全机 ${st?.bonus_summary?.seeding_count ?? 0} 做种计算（站方接口暂未返回）`
-                    }
-                  >
-                    <div className="text-[11px] text-slate-500">当前时魔</div>
-                    <div className="tnum mt-1 text-base font-bold leading-tight whitespace-nowrap text-violet-300">
-                      +{displayHourly.toFixed(1)}
-                      <span className="ml-0.5 text-[11px] font-normal text-violet-300/80">/h</span>
-                    </div>
-                    <div className="tnum mt-0.5 text-[10px] text-slate-400 whitespace-nowrap">
-                      ≈ +{displayDaily.toLocaleString()}/天
-                    </div>
-                  </div>
-                </div>
-              )
-            })() : (
-              <button type="button" onClick={cycleUnit} className="text-left cursor-pointer group">
-                <div className="tnum text-lg font-bold text-white group-hover:text-blue-300">
-                  ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)}
-                </div>
-                <div className="tnum mt-0.5 text-xs text-slate-400">
-                  ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)} · 本次 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}
-                </div>
-              </button>
-            )}
-
-            {/* Compact frameless single-row Daily Upload Cap (driven by local qB, always visible even if M-Team JWT expired) */}
-            <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-[11px]">
-                <div
-                  className="flex flex-wrap items-center gap-1.5 min-w-0"
-                  title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复（0 = 不限）"
-                >
-                  <span className="font-medium text-slate-200 whitespace-nowrap">每日上传上限</span>
-                  <span className="tnum text-slate-400 whitespace-nowrap">
-                    今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
-                    {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
-                  </span>
-                  <span
-                    className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-white/15 text-[10px] text-slate-400 cursor-help"
-                    aria-label="自然日 00:00 重置，达标自动压至 1 KB/s 保时魔，0 = 不限"
-                  >
-                    ?
-                  </span>
-                  {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <div className="inline-flex items-center gap-1">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={100000}
-                      value={dailyUploadLimitGb}
-                      onChange={(e) => {
-                        setCfgDirty(true)
-                        setDailyUploadLimitGb(e.target.value)
-                      }}
-                      placeholder="0"
-                      className="tnum h-7 w-16 px-2 text-[11px]"
-                    />
-                    <span className="text-[10px] text-slate-500">GB</span>
-                  </div>
-                  {[0, 100, 200].map((gb) => (
-                    <button
-                      key={gb}
-                      type="button"
-                      onClick={() => {
-                        setCfgDirty(true)
-                        setDailyUploadLimitGb(String(gb))
-                      }}
-                      className={cn(
-                        'h-7 rounded-md border px-2 text-[11px] tnum cursor-pointer transition-colors',
-                        Number(dailyUploadLimitGb) === gb
-                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                      )}
-                    >
-                      {gb === 0 ? '不限' : `${gb}G`}
-                    </button>
-                  ))}
-                  {cfgDirty && (
-                    <button
-                      type="button"
-                      onClick={() => saveCfgMut.mutate()}
-                      disabled={saveCfgMut.isPending}
-                      className="h-7 rounded-md bg-blue-600 px-2.5 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
-                    >
-                      {saveCfgMut.isPending ? '保存中…' : '保存'}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {acc && (
-                <div className="tnum flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-slate-400">
-                  <span>
-                    本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
-                  </span>
-                  <span>本次开机 ↑ {fmtTrafficUnit(qb?.session_ul, trafficUnit)}</span>
-                  <span>全机做种 {st?.bonus_summary?.seeding_count ?? 0}</span>
-                  {acc.ts ? (
-                    <span className="text-slate-500">
-                      读取于 {new Date(acc.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
-                    </span>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 3. M-Team Keepalive Login Card */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/80 p-3.5 flex flex-col justify-between gap-2.5">
-            <div className="flex items-center justify-between gap-1.5 text-xs text-slate-400">
-              <span className="font-medium text-slate-200 truncate">馒头防删号保活</span>
-              <KeyRound className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-            </div>
-            <div className="space-y-0.5 text-[11px]">
-              <div className="text-slate-300 truncate" title={st?.mteam_login?.user || ''}>
-                {st?.mteam_login?.user ? `账号：${st.mteam_login.user}` : '未配置自动保活账号'}
-              </div>
-              {st?.mteam_login?.last_ok ? (
-                <div className="text-emerald-400/90 truncate" title={`上次成功：${st.mteam_login.last_ok}`}>
-                  上次：{st.mteam_login.last_ok}
-                </div>
-              ) : st?.mteam_login?.last_error ? (
-                <div className="text-amber-300 truncate" title={st.mteam_login.last_error}>
-                  {st.mteam_login.last_error}
-                </div>
-              ) : (
-                <div className="text-slate-500 truncate">每日自动登录防删号</div>
-              )}
-            </div>
-
-            {st?.mteam_login?.need_code ? (
-              <div className="flex items-center gap-1.5">
-                <Input
-                  value={loginCode}
-                  onChange={(e) => setLoginCode(e.target.value)}
-                  placeholder="6位邮箱验证码"
-                  maxLength={6}
-                  className="tnum h-7 text-xs"
-                />
-                <Button
-                  size="xs"
-                  disabled={codeMut.isPending || loginCode.trim().length < 6}
-                  onClick={() => codeMut.mutate(loginCode.trim())}
-                >
-                  提交
-                </Button>
-              </div>
-            ) : (
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={loginMut.isPending || st?.mteam_login?.busy || !st?.mteam_login?.configured}
-                onClick={() => loginMut.mutate()}
-              >
-                {loginMut.isPending || st?.mteam_login?.busy ? '登录中…' : '立即保活登录'}
-              </Button>
-            )}
-          </div>
-        </div>
+        <BrushAccountHeader
+          st={st}
+          enabled={enabled}
+          acc={acc}
+          trafficUnit={trafficUnit}
+          onSelectUnit={selectUnit}
+          onCycleUnit={cycleUnit}
+          showCfg={showCfg}
+          showQbTune={showQbTune}
+          onToggleEnabled={() => toggleMut.mutate(!enabled)}
+          togglePending={toggleMut.isPending}
+          onToggleCfg={() => {
+            setCfgDirty(false)
+            setShowCfg((v) => !v)
+          }}
+          onToggleQbTune={() => setShowQbTune((v) => !v)}
+          dailyUploadLimitGb={dailyUploadLimitGb}
+          onDailyUploadLimitChange={(val) => {
+            setCfgDirty(true)
+            setDailyUploadLimitGb(val)
+          }}
+          cfgDirty={cfgDirty}
+          saveCfgPending={saveCfgMut.isPending}
+          onSaveCfg={() => saveCfgMut.mutate()}
+          loginCode={loginCode}
+          onLoginCodeChange={setLoginCode}
+          loginPending={loginMut.isPending}
+          codePending={codeMut.isPending}
+          onLoginNow={() => loginMut.mutate()}
+          onSubmitCode={(code) => codeMut.mutate(code)}
+        />
 
         {/* Collapsible qBittorrent Home-Broadband Tuning Panel (Module D) */}
         {showQbTune && (
@@ -1374,468 +1087,103 @@ export function BrushSection() {
 
         {/* Clean Collapsible Strategy Panel (zero legacy clutter, preset-driven) */}
         {showCfg && (
-          <div className="rounded-xl border border-blue-500/30 bg-blue-500/[0.04] p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-blue-400" />
-                <span className="text-xs font-semibold text-blue-200">刷流策略设置</span>
-                <span className="text-[11px] text-slate-400">（仅需调这几项，其余防封/死种/免费止损由引擎自动托管）</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setCfgDirty(false)
-                  setShowCfg(false)
-                }}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {/* Single-Layer Brush Mode Switcher: Upload vs Bonus */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-200">选择刷流模式</span>
-                <span className="text-[11px] text-slate-400">
-                  全部严格 100% 免费 + 5 分钟免费止损，刷流专区与片库隔离（遇到喜欢的点「保留」即可入库）
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {(
-                  [
-                    {
-                      id: 'upload',
-                      title: '刷上传（追新热种）',
-                      badge: '拉分享率',
-                      desc: '专追刚发布的免费热门新种抢上传流量；满保种时长、低上传或龟速占槽时自动循环换血腾空间',
-                    },
-                    {
-                      id: 'bonus',
-                      title: '刷时魔（挂魔力养老）',
-                      badge: '高魔力',
-                      desc: '专捞免费冷门老种赚每小时魔力；0 上传绝不删，未满磁盘配额持续加种，满盘后按下方策略执行',
-                    },
-                  ] as const
-                ).map((opt) => {
-                  const active = recycleGoal === opt.id
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        setCfgDirty(true)
-                        setBrushMode('recycle')
-                        setRecycleGoal(opt.id)
-                      }}
-                      className={cn(
-                        'rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer',
-                        active
-                          ? opt.id === 'bonus'
-                            ? 'border-amber-400/50 bg-amber-500/15 ring-1 ring-amber-400/30'
-                            : 'border-blue-400/50 bg-blue-500/15 ring-1 ring-blue-400/30'
-                          : 'border-white/[0.08] bg-[#0B0E16]/70 hover:border-white/20',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-white">{opt.title}</span>
-                        <Badge variant={active ? (opt.id === 'bonus' ? 'warn' : 'primary') : 'muted'}>
-                          {opt.badge}
-                        </Badge>
-                      </div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">{opt.desc}</p>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* 6 Clean Controls */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-              <div className="space-y-1.5">
-                <span className="text-slate-300">刷流分区</span>
-                <div className="flex gap-2">
-                  {(
-                    [
-                      { id: 'normal', label: '综合区' },
-                      { id: 'adult', label: '成人区（大体积）' },
-                    ] as const
-                  ).map((m) => {
-                    const active = modes.includes(m.id)
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => toggleMode(m.id)}
-                        className={cn(
-                          'flex-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer',
-                          active
-                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                            : 'border-white/[0.08] bg-[#0B0E16]/70 text-slate-400 hover:text-slate-200',
-                        )}
-                      >
-                        {m.label}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-
-              <label className="space-y-1">
-                <span className="flex items-center justify-between text-slate-300">
-                  <span>同时下载并发 (1~10)</span>
-                  <span className="text-[10px] text-slate-500">
-                    {brushMode === 'archive' ? '下完自动入库不占名额' : '下完转做种不占名额'}
-                  </span>
-                </span>
-                <Input
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={maxActive}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setMaxActive(e.target.value)
-                  }}
-                  className="tnum h-8 text-xs"
-                />
-              </label>
-
-              <label className="space-y-1">
-                <span className="flex items-center justify-between text-slate-300">
-                  <span>{brushMode === 'archive' ? '在途刷流配额占比 (5%~80%)' : '磁盘配额占比 (5%~80%)'}</span>
-                  {quotaPreviewGb > 0 && (
-                    <span className="tnum text-[10px] text-amber-300">≈ {quotaPreviewGb.toFixed(0)} GB</span>
-                  )}
-                </span>
-                <Input
-                  type="number"
-                  min={5}
-                  max={80}
-                  value={quotaRatio}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setQuotaRatio(e.target.value)
-                  }}
-                  className="tnum h-8 text-xs"
-                />
-              </label>
-
-              <div className="space-y-1">
-                <span className="text-slate-300">单种体积范围 (GB)</span>
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    type="number"
-                    min={1}
-                    value={sizeMin}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setSizeMin(e.target.value)
-                    }}
-                    className="tnum h-8 text-xs"
-                  />
-                  <span className="text-slate-500">~</span>
-                  <Input
-                    type="number"
-                    min={5}
-                    value={sizeMax}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setSizeMax(e.target.value)
-                    }}
-                    className="tnum h-8 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <span className="flex items-center justify-between text-slate-300">
-                  <span>{recycleGoal === 'bonus' ? '满盘后行为' : '保种满多久自动删 (小时)'}</span>
-                  <span
-                    className="text-[11px] text-slate-400"
-                    title="站内分享率低于此值时拦截 M-Team 收费种下载防封号（默认 0.30，0 = 关闭）"
-                  >
-                    低分享率保号
-                  </span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {recycleGoal === 'bonus' ? (
-                    <div className="flex h-8 flex-1 items-center rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-200 truncate">
-                      满配额自动停手养老
-                    </div>
-                  ) : (
-                    <>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={720}
-                        value={keepHours}
-                        onChange={(e) => {
-                          setCfgDirty(true)
-                          setKeepHours(e.target.value)
-                        }}
-                        className="tnum h-8 w-16 text-xs"
-                      />
-                      {[12, 24].map((h) => (
-                        <button
-                          key={h}
-                          type="button"
-                          onClick={() => {
-                            setCfgDirty(true)
-                            setKeepHours(String(h))
-                          }}
-                          className={cn(
-                            'rounded-md border px-2 py-1 text-[11px] tnum cursor-pointer',
-                            Number(keepHours) === h
-                              ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                              : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                          )}
-                        >
-                          {h}h
-                        </button>
-                      ))}
-                    </>
-                  )}
-                  <Input
-                    type="number"
-                    step="0.05"
-                    min={0}
-                    max={5}
-                    value={minShareRatio}
-                    onChange={(e) => {
-                      setCfgDirty(true)
-                      setMinShareRatio(e.target.value)
-                    }}
-                    className="tnum ml-auto h-8 w-20 text-xs"
-                    title="站内分享率低于该值时禁止下载 M-Team 收费资源（默认 0.30，0 = 关闭；免费种与刷流永远放行）"
-                  />
-                </div>
-              </div>
-
-              <label className="space-y-1">
-                <span className="text-slate-300">刷流存盘</span>
-                <select
-                  value={defaultDisk}
-                  onChange={(e) => {
-                    setCfgDirty(true)
-                    setDefaultDisk(e.target.value)
-                  }}
-                  className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#0B0E16] px-2 text-xs text-slate-100 outline-none focus:border-blue-500/60"
-                >
-                  <option value="auto">自动挑盘</option>
-                  {diskList.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.label || d.id.toUpperCase()} ({d.free_gb.toFixed(0)}G)
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {/* Collapsible Advanced Engine Guardrails (mode-aware so upload & bonus never conflict) */}
-            {(() => {
-              const isBonusMode = recycleGoal === 'bonus'
-              const smartList = isBonusMode
-                ? [proxyGuard, uploadPrioEnabled, autoReannounce, upProtectDl]
-                : [proxyGuard, uploadPrioEnabled, autoReannounce, upProtectDl, fastEvictStale]
-              const smartOnCount = smartList.filter(Boolean).length
-              const smartTotal = smartList.length
-              return (
-                <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 overflow-hidden text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setShowAdvCfg((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Settings2 className="h-3.5 w-3.5 text-slate-400" />
-                      <span className="font-medium text-slate-200">高级参数与智能护栏</span>
-                      <Badge variant={smartOnCount >= smartTotal - 1 ? 'ok' : 'muted'}>
-                        已启用 {smartOnCount}/{smartTotal} 项智能优化
-                      </Badge>
-                      {st?.up_protect_dl?.mode === 'protecting' && (
-                        <Badge variant="primary">{st.up_protect_dl.summary}</Badge>
-                      )}
-                    </div>
-                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 shrink-0">
-                      {showAdvCfg ? '收起' : '展开微调'}
-                      {showAdvCfg ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                    </span>
-                  </button>
-
-                  {showAdvCfg && (
-                    <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
-                      {isBonusMode && (
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div className="space-y-1">
-                            <span className="text-slate-300">时魔做种人数范围 (默认 50~500 人)</span>
-                            <div className="flex items-center gap-1.5">
-                              <Input
-                                type="number"
-                                min={1}
-                                max={1000}
-                                value={bonusMinSeeders}
-                                onChange={(e) => {
-                                  setCfgDirty(true)
-                                  setBonusMinSeeders(e.target.value)
-                                }}
-                                className="tnum h-8 text-xs"
-                                title="最小做种人数（避开孤种/慢速陷阱）"
-                              />
-                              <span className="text-slate-500">~</span>
-                              <Input
-                                type="number"
-                                min={1}
-                                max={2000}
-                                value={bonusMaxSeeders}
-                                onChange={(e) => {
-                                  setCfgDirty(true)
-                                  setBonusMaxSeeders(e.target.value)
-                                }}
-                                className="tnum h-8 text-xs"
-                                title="最大做种人数上限"
-                              />
-                            </div>
-                          </div>
-                          <label className="space-y-1">
-                            <span className="text-slate-300">时魔老种门槛 (最小发布天数)</span>
-                            <Input
-                              type="number"
-                              min={0}
-                              max={365}
-                              value={bonusMinAgeDays}
-                              onChange={(e) => {
-                                setCfgDirty(true)
-                                setBonusMinAgeDays(e.target.value)
-                              }}
-                              className="tnum h-8 text-xs"
-                            />
-                          </label>
-                        </div>
-                      )}
-
-                      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
-                        <label className="flex items-center justify-between gap-3 cursor-pointer">
-                          <div>
-                            <div className="text-slate-200">代理出口自动保护（推荐国内家宽开启）</div>
-                            <div className="text-[11px] text-slate-400">
-                              检测到馒头 Tracker 走了非国内代理 IP 时自动暂停防风控，恢复直连后自动继续
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={proxyGuard}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setProxyGuard(e.target.checked)
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                          />
-                        </label>
-
-                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
-                          <div>
-                            <div className="text-slate-200">刷流上传优先调度</div>
-                            <div className="text-[11px] text-slate-400">
-                              上行带宽紧张（≥75%）时优先保障刷流与高需求种，空闲时自动恢复全员不限速
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={uploadPrioEnabled}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setUploadPrioEnabled(e.target.checked)
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                          />
-                        </label>
-
-                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
-                          <div>
-                            <div className="text-slate-200">首发 90s 与低速下载安全补汇报（Reannounce）</div>
-                            <div className="text-[11px] text-slate-400">
-                              新种首发连入 Peer 偏少或下载持续低速（每 20 分钟最多 1 次）时自动刷新 Peer 列表
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={autoReannounce}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setAutoReannounce(e.target.checked)
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                          />
-                        </label>
-
-                        <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
-                          <div>
-                            <div className="text-slate-200">保上传下行自适应让路</div>
-                            <div className="text-[11px] text-slate-400">
-                              总上传高负载（≥65%）时给在途新种温和软限速，防机械盘卡顿与上行 ACK 拥塞
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={upProtectDl}
-                            onChange={(e) => {
-                              setCfgDirty(true)
-                              setUpProtectDl(e.target.checked)
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                          />
-                        </label>
-
-                        {isBonusMode ? (
-                          <div className="flex items-start gap-2 border-t border-white/[0.05] pt-2.5 text-[11px] text-emerald-300/90">
-                            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                            <span>
-                              刷时魔专属护栏已自动托管：下载期 15 分钟无源 / 30 分钟断源自动放弃并拉黑 7 天防复抓，下完转做种后 0 上传永久保种。
-                            </span>
-                          </div>
-                        ) : (
-                          <label className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2 cursor-pointer">
-                            <div>
-                              <div className="text-slate-200">无 Peer 提前换血与下载期红海/龟速止损</div>
-                              <div className="text-[11px] text-slate-400">
-                                做种无下载者持续 10 分钟，或下载中沦为红海 / 长期龟速（&lt;500 KB/s）持续 15 分钟自动腾槽拉新
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={fastEvictStale}
-                              onChange={(e) => {
-                                setCfgDirty(true)
-                                setFastEvictStale(e.target.checked)
-                              }}
-                              className="h-4 w-4 accent-blue-500 cursor-pointer shrink-0"
-                            />
-                          </label>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )
-            })()}
-
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  setCfgDirty(false)
-                  setShowCfg(false)
-                }}
-              >
-                取消
-              </Button>
-              <Button size="xs" disabled={saveCfgMut.isPending} onClick={() => saveCfgMut.mutate()}>
-                {saveCfgMut.isPending ? '保存中…' : '保存策略'}
-              </Button>
-            </div>
-          </div>
+          <BrushStrategyPanel
+            st={st}
+            brushMode={brushMode}
+            recycleGoal={recycleGoal}
+            modes={modes}
+            maxActive={maxActive}
+            quotaRatio={quotaRatio}
+            quotaPreviewGb={quotaPreviewGb}
+            sizeMin={sizeMin}
+            sizeMax={sizeMax}
+            keepHours={keepHours}
+            minShareRatio={minShareRatio}
+            defaultDisk={defaultDisk}
+            diskList={diskList}
+            showAdvCfg={showAdvCfg}
+            bonusMinSeeders={bonusMinSeeders}
+            bonusMaxSeeders={bonusMaxSeeders}
+            bonusMinAgeDays={bonusMinAgeDays}
+            proxyGuard={proxyGuard}
+            uploadPrioEnabled={uploadPrioEnabled}
+            autoReannounce={autoReannounce}
+            upProtectDl={upProtectDl}
+            fastEvictStale={fastEvictStale}
+            savePending={saveCfgMut.isPending}
+            onSelectGoal={(goal) => {
+              setCfgDirty(true)
+              setBrushMode('recycle')
+              setRecycleGoal(goal)
+            }}
+            onToggleMode={toggleMode}
+            onMaxActiveChange={(v) => {
+              setCfgDirty(true)
+              setMaxActive(v)
+            }}
+            onQuotaRatioChange={(v) => {
+              setCfgDirty(true)
+              setQuotaRatio(v)
+            }}
+            onSizeMinChange={(v) => {
+              setCfgDirty(true)
+              setSizeMin(v)
+            }}
+            onSizeMaxChange={(v) => {
+              setCfgDirty(true)
+              setSizeMax(v)
+            }}
+            onKeepHoursChange={(v) => {
+              setCfgDirty(true)
+              setKeepHours(v)
+            }}
+            onMinShareRatioChange={(v) => {
+              setCfgDirty(true)
+              setMinShareRatio(v)
+            }}
+            onDefaultDiskChange={(v) => {
+              setCfgDirty(true)
+              setDefaultDisk(v)
+            }}
+            onToggleAdvCfg={() => setShowAdvCfg((v) => !v)}
+            onBonusMinSeedersChange={(v) => {
+              setCfgDirty(true)
+              setBonusMinSeeders(v)
+            }}
+            onBonusMaxSeedersChange={(v) => {
+              setCfgDirty(true)
+              setBonusMaxSeeders(v)
+            }}
+            onBonusMinAgeDaysChange={(v) => {
+              setCfgDirty(true)
+              setBonusMinAgeDays(v)
+            }}
+            onProxyGuardChange={(v) => {
+              setCfgDirty(true)
+              setProxyGuard(v)
+            }}
+            onUploadPrioChange={(v) => {
+              setCfgDirty(true)
+              setUploadPrioEnabled(v)
+            }}
+            onAutoReannounceChange={(v) => {
+              setCfgDirty(true)
+              setAutoReannounce(v)
+            }}
+            onUpProtectDlChange={(v) => {
+              setCfgDirty(true)
+              setUpProtectDl(v)
+            }}
+            onFastEvictStaleChange={(v) => {
+              setCfgDirty(true)
+              setFastEvictStale(v)
+            }}
+            onCancel={() => {
+              setCfgDirty(false)
+              setShowCfg(false)
+            }}
+            onSave={() => saveCfgMut.mutate()}
+          />
         )}
 
         {/* Speeds + Global Limit + Disk Quota */}
@@ -1981,359 +1329,37 @@ export function BrushSection() {
         <SpeedChart hist={st?.speed_hist || []} />
       </section>
 
-      {/* Active Brush Tasks */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h3 className="text-sm font-semibold text-white">正在刷流 ({items.length})</h3>
-            {items.length > 0 && (
-              <span className="tnum text-xs text-emerald-400">
-                刷流累计 ↑ {fmtBytes(st?.uploaded_total)}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={gcPreviewMut.isPending}
-              onClick={() => gcPreviewMut.mutate()}
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              {gcPreviewMut.isPending ? '检查中…' : '对账/清残留'}
-            </Button>
-            <Button size="xs" variant="secondary" disabled={cleanMut.isPending} onClick={() => cleanMut.mutate()}>
-              {cleanMut.isPending ? '清理中…' : '清理到期'}
-            </Button>
-          </div>
-        </div>
-
-        {/* GC Preview Bar */}
-        {gcPreview && (
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 text-xs space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-semibold text-amber-200">
-                对账预览：失控待回纳 {gcPreview.synced || 0} 条 · 失效记录 {gcPreview.dropped?.length || 0} 条 · 磁盘孤儿残留{' '}
-                {gcPreview.orphans?.length || 0} 项
-                {gcPreview.orphans && gcPreview.orphans.length > 0
-                  ? `（可释放 ${fmtBytes(gcPreview.orphans.reduce((s, o) => s + (o.size || 0), 0))}）`
-                  : ''}
-              </div>
-              <div className="flex items-center gap-1.5">
-                {((gcPreview.orphans?.length || 0) > 0 ||
-                  (gcPreview.dropped?.length || 0) > 0 ||
-                  (gcPreview.synced || 0) > 0) && (
-                  <Button size="xs" variant="danger" disabled={gcRunMut.isPending} onClick={() => gcRunMut.mutate()}>
-                    {gcRunMut.isPending ? '清理中…' : '确认执行清理'}
-                  </Button>
-                )}
-                <Button size="xs" variant="ghost" onClick={() => setGcPreview(null)}>
-                  关闭
-                </Button>
-              </div>
-            </div>
-            {gcPreview.offline ? (
-              <p className="text-amber-300">注意：有 {gcPreview.offline} 块盘当前离线未扫描。</p>
-            ) : null}
-          </div>
-        )}
-
-        {items.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-white/[0.08] py-8 text-center text-xs text-slate-500">
-            当前没有刷流任务 — 开启顶部「自动刷流」，或直接从下方免费候选池点选加入
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {items.map((it) => {
-              const pct = clampPct(it.progress)
-              const pickingKeep = keepTargetHash === it.hash
-              const freeLeft = it.free_left_h
-              const meta = metaMap[it.name]
-              const parsed = parseTorrentTags(it.name)
-              const adultParsed =
-                it.mode === 'adult' ? parseAdultTags({ name: it.name, code: meta?.jav_code }) : null
-              const resLabel = parsed.res
-                ? parsed.res.toUpperCase()
-                : adultParsed?.res
-                  ? adultParsed.res.toUpperCase()
-                  : undefined
-              const videoSpecs = [parsed.hdr, parsed.source, parsed.codec, parsed.audio]
-                .filter((v): v is NonNullable<typeof v> => Boolean(v))
-                .slice(0, 3)
-              const hasSub = adultParsed
-                ? adultParsed.hasSub
-                : /(?:中字|中文|国语|國語|简中|繁中|双语|雙語|字幕|\bchs\b|\bcht\b|\bzh\b)/i.test(
-                    it.name || '',
-                  )
-              return (
-                <div
-                  key={it.hash}
-                  className="rounded-2xl border border-white/[0.07] bg-[#111520]/85 p-4 space-y-2.5"
-                >
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
-                      {meta?.poster && (
-                        <button
-                          type="button"
-                          onClick={() => openTmdbDetail(meta)}
-                          className="h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0B0E16] shadow cursor-pointer"
-                          title="查看 TMDB 详情，判断是否值得保留入库"
-                        >
-                          <img
-                            src={posterUrl(meta.poster, 'w185')}
-                            alt={meta.title}
-                            className="h-full w-full object-cover"
-                          />
-                        </button>
-                      )}
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {renderActiveBadge(it)}
-                          {it.mode === 'adult' ? (
-                            <span className="rounded-md border border-pink-500/35 bg-pink-500/15 px-1.5 py-0.5 text-[11px] font-medium text-pink-200">
-                              {adultParsed?.isUncensored ? `成人 · ${adultParsed.mosaic}` : '成人区'}
-                            </span>
-                          ) : (
-                            <Badge variant="muted">综合区</Badge>
-                          )}
-                          {resLabel && (
-                            <span
-                              className={cn(
-                                'rounded-md border px-1.5 py-0.5 text-[11px] font-semibold',
-                                resLabel === '4K'
-                                  ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
-                                  : 'border-white/10 bg-white/[0.06] text-slate-200',
-                              )}
-                            >
-                              {resLabel}
-                            </span>
-                          )}
-                          {videoSpecs.map((spec) => (
-                            <span
-                              key={spec}
-                              className="rounded-md border border-violet-400/30 bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-200"
-                            >
-                              {spec}
-                            </span>
-                          ))}
-                          {hasSub && <Badge variant="ok">中字</Badge>}
-                          {meta?.jav_code && <Badge variant="primary">JAV · {meta.jav_code}</Badge>}
-                          <Badge variant="muted">{it.by === 'auto' ? '自动' : '手动'}</Badge>
-                          {it.disk && <Badge variant="muted">{it.disk.toUpperCase()}</Badge>}
-                          {freeLeft != null && (
-                            <span
-                              className={cn(
-                                'tnum text-[11px] font-medium',
-                                freeLeft <= 0 ? 'text-red-400' : freeLeft < 2 ? 'text-amber-300' : 'text-amber-200/80',
-                              )}
-                            >
-                              {freeLeft <= 0 ? '免费期已结束' : `免费剩 ${freeLeft.toFixed(1)}h`}
-                            </span>
-                          )}
-                        </div>
-
-                        {meta?.title && (
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                            <button
-                              type="button"
-                              onClick={() => openTmdbDetail(meta)}
-                              className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
-                            >
-                              <Film className="h-3 w-3 text-indigo-400" />
-                              <span className="font-medium">
-                                {meta.title}
-                                {meta.year ? ` (${meta.year})` : ''}
-                              </span>
-                            </button>
-                            {meta.vote ? (
-                              <span className="tnum inline-flex items-center gap-0.5 font-semibold text-amber-300">
-                                <Star className="h-3 w-3 fill-amber-400" />
-                                {Number(meta.vote).toFixed(1)}
-                              </span>
-                            ) : null}
-                            {meta.in_lib && <Badge variant="ok">已在片库</Badge>}
-                          </div>
-                        )}
-
-                        <p className="text-sm font-medium text-slate-100 break-all">{it.name}</p>
-                        {meta?.overview && (
-                          <p className="line-clamp-1 text-xs text-slate-400">{meta.overview}</p>
-                        )}
-
-                        {/* Visual progress bar */}
-                        <div className="flex items-center gap-2.5">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                            <div
-                              className={cn(
-                                'h-full rounded-full transition-all',
-                                it.hold === 'free_over'
-                                  ? 'bg-red-400'
-                                  : it.paused
-                                    ? 'bg-amber-400'
-                                    : pct >= 99.9
-                                      ? 'bg-emerald-400'
-                                      : 'bg-blue-400',
-                              )}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                          <span className="tnum w-12 text-right text-xs font-semibold text-slate-200">
-                            {pct.toFixed(1)}%
-                          </span>
-                        </div>
-
-                        <div className="tnum flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-slate-400">
-                          <span>{fmtBytes(it.size)}</span>
-                          <span className="text-emerald-400">
-                            ↑ {fmtBytes(it.uploaded)}
-                            {it.upspeed ? ` (${fmtSpeed(it.upspeed)})` : ''}
-                          </span>
-                          <span>分享率 {Number(it.ratio || 0).toFixed(2)}</span>
-                          {it.dlspeed ? <span className="text-blue-300">↓ {fmtSpeed(it.dlspeed)}</span> : null}
-                          {pct >= 99.9 && (
-                            <span className="text-slate-400">
-                              {st?.config?.brush_mode === 'archive'
-                                ? '已下完 · 等待自动入库'
-                                : `已做种 ${Number(it.seeding_h || 0).toFixed(1)}h / ${it.keep_hours ?? 24}h`}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        title="解析种子内文件列表、预览图片或调整下载文件"
-                        onClick={() =>
-                          setParseTarget({
-                            url: `qbtorrent:${it.hash}`,
-                            title: it.name,
-                            cat_key:
-                              it.mode === 'adult'
-                                ? 'adult'
-                                : meta?.kind === 'tv'
-                                  ? 'tv'
-                                  : meta?.kind === 'movie'
-                                    ? 'movies'
-                                    : undefined,
-                            meta,
-                            isExistingQb: true,
-                          })
-                        }
-                      >
-                        <ListChecks className="h-3.5 w-3.5" />
-                        解析文件
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant={pickingKeep ? 'default' : 'secondary'}
-                        disabled={keepMut.isPending}
-                        onClick={() => setKeepTargetHash(pickingKeep ? null : it.hash)}
-                      >
-                        <BookmarkCheck className="h-3.5 w-3.5 text-emerald-400" />
-                        保留入库
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        disabled={dropMut.isPending}
-                        onClick={() => setDropHash(it.hash)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        放弃
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* Inline Category Picker for Keep-to-Library */}
-                  {pickingKeep && (
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.07] px-3 py-2 text-xs">
-                      <span className="inline-flex items-center gap-1 text-emerald-200">
-                        <FolderInput className="h-3.5 w-3.5" />
-                        选择入库分类（同盘秒级移出刷流区，下完自动入库）：
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {cats.map((cat) => (
-                          <Button
-                            key={cat}
-                            size="xs"
-                            variant="secondary"
-                            disabled={keepMut.isPending}
-                            onClick={() => keepMut.mutate({ hash: it.hash, cat })}
-                          >
-                            {cat}
-                          </Button>
-                        ))}
-                        <Button size="xs" variant="ghost" onClick={() => setKeepTargetHash(null)}>
-                          取消
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Kept / Promoted-to-Library Queue */}
-      {keeps.length > 0 && (
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-white">已保留 · 转正入库队列 ({keeps.length})</h3>
-            <span className="text-[11px] text-slate-500">已脱离刷流规则，下完后自动整理入片库</span>
-          </div>
-          <div className="space-y-2">
-            {keeps.map((kp) => {
-              const meta = KEEP_STATE_META[kp.state] || { label: kp.state, variant: 'muted' as const }
-              const pct = clampPct(kp.progress)
-              return (
-                <div
-                  key={kp.hash}
-                  className="flex flex-col gap-2 rounded-2xl border border-emerald-500/20 bg-[#111520]/80 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant={meta.variant}>{meta.label}</Badge>
-                      {kp.auto_archive && <Badge variant="primary">自动入库</Badge>}
-                      <Badge variant="muted">分类：{kp.cat}</Badge>
-                      {kp.size ? <span className="tnum text-[11px] text-slate-400">{fmtBytes(kp.size)}</span> : null}
-                      {kp.state === 'downloading' && (
-                        <span className="tnum text-[11px] text-blue-300">下载 {pct.toFixed(1)}%</span>
-                      )}
-                    </div>
-                    <p className="text-xs font-medium text-slate-200 break-all">{kp.name || kp.hash}</p>
-                    {kp.error && <p className="text-[11px] text-red-300">{kp.error}</p>}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {kp.state === 'failed' && (
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        disabled={keepMut.isPending}
-                        onClick={() => keepMut.mutate({ hash: kp.hash, cat: kp.cat })}
-                      >
-                        重试移出
-                      </Button>
-                    )}
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={unkeepMut.isPending}
-                      onClick={() => unkeepMut.mutate(kp.hash)}
-                    >
-                      移出记录
-                    </Button>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </section>
-      )}
+      {/* Active Brush Tasks + Kept Queue + Drop Confirm Dialog */}
+      <BrushActiveList
+        items={items}
+        keeps={keeps}
+        uploadedTotal={st?.uploaded_total}
+        brushMode={st?.config?.brush_mode}
+        metaMap={metaMap}
+        cats={cats}
+        keepTargetHash={keepTargetHash}
+        onSelectKeepTarget={setKeepTargetHash}
+        onKeep={(hash, cat) => keepMut.mutate({ hash, cat })}
+        keepPending={keepMut.isPending}
+        onUnkeep={(hash) => unkeepMut.mutate(hash)}
+        unkeepPending={unkeepMut.isPending}
+        dropHash={dropHash}
+        dropItem={dropItem}
+        dropMeta={dropMeta}
+        onRequestDrop={setDropHash}
+        onConfirmDrop={(hash) => dropMut.mutate({ hash })}
+        dropPending={dropMut.isPending}
+        gcPreview={gcPreview}
+        gcPreviewPending={gcPreviewMut.isPending}
+        gcRunPending={gcRunMut.isPending}
+        cleanPending={cleanMut.isPending}
+        onGcPreview={() => gcPreviewMut.mutate()}
+        onGcRun={() => gcRunMut.mutate()}
+        onDismissGcPreview={() => setGcPreview(null)}
+        onClean={() => cleanMut.mutate()}
+        onOpenTmdbDetail={openTmdbDetail}
+        onParseFiles={setParseTarget}
+      />
 
       {/* Candidate Pool (memoized so 5s brushStatus polling won't re-render the list) */}
       <BrushCandidatePool
@@ -2407,69 +1433,6 @@ export function BrushSection() {
           )}
         </section>
       )}
-      {/* Abandon / Drop Confirmation Dialog */}
-      <ConfirmDialog
-        open={dropHash !== null}
-        onOpenChange={(open) => {
-          if (!open) setDropHash(null)
-        }}
-        title="放弃刷流并删除文件？"
-        description="将从 qBittorrent 删除该种子及其已下载文件，无法撤销；已产生的上传流量不会回滚。"
-        tone="danger"
-        confirmLabel="确认放弃并删除"
-        cancelLabel="再想想"
-        pending={dropMut.isPending}
-        onConfirm={() => {
-          if (dropHash) dropMut.mutate({ hash: dropHash })
-        }}
-      >
-        {dropItem ? (
-          <div className="flex items-start gap-3 rounded-xl border border-white/[0.08] bg-[#0B0E16]/70 p-3">
-            {dropMeta?.poster && (
-              <img
-                src={posterUrl(dropMeta.poster, 'w185')}
-                alt={dropMeta.title}
-                className="h-16 w-11 shrink-0 rounded-md border border-white/15 bg-[#0B0E16] object-cover"
-              />
-            )}
-            <div className="min-w-0 flex-1 space-y-1.5">
-              {dropMeta?.title && (
-                <p className="text-xs font-medium text-indigo-200">
-                  {dropMeta.title}
-                  {dropMeta.year ? ` (${dropMeta.year})` : ''}
-                </p>
-              )}
-              <p className="break-all text-xs font-medium text-slate-100">{dropItem.name}</p>
-              <div className="tnum flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
-                <span>{fmtBytes(dropItem.size)}</span>
-                <span className="text-emerald-400">↑ {fmtBytes(dropItem.uploaded)}</span>
-                <span>分享率 {Number(dropItem.ratio || 0).toFixed(2)}</span>
-                {dropItem.free_left_h != null && (
-                  <span className={dropItem.free_left_h <= 0 ? 'text-red-400' : 'text-amber-300'}>
-                    {dropItem.free_left_h <= 0 ? '免费期已结束' : `免费剩 ${dropItem.free_left_h.toFixed(1)}h`}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
-                  <div
-                    className="h-full rounded-full bg-red-400"
-                    style={{ width: `${clampPct(dropItem.progress)}%` }}
-                  />
-                </div>
-                <span className="tnum text-[11px] font-medium text-slate-300">
-                  {clampPct(dropItem.progress).toFixed(1)}%
-                </span>
-              </div>
-            </div>
-          </div>
-        ) : (
-          <p className="rounded-xl border border-amber-500/30 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-200">
-            该刷流任务已不在实时列表（可能已被服务端清理），确认后仍会按 hash 尝试删除。
-          </p>
-        )}
-      </ConfirmDialog>
-
       {/* Torrent File Parser & Selective Download Modal (same as SearchPage!) */}
       <TorrentFilesModal target={parseTarget} onClose={() => setParseTarget(null)} />
 
