@@ -2,19 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import {
-  Check,
-  CheckSquare,
-  ChevronDown,
-  ChevronRight,
   Database,
   Download,
-  Film,
   ListChecks,
   Loader2,
   Search,
   SlidersHorizontal,
   Sparkles,
-  Star,
   X,
   Zap,
 } from 'lucide-react'
@@ -22,7 +16,6 @@ import { toast } from 'sonner'
 import {
   api,
   apiUrl,
-  posterUrl,
   streamMetaBatch,
   type MetaItem,
   type SearchRow,
@@ -32,16 +25,13 @@ import { parseTorrentTags } from '@/lib/torrentTags'
 import { buildTvFullCoverCombo } from '@/lib/smartPick'
 import { useOwnedStatus } from '@/lib/ownedStatus'
 import {
-  computeSelectionCoverage,
   extractGroupFacets,
   facetLabelOf,
   fillMissingWithFallback,
   filterGroupRows,
   matchesKeywordFilter,
   parseSearchIntent,
-  parseTitleSeasonRange,
   pickIntentRows,
-  rowMatchesAllFacets,
 } from '@/lib/episodeIntent'
 import { cn, fmtBytes } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -50,31 +40,14 @@ import { Input } from '@/components/ui/input'
 import { SaveDownloadDialog } from '@/components/search/SaveDownloadDialog'
 import { TorrentFilesModal } from '@/components/search/TorrentFilesModal'
 import { MteamCatalogView } from '@/components/search/MteamCatalogView'
+import { SearchResultCard } from '@/components/search/SearchResultCard'
+import { SearchFilterBar } from '@/components/search/SearchFilterBar'
+import { SearchShowGroupCard, type ShowGroup } from '@/components/search/SearchShowGroupCard'
 import { MediaDetailModal } from '@/components/media/MediaDetailModal'
 import { JavDetailModal } from '@/components/shared/JavDetailModal'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
 
 type SrcStatus = { status: string; count: number; retry?: number }
-
-const CAT_LABELS: Record<string, string> = {
-  all: '全部分类',
-  movies: '电影',
-  tv: '剧集',
-  adult: '成人',
-  music: '音乐',
-  books: '图书',
-  other: '其他',
-}
-
-interface ShowGroup {
-  t: 'grp'
-  key: string
-  show: string
-  season: number | null
-  rows: SearchRow[]
-  maxSeed: number
-  coveredEps: Set<number>
-}
 
 type RenderUnit = ShowGroup | { t: 'one'; r: SearchRow }
 
@@ -785,315 +758,34 @@ export function SearchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refine, hasIntent])
 
-  const renderSeasonBadge = (r: SearchRow) => {
-    const sr = parseTitleSeasonRange(r.title, r.season)
-    if (!sr) return null
-    const txt = sr.sLo === sr.sHi ? `S${sr.sLo}` : `S${String(sr.sLo).padStart(2, '0')}–S${String(sr.sHi).padStart(2, '0')}`
-    const wantS = searchIntent.wantSeason
-    if (wantS != null) {
-      const hitS = wantS >= sr.sLo && wantS <= sr.sHi
-      return (
-        <Badge
-          variant={hitS ? 'ok' : 'muted'}
-          className={cn('tnum', hitS && 'font-semibold')}
-          title={hitS ? `命中目标第 ${wantS} 季` : `该种子为 ${txt}，与搜索的 S${wantS} 不同`}
-        >
-          {hitS ? `✔ ${txt}` : txt}
-        </Badge>
-      )
-    }
-    return <Badge variant="primary" className="tnum">{txt}</Badge>
-  }
-
-  const renderEpRangeBadge = (r: SearchRow) => {
-    if (r.ep_start == null) return null
-    const lo = r.ep_start
-    const hi = r.ep_end && r.ep_end > lo ? r.ep_end : lo
-    const txt = hi > lo ? `全包 ${lo}–${hi}集` : `第 ${lo} 集`
-    return (
-      <Badge variant="primary" className="tnum" title={`此种子自身包含的集数范围：${txt}`}>
-        {txt}
-      </Badge>
-    )
-  }
-
-  const renderHitBadge = (r: SearchRow) => {
-    const rng = searchIntent.wantRng
-    if (!rng) return null
-    const a = r.hit_lo ?? r.ep_start
-    const b = r.hit_hi ?? r.ep_end ?? a
-    if (a == null || b == null) return null
-    const lo = Math.max(rng[0], a)
-    const hi = Math.min(rng[1], b)
-    if (lo > hi) return null
-    const n = hi - lo + 1
-    if (coverage?.season_warn && r.season != null && r.season > 1 && searchIntent.wantSeason == null) {
-      return (
-        <Badge variant="warn" className="tnum">
-          ⚠ S{r.season} · 含 {n > 1 ? `${lo}–${hi}` : lo}
-        </Badge>
-      )
-    }
-    return (
-      <Badge
-        variant="ok"
-        className="tnum font-semibold"
-        title="点右侧「解析文件」将自动预选这部分目标集数"
-      >
-        🎯 含目标 {n > 1 ? `${lo}–${hi} (${n}集)` : `第 ${lo} 集`}
-      </Badge>
-    )
-  }
-
   const renderRowCard = (
     r: SearchRow,
     idx: number,
     opts?: { checkbox?: boolean; hidePoster?: boolean; groupMeta?: MetaItem; fallbackLabel?: string },
   ) => {
-    const tags = parseTorrentTags(r.title)
-    const queued = !!queuedUrls[r.url]
-    const seed = r.seeders || 0
     const meta = metaMap[r.title]
     const effectiveMeta = meta || opts?.groupMeta
     const owned = matchTorrent(r, effectiveMeta)
-    const checked = !!checkedUrls[r.url]
-    const showCheckbox = !!(opts?.checkbox || batchMode)
-    const isOwnedDone = owned?.kind === 'seeding' || owned?.kind === 'in_lib'
-
     return (
-      <div
+      <SearchResultCard
         key={`${r.url || r.title}-${idx}`}
-        onClick={
-          batchMode
-            ? (e) => {
-                if ((e.target as HTMLElement).closest('button, a, input, select')) return
-                setCheckedUrls((prev) => ({ ...prev, [r.url]: !prev[r.url] }))
-              }
-            : undefined
-        }
-        className={cn(
-          'group flex flex-col gap-3 rounded-2xl border bg-[#111520]/85 p-3.5 sm:p-4 transition-all hover:border-white/[0.15] hover:bg-[#141927] sm:flex-row sm:items-center sm:justify-between',
-          checked
-            ? 'border-blue-500/45 bg-blue-500/[0.06] ring-1 ring-blue-500/40'
-            : owned?.kind === 'downloading'
-              ? 'border-blue-400/30 bg-blue-500/[0.04]'
-              : isOwnedDone
-                ? 'border-emerald-500/20 bg-[#111520]/65 opacity-85 hover:opacity-100'
-                : 'border-white/[0.07]',
-          batchMode && 'cursor-pointer',
-        )}
-      >
-        <div className="flex min-w-0 flex-1 items-start gap-3">
-          {showCheckbox && (
-            <input
-              type="checkbox"
-              checked={checked}
-              onChange={(e) => setCheckedUrls((prev) => ({ ...prev, [r.url]: e.target.checked }))}
-              className="mt-1 h-4 w-4 rounded accent-blue-500 cursor-pointer shrink-0"
-            />
-          )}
-
-          {/* TMDB Poster Thumbnail */}
-          {!opts?.hidePoster && meta?.poster && (
-            <button
-              type="button"
-              onClick={() => openTmdbDetail(meta)}
-              className="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0B0E16] shadow cursor-pointer"
-              title="查看 TMDB 详情"
-            >
-              <img src={posterUrl(meta.poster, 'w185')} alt={meta.title} className="h-full w-full object-cover" />
-            </button>
-          )}
-
-          <div className="min-w-0 flex-1 space-y-1.5">
-            {/* High-signal structured tags: Site -> Season -> Torrent Own Range -> Intent Hit -> Quality */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="default">{r.adult ? '馒头 · 成人' : r.source}</Badge>
-              {r.adult_tag && (
-                <span
-                  className={cn(
-                    'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
-                    r.adult_tag === '无码'
-                      ? 'border-rose-400/45 bg-rose-500/20 text-rose-200'
-                      : r.adult_tag === '有码'
-                        ? 'border-fuchsia-400/45 bg-fuchsia-500/20 text-fuchsia-200'
-                        : 'border-white/15 bg-white/[0.06] text-slate-300',
-                  )}
-                >
-                  {r.adult_tag}
-                </span>
-              )}
-              {(r.labels || []).slice(0, 4).map((lb) => (
-                <span
-                  key={lb}
-                  className={cn(
-                    'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
-                    /破解|AI/i.test(lb)
-                      ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
-                      : 'border-white/15 bg-white/[0.05] text-slate-300',
-                  )}
-                >
-                  {lb}
-                </span>
-              ))}
-              {owned && (
-                <span
-                  title={owned.detail || owned.label}
-                  className={cn(
-                    'tnum inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
-                    owned.kind === 'downloading'
-                      ? 'border-blue-400/50 bg-blue-500/25 text-blue-100 animate-pulse'
-                      : owned.kind === 'seeding' && owned.exactSeed
-                        ? 'border-emerald-400/60 bg-emerald-500/28 text-emerald-100'
-                        : owned.kind === 'missing_ep' || owned.kind === 'missing_season'
-                          ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
-                          : owned.kind === 'brushing'
-                            ? 'border-purple-400/45 bg-purple-500/20 text-purple-200'
-                            : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-300',
-                  )}
-                >
-                  {owned.label}
-                </span>
-              )}
-              {renderSeasonBadge(r)}
-              {renderEpRangeBadge(r)}
-              {renderHitBadge(r)}
-              {opts?.fallbackLabel && checked && (
-                <span
-                  className="inline-flex items-center rounded-md border border-sky-400/45 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
-                  title="目标规格缺集时，由系统放宽规格自动补齐"
-                >
-                  {opts.fallbackLabel}
-                </span>
-              )}
-              {r.discount && (
-                <Badge variant={r.free ? 'warn' : 'primary'} className="font-semibold">
-                  {r.discount}
-                </Badge>
-              )}
-              {tags.res && <Badge variant={tags.res === '4K' ? 'primary' : 'default'}>{tags.res}</Badge>}
-              {tags.hdr && <Badge variant="warn">{tags.hdr}</Badge>}
-              {tags.source && <Badge variant="muted">{tags.source}</Badge>}
-              {tags.codec && <Badge variant="muted">{tags.codec}</Badge>}
-              {(r.sub_label || r.sub_zh) && <Badge variant="ok">{r.sub_label || '中字'}</Badge>}
-              {r.size && r.size !== '-' && (
-                <span className="tnum text-[11px] font-medium text-slate-300 ml-1">{r.size}</span>
-              )}
-              {seed > 0 && (
-                <span
-                  className={cn(
-                    'tnum text-[11px] font-semibold',
-                    seed >= 20 ? 'text-emerald-400' : seed >= 5 ? 'text-amber-300' : 'text-slate-500',
-                  )}
-                >
-                  ↑ {seed} 做种
-                </span>
-              )}
-            </div>
-
-            {/* JAV Recognition Strip (clickable -> opens JavDetailModal) */}
-            {!opts?.hidePoster && meta?.jav_code && (
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setJavDetailCode(meta.jav_code!)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-0.5 text-rose-100 hover:bg-rose-500/20 cursor-pointer text-left"
-                  title="点击查看番号详情与剧照预览"
-                >
-                  <Badge variant="primary" className="text-[10px]">JAV · {meta.jav_code}</Badge>
-                  <span className="font-medium">
-                    {meta.title}
-                    {meta.year ? ` (${meta.year})` : ''}
-                  </span>
-                </button>
-                {meta.actresses && meta.actresses.length > 0 && (
-                  <span className="text-slate-400">出演：{meta.actresses.slice(0, 6).join(' / ')}</span>
-                )}
-                {meta.in_lib && <Badge variant="ok">片库已有</Badge>}
-              </div>
-            )}
-
-            {/* TMDB Recognition Strip */}
-            {!opts?.hidePoster && meta?.title && !meta?.jav_code && (
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => openTmdbDetail(meta)}
-                  className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
-                >
-                  <Film className="h-3 w-3 text-indigo-400" />
-                  <span>
-                    {meta.title}
-                    {meta.year ? ` (${meta.year})` : ''}
-                  </span>
-                  {meta.vote ? (
-                    <span className="tnum inline-flex items-center gap-0.5 text-amber-300 ml-1">
-                      <Star className="h-2.5 w-2.5 fill-amber-400" />
-                      {Number(meta.vote).toFixed(1)}
-                    </span>
-                  ) : null}
-                </button>
-                {meta.in_lib && <Badge variant="ok">片库已有</Badge>}
-              </div>
-            )}
-
-            <p className="text-sm font-medium leading-snug text-slate-100 break-all group-hover:text-white">
-              {r.title}
-            </p>
-            {r.small_descr && <p className="text-xs text-slate-400 line-clamp-1">{r.small_descr}</p>}
-          </div>
-        </div>
-
-        {/* Clean 2-action controls: Parse Files + Download (picks path) */}
-        <div className="flex shrink-0 items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            title="解析种子内文件列表，勾选需要的集数或文件下载"
-            onClick={() =>
-              setParseTarget({
-                url: r.url,
-                title: r.title,
-                cat_key: r.cat_key,
-                cat_path: r.cat_path,
-                meta,
-              })
-            }
-          >
-            <ListChecks className="h-3.5 w-3.5" />
-            解析文件
-          </Button>
-          <Button
-            size="sm"
-            variant={queued || owned?.kind === 'downloading' || isOwnedDone ? 'secondary' : 'default'}
-            onClick={() => setSaveRows([r])}
-            className={
-              queued
-                ? 'text-emerald-300 border-emerald-500/30'
-                : owned?.kind === 'downloading'
-                  ? 'text-blue-200 border-blue-400/35'
-                  : isOwnedDone
-                    ? 'text-emerald-200 border-emerald-500/25'
-                    : ''
-            }
-          >
-            {queued ? (
-              <Check className="h-3.5 w-3.5" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            {queued
-              ? '已加入'
-              : owned?.kind === 'downloading'
-                ? '队列中'
-                : owned?.kind === 'seeding' && owned.exactSeed
-                  ? '已在做种'
-                  : isOwnedDone
-                    ? '洗版/重下'
-                    : '下载'}
-          </Button>
-        </div>
-      </div>
+        row={r}
+        meta={meta}
+        owned={owned}
+        queued={!!queuedUrls[r.url]}
+        checked={!!checkedUrls[r.url]}
+        batchMode={batchMode}
+        showCheckbox={!!(opts?.checkbox || batchMode)}
+        hidePoster={opts?.hidePoster}
+        fallbackLabel={opts?.fallbackLabel}
+        searchIntent={searchIntent}
+        seasonWarn={coverage?.season_warn}
+        onToggleCheck={(url, next) => setCheckedUrls((prev) => ({ ...prev, [url]: next }))}
+        onOpenTmdbDetail={openTmdbDetail}
+        onOpenJavDetail={setJavDetailCode}
+        onParseFiles={setParseTarget}
+        onDownload={(row) => setSaveRows([row])}
+      />
     )
   }
 
@@ -1428,165 +1120,43 @@ export function SearchPage() {
 
       {/* Filters & Sort Bar */}
       {rows.length > 0 && (
-        <section className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap gap-1.5">
-            {Object.entries(catCounts).map(([k, n]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setFCat(k)}
-                className={cn(
-                  'tnum rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-                  fCat === k ? 'bg-blue-600 text-white' : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]',
-                )}
-              >
-                {CAT_LABELS[k] || k} <span className="opacity-70">{n}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="h-4 w-px bg-white/10 hidden sm:block" />
-
-          {/* 分辨率单选（对齐发现页偏好规格） */}
-          <div className="flex flex-wrap items-center gap-1">
-            {(
-              [
-                ['any', '不限'],
-                ['4K', '4K'],
-                ['1080P', '1080P'],
-              ] as const
-            ).map(([val, lbl]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setResFilter(val)}
-                className={cn(
-                  'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
-                  resFilter === val
-                    ? 'border-blue-400/45 bg-blue-500/20 text-blue-200'
-                    : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-                )}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          <div className="h-4 w-px bg-white/10 hidden sm:block" />
-
-          {/* 画质/规格多选 */}
-          {(
-            [
-              ['HDR', specHdr, () => setSpecHdr((v) => !v)],
-              ['DV', specDv, () => setSpecDv((v) => !v)],
-              ['REMUX', specRemux, () => setSpecRemux((v) => !v)],
-              ['60fps', specFps60, () => setSpecFps60((v) => !v)],
-            ] as const
-          ).map(([lbl, on, toggle]) => (
-            <button
-              key={lbl}
-              type="button"
-              onClick={toggle}
-              className={cn(
-                'rounded-lg border px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
-                on
-                  ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
-                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-              )}
-            >
-              {lbl}
-            </button>
-          ))}
-
-          <div className="h-4 w-px bg-white/10 hidden sm:block" />
-
-          <button
-            type="button"
-            onClick={() => setOnlyFree((v) => !v)}
-            className={cn(
-              'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-              onlyFree
-                ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
-                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-            )}
-          >
-            {onlyFree ? '✓ 免费' : '免费'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setOnlySub((v) => !v)}
-            className={cn(
-              'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-              onlySub
-                ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
-                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-            )}
-          >
-            {onlySub ? '✓ 中字' : '中字'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setOnlyUnowned((v) => !v)}
-            className={cn(
-              'rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-              onlyUnowned
-                ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
-                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200',
-            )}
-          >
-            只看未下
-          </button>
-
-          {srcList.length > 1 && (
-            <select
-              value={fSrc}
-              onChange={(e) => setFSrc(e.target.value)}
-              className="h-7 rounded-lg border border-white/[0.09] bg-[#111520] px-2 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="">全部站点 ({srcList.length})</option>
-              {srcList.map(([s, n]) => (
-                <option key={s} value={s}>
-                  {s} ({n})
-                </option>
-              ))}
-            </select>
-          )}
-
-          <div className="ml-auto flex items-center gap-2">
-            <Input
-              value={refine}
-              onChange={(e) => setRefine(e.target.value)}
-              placeholder="结果内过滤…"
-              className="h-8 w-36 sm:w-44 text-xs rounded-lg"
-            />
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-              className="h-8 rounded-lg border border-white/[0.09] bg-[#111520] px-2.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="score">综合匹配</option>
-              <option value="sub">中字优先</option>
-              <option value="seeders">做种最多</option>
-              <option value="size">体积最大</option>
-            </select>
-            <Button
-              size="xs"
-              variant={batchMode ? 'default' : 'secondary'}
-              className="h-8"
-              onClick={() => {
-                if (batchMode) {
-                  setBatchMode(false)
-                  setCheckedUrls({})
-                } else {
-                  setBatchMode(true)
-                }
-              }}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-              {batchMode ? '完成' : '批量选择'}
-            </Button>
-          </div>
-        </section>
+        <SearchFilterBar
+          catCounts={catCounts}
+          fCat={fCat}
+          onFCatChange={setFCat}
+          resFilter={resFilter}
+          onResFilterChange={setResFilter}
+          specHdr={specHdr}
+          onToggleHdr={() => setSpecHdr((v) => !v)}
+          specDv={specDv}
+          onToggleDv={() => setSpecDv((v) => !v)}
+          specRemux={specRemux}
+          onToggleRemux={() => setSpecRemux((v) => !v)}
+          specFps60={specFps60}
+          onToggleFps60={() => setSpecFps60((v) => !v)}
+          onlyFree={onlyFree}
+          onToggleOnlyFree={() => setOnlyFree((v) => !v)}
+          onlySub={onlySub}
+          onToggleOnlySub={() => setOnlySub((v) => !v)}
+          onlyUnowned={onlyUnowned}
+          onToggleOnlyUnowned={() => setOnlyUnowned((v) => !v)}
+          srcList={srcList}
+          fSrc={fSrc}
+          onFSrcChange={setFSrc}
+          refine={refine}
+          onRefineChange={setRefine}
+          sortBy={sortBy}
+          onSortByChange={setSortBy}
+          batchMode={batchMode}
+          onToggleBatchMode={() => {
+            if (batchMode) {
+              setBatchMode(false)
+              setCheckedUrls({})
+            } else {
+              setBatchMode(true)
+            }
+          }}
+        />
       )}
 
       {/* Results Area (Automatic original-style hybrid grouping!) */}
@@ -1609,440 +1179,44 @@ export function SearchPage() {
               return renderRowCard(unit.r, idx)
             }
             const g = unit
-            const isOpen = !!openGroups[g.key]
             const repMeta = g.rows.map((r) => metaMap[r.title]).find((m) => m?.title)
-            const grpOwned = matchGroup(g.rows, repMeta, g.season)
-            const filterVal = groupFilter[g.key] || ''
-            const activeFacets = groupFacets[g.key] || []
-            const fbMap = groupFallbackMap[g.key] || {}
-            const groupRows = filterGroupRows(g.rows, filterVal).filter(
-              (r) => activeFacets.length === 0 || rowMatchesAllFacets(r, activeFacets) || Boolean(fbMap[r.url]),
-            )
-            const visiblePicked = groupRows.filter((r) => checkedUrls[r.url])
-            const facetChips = isOpen ? extractGroupFacets(g.rows) : []
-            const autoHint = groupAutoHint[g.key]
-            const selCov = isOpen
-              ? computeSelectionCoverage(g.rows, checkedUrls, fbMap, searchIntent.wantRng)
-              : null
-            const isGridOpen = !!groupGridOpen[g.key]
-            const activeFacetLabel = activeFacets.length > 0 ? activeFacets.map(facetLabelOf).join(' · ') : ''
-
             return (
-              <div
+              <SearchShowGroupCard
                 key={g.key}
-                className="overflow-hidden rounded-2xl border border-white/[0.09] bg-[#111520]/90 transition-colors hover:border-white/[0.15]"
-              >
-                {/* Show Group Header (with TMDB mini poster) */}
-                <div
-                  onClick={() => toggleGroup(g)}
-                  className="flex items-center justify-between gap-3 px-4 py-3.5 cursor-pointer hover:bg-white/[0.025]"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    {repMeta?.poster && (
-                      <img
-                        src={posterUrl(repMeta.poster, 'w185')}
-                        alt=""
-                        className="h-12 w-8 shrink-0 rounded-md object-cover border border-white/15"
-                      />
-                    )}
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {isOpen ? (
-                          <ChevronDown className="h-4 w-4 text-blue-400 shrink-0" />
-                        ) : (
-                          <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-                        )}
-                        <span className="text-sm font-semibold text-white">
-                          {repMeta?.title || g.show}
-                        </span>
-                        {g.season != null && <Badge variant="primary">第 {g.season} 季</Badge>}
-                        {grpOwned.libBadge && (
-                          <Badge
-                            variant={grpOwned.libBadge.kind === 'in_lib' ? 'ok' : 'primary'}
-                            title={grpOwned.libBadge.detail}
-                          >
-                            {grpOwned.libBadge.label}
-                          </Badge>
-                        )}
-                        {grpOwned.seedBadge && (
-                          <span
-                            className={cn(
-                              'tnum inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold',
-                              grpOwned.seedBadge.kind === 'downloading'
-                                ? 'border-blue-400/50 bg-blue-500/25 text-blue-100 animate-pulse'
-                                : 'border-emerald-400/50 bg-emerald-500/22 text-emerald-100',
-                            )}
-                          >
-                            {grpOwned.seedBadge.label}
-                          </span>
-                        )}
-                        {repMeta?.vote ? (
-                          <span className="tnum inline-flex items-center gap-0.5 text-xs font-semibold text-amber-300">
-                            <Star className="h-3 w-3 fill-amber-400" />
-                            {Number(repMeta.vote).toFixed(1)}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                        <Badge variant="default" className="tnum">{g.rows.length} 个资源</Badge>
-                        {g.maxSeed > 0 && (
-                          <span className="tnum text-emerald-400">最高做种 {g.maxSeed}</span>
-                        )}
-                        {g.coveredEps.size > 0 && (
-                          <Badge variant="ok" className="tnum">本组合计覆盖 {g.coveredEps.size} 集</Badge>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <span className="shrink-0 text-xs font-medium text-blue-400">
-                    {isOpen ? '收起' : '展开资源'}
-                  </span>
-                </div>
-
-                {/* Expanded Show Group Body */}
-                {isOpen && (
-                  <div className="border-t border-white/[0.07] bg-[#0B0E16]/75 p-4 space-y-3">
-                    {/* Shared TMDB Hero Card inside Group */}
-                    {repMeta?.title && (
-                      <div className="flex items-start gap-3.5 rounded-xl border border-white/[0.07] bg-[#121726]/80 p-3">
-                        {repMeta.poster && (
-                          <img
-                            src={posterUrl(repMeta.poster, 'w185')}
-                            alt=""
-                            className="h-20 w-14 shrink-0 rounded-lg object-cover border border-white/15"
-                          />
-                        )}
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold text-white">
-                              {repMeta.title} {repMeta.year ? `(${repMeta.year})` : ''}
-                            </span>
-                            {repMeta.in_lib && <Badge variant="ok">已在片库</Badge>}
-                            {repMeta.tmdb_id && (
-                              <button
-                                type="button"
-                                onClick={() => openTmdbDetail(repMeta)}
-                                className="text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer"
-                              >
-                                查看完整分集与详情 →
-                              </button>
-                            )}
-                          </div>
-                          {repMeta.overview && (
-                            <p className="line-clamp-2 text-xs leading-relaxed text-slate-400">
-                              {repMeta.overview}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Multi-select + Flexible Group Filter + Intent Auto-Pick Toolbar */}
-                    <div className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer shrink-0">
-                          <input
-                            type="checkbox"
-                            checked={groupRows.length > 0 && groupRows.every((r) => checkedUrls[r.url])}
-                            onChange={(e) => {
-                              const on = e.target.checked
-                              setCheckedUrls((prev) => {
-                                const next = { ...prev }
-                                for (const r of groupRows) next[r.url] = on
-                                return next
-                              })
-                            }}
-                            className="h-4 w-4 accent-blue-500 cursor-pointer"
-                          />
-                          <span className="tnum">
-                            全选 ({visiblePicked.length}/{groupRows.length}
-                            {groupRows.length < g.rows.length ? ` · 共 ${g.rows.length}` : ''})
-                          </span>
-                        </label>
-
-                        <div className="relative flex items-center flex-1 min-w-[200px] max-w-md">
-                          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
-                          <Input
-                            type="text"
-                            value={filterVal}
-                            onChange={(e) => updateGroupFilter(g, e.target.value)}
-                            placeholder="组内过滤：关键词（如 friDay WEB-DL）或集号（如 2 / 1-9）"
-                            className="h-7 w-full pl-8 pr-7 text-xs rounded-lg bg-[#0A0D14]/80"
-                          />
-                          {filterVal && (
-                            <button
-                              type="button"
-                              onClick={() => updateGroupFilter(g, '')}
-                              title="清空组内过滤"
-                              className="absolute right-2 text-slate-400 hover:text-white cursor-pointer"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-
-                        {hasIntent && (
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            title="按当前搜索意图（季号/集号范围）自动去重勾选当前列表中的匹配资源"
-                            onClick={() => applyGroupIntentPick(g, filterVal)}
-                          >
-                            <Sparkles className="h-3 w-3 text-blue-400" />
-                            按意图勾选
-                          </Button>
-                        )}
-
-                        <div className="ml-auto">
-                          <Button
-                            size="xs"
-                            variant={selCov && selCov.missingEps.length > 0 && visiblePicked.length > 0 ? 'secondary' : 'default'}
-                            disabled={visiblePicked.length === 0}
-                            onClick={() => setSaveRows(visiblePicked)}
-                            className={cn(
-                              selCov &&
-                                selCov.missingEps.length > 0 &&
-                                visiblePicked.length > 0 &&
-                                'border border-amber-400/45 text-amber-200 hover:bg-amber-500/20',
-                            )}
-                          >
-                            <Download className="h-3 w-3" />
-                            {selCov && visiblePicked.length > 0
-                              ? selCov.missingEps.length === 0
-                                ? `下载选中 (${selCov.coveredCount}集 · 齐全)`
-                                : `下载选中 (${selCov.coveredCount}/${selCov.totalWant}集 · 缺${selCov.missingEps.length}集)`
-                              : `下载选中 (${visiblePicked.length})`}
-                          </Button>
-                        </div>
-                      </div>
-
-                      {/* Dynamic Multi-Select Spec & Release-Group Facet Chips */}
-                      {facetChips.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.05] pt-2">
-                          <span className="text-[11px] text-slate-500 shrink-0">规格筛选：</span>
-                          {facetChips.map((chip) => {
-                            const active = activeFacets.includes(chip.id)
-                            return (
-                              <button
-                                key={chip.id}
-                                type="button"
-                                onClick={() => toggleGroupFacet(g, chip.id)}
-                                className={cn(
-                                  'tnum inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
-                                  active
-                                    ? chip.category === 'res'
-                                      ? 'border-blue-400/60 bg-blue-500/25 text-blue-100'
-                                      : chip.category === 'video'
-                                        ? 'border-amber-400/55 bg-amber-500/20 text-amber-100'
-                                        : chip.category === 'attr'
-                                          ? 'border-emerald-400/55 bg-emerald-500/20 text-emerald-100'
-                                          : 'border-indigo-400/55 bg-indigo-500/20 text-indigo-100'
-                                    : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:border-blue-400/35 hover:text-white',
-                                )}
-                              >
-                                {active && <Check className="h-2.5 w-2.5" />}
-                                <span>{chip.label}</span>
-                                <span className="opacity-60">{chip.count}</span>
-                              </button>
-                            )
-                          })}
-                          {activeFacets.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setGroupFacets((p) => ({ ...p, [g.key]: [] }))
-                                if (hasIntent) applyGroupIntentPick(g, filterVal, [])
-                              }}
-                              className="text-[11px] text-slate-400 hover:text-white ml-1 cursor-pointer"
-                            >
-                              清空规格
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Real-time 0ms Selection Coverage & Tiered Fallback Strategy Bar */}
-                      {selCov ? (
-                        <div
-                          className={cn(
-                            'rounded-lg border px-2.5 py-2 space-y-2 transition-colors',
-                            selCov.missingEps.length === 0 && selCov.fallbackCount === 0
-                              ? 'border-emerald-400/30 bg-emerald-500/[0.08]'
-                              : selCov.missingEps.length === 0 && selCov.fallbackCount > 0
-                                ? 'border-sky-400/35 bg-sky-500/[0.08]'
-                                : 'border-amber-400/35 bg-amber-500/[0.08]',
-                          )}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                              {selCov.missingEps.length === 0 ? (
-                                <span
-                                  className={cn(
-                                    'font-semibold tnum',
-                                    selCov.fallbackCount > 0 ? 'text-sky-200' : 'text-emerald-200',
-                                  )}
-                                >
-                                  ✓ 已选 {selCov.coveredCount}/{selCov.totalWant} 集齐全
-                                </span>
-                              ) : (
-                                <span className="font-semibold text-amber-200 tnum">
-                                  ⚠ 已选 {selCov.coveredCount}/{selCov.totalWant} 集
-                                </span>
-                              )}
-                              {activeFacetLabel && (
-                                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
-                                  {activeFacetLabel}
-                                </span>
-                              )}
-                              {selCov.fallbackCount > 0 && (
-                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-200 tnum">
-                                  含 {selCov.fallbackCount} 集降级补齐
-                                </span>
-                              )}
-                              {selCov.totalBytes > 0 && (
-                                <span className="text-slate-400 tnum">· {fmtBytes(selCov.totalBytes)}</span>
-                              )}
-                              {selCov.missingEps.length > 0 && (
-                                <span className="text-amber-300/95 tnum">
-                                  · 缺{' '}
-                                  <button
-                                    type="button"
-                                    onClick={() => updateGroupFilter(g, String(selCov.missingEps[0]))}
-                                    className="underline decoration-dotted hover:text-amber-100 cursor-pointer"
-                                    title="点击快速定位首个缺失集"
-                                  >
-                                    {selCov.missingText}
-                                  </button>
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                              {selCov.missingEps.length > 0 && selCov.availableMissingCount > 0 && (
-                                <Button
-                                  size="xs"
-                                  variant="secondary"
-                                  onClick={() => handleGroupFallbackFill(g)}
-                                  className="h-6 border border-sky-400/45 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
-                                >
-                                  <Sparkles className="h-3 w-3 text-sky-300" />
-                                  放宽规格补齐缺失的 {selCov.availableMissingCount} 集
-                                </Button>
-                              )}
-                              {selCov.fallbackCount > 0 && (
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  onClick={() => handleClearGroupFallback(g)}
-                                  className="h-6 text-[11px] text-sky-300 hover:text-white"
-                                >
-                                  仅保留{activeFacetLabel ? ` ${activeFacetLabel}` : '主规格'}
-                                </Button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setGroupGridOpen((p) => ({ ...p, [g.key]: !p[g.key] }))}
-                                className="inline-flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white cursor-pointer"
-                              >
-                                集号格 {isGridOpen ? '▴' : '▾'}
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Collapsible 4-State Episode Coverage Grid */}
-                          {isGridOpen && searchIntent.wantRng && (
-                            <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
-                              <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto pr-1">
-                                {Array.from(
-                                  { length: searchIntent.wantRng[1] - searchIntent.wantRng[0] + 1 },
-                                  (_, i) => searchIntent.wantRng![0] + i,
-                                ).map((ep) => {
-                                  const st = selCov.epStates.get(ep) || 'none'
-                                  const clickable = st !== 'none'
-                                  return (
-                                    <button
-                                      key={ep}
-                                      type="button"
-                                      disabled={!clickable}
-                                      onClick={() => clickable && updateGroupFilter(g, String(ep))}
-                                      title={
-                                        st === 'primary'
-                                          ? `第 ${ep} 集：已勾选（主规格），点击定位`
-                                          : st === 'fallback'
-                                            ? `第 ${ep} 集：已勾选（降级补齐），点击定位`
-                                            : st === 'available'
-                                              ? `第 ${ep} 集：未勾选但组内有源，点击定位`
-                                              : `第 ${ep} 集：当前组内无源`
-                                      }
-                                      className={cn(
-                                        'tnum rounded px-1.5 py-0.5 text-[10.5px] font-medium border transition-colors',
-                                        st === 'primary'
-                                          ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35 cursor-pointer'
-                                          : st === 'fallback'
-                                            ? 'border-sky-400/50 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35 cursor-pointer'
-                                            : st === 'available'
-                                              ? 'border-amber-400/50 border-dashed bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
-                                              : 'border-white/[0.05] bg-white/[0.02] text-slate-600 cursor-default',
-                                      )}
-                                    >
-                                      {ep}
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-400">
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="h-2 w-2 rounded-sm bg-emerald-400/80" /> 已选主规格
-                                </span>
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="h-2 w-2 rounded-sm bg-sky-400/80" /> 已选降级补齐
-                                </span>
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="h-2 w-2 rounded-sm border border-amber-400/70 bg-amber-500/30" /> 未选有源（点击定位）
-                                </span>
-                                <span className="inline-flex items-center gap-1">
-                                  <span className="h-2 w-2 rounded-sm bg-slate-700" /> 无源
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        hasIntent &&
-                        autoHint &&
-                        autoHint.count > 0 && (
-                          <div className="border-t border-white/[0.05] pt-1.5 text-[11px] text-emerald-300/90 tnum">
-                            已按意图自动勾选 {autoHint.count} 条
-                            {autoHint.coveredEps > 0 ? `（覆盖 ${autoHint.coveredEps} 集` : ''}
-                            {autoHint.dupSkipped > 0
-                              ? `${autoHint.coveredEps > 0 ? '，' : '（'}同集去重跳过 ${autoHint.dupSkipped} 个其他版本`
-                              : ''}
-                            {autoHint.coveredEps > 0 || autoHint.dupSkipped > 0 ? '）' : ''}
-                          </div>
-                        )
-                      )}
-                    </div>
-
-                    {/* Episode Rows */}
-                    <div className="space-y-2">
-                      {groupRows.length === 0 ? (
-                        <p className="py-4 text-center text-xs text-slate-500">
-                          本组内没有匹配当前筛选条件的资源
-                        </p>
-                      ) : (
-                        groupRows.map((r, ri) =>
-                          renderRowCard(r, ri, {
-                            checkbox: true,
-                            hidePoster: true,
-                            groupMeta: repMeta,
-                            fallbackLabel: fbMap[r.url],
-                          }),
-                        )
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+                group={g}
+                isOpen={!!openGroups[g.key]}
+                repMeta={repMeta}
+                grpOwned={matchGroup(g.rows, repMeta, g.season)}
+                filterVal={groupFilter[g.key] || ''}
+                activeFacets={groupFacets[g.key] || []}
+                fbMap={groupFallbackMap[g.key] || {}}
+                checkedUrls={checkedUrls}
+                autoHint={groupAutoHint[g.key]}
+                isGridOpen={!!groupGridOpen[g.key]}
+                hasIntent={hasIntent}
+                searchIntent={searchIntent}
+                onToggleGroup={toggleGroup}
+                onOpenTmdbDetail={openTmdbDetail}
+                onToggleAllGroupRows={(groupRows, on) =>
+                  setCheckedUrls((prev) => {
+                    const next = { ...prev }
+                    for (const r of groupRows) next[r.url] = on
+                    return next
+                  })
+                }
+                onUpdateGroupFilter={updateGroupFilter}
+                onApplyGroupIntentPick={applyGroupIntentPick}
+                onDownloadSelected={(picked) => setSaveRows(picked)}
+                onToggleGroupFacet={toggleGroupFacet}
+                onClearGroupFacets={(grp, fv) => {
+                  setGroupFacets((p) => ({ ...p, [grp.key]: [] }))
+                  if (hasIntent) applyGroupIntentPick(grp, fv, [])
+                }}
+                onFallbackFill={handleGroupFallbackFill}
+                onClearFallback={handleClearGroupFallback}
+                onToggleGridOpen={(key) => setGroupGridOpen((p) => ({ ...p, [key]: !p[key] }))}
+                renderRow={renderRowCard}
+              />
             )
           })}
 
