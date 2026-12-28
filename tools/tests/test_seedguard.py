@@ -387,4 +387,11 @@ if FAILED:
     for f in FAILED:
         print("  FAILED:", f)
 shutil.rmtree(TMP, ignore_errors=True)
-sys.exit(1 if FAILED else 0)
+if __name__ == "__main__":
+    sys.exit(1 if FAILED else 0)
+else:
+    import unittest
+
+    class TestSeedguardScript(unittest.TestCase):
+        def test_seedguard_suite(self):
+            self.assertEqual(FAILED, [], f"seedguard assertions failed: {FAILED}")

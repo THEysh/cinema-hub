@@ -30,7 +30,7 @@ import {
   waitAsyncJob,
   type AdultMovieItem,
 } from '@/lib/api'
-import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
+import { copyTextSafe, launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
 import { parseAdultTags, parseAdultVideoTags, type ParsedAdultTags } from '@/lib/adultTags'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
@@ -430,12 +430,9 @@ export function AdultMovieWall({
   }
 
   const copyPath = async (p: string) => {
-    try {
-      await navigator.clipboard.writeText(p)
-      toast.success('已复制路径')
-    } catch {
-      toast.info(p)
-    }
+    const ok = await copyTextSafe(p)
+    if (ok) toast.success('已复制到剪贴板')
+    else toast.info(p)
   }
 
   const primaryVideo = selected?.videos?.[0] || null

@@ -21,6 +21,7 @@ import {
 import { toast } from 'sonner'
 import { api, jfOpenUrl, posterUrl, type SubscriptionItem } from '@/lib/api'
 import {
+  copyTextSafe,
   launchExternalPlayer,
   playerDisplayName,
   useExternalPlayer,
@@ -247,10 +248,10 @@ export function SubDetailModal({
               ? {
                   label: '再次复制',
                   onClick: () => {
-                    navigator.clipboard?.writeText(res.url!).then(
-                      () => toast.success('已复制播放直链'),
-                      () => toast.error('复制失败'),
-                    )
+                    void copyTextSafe(res.url!).then((ok) => {
+                      if (ok) toast.success('已复制播放直链')
+                      else toast.error('复制失败')
+                    })
                   },
                 }
               : undefined,
@@ -266,10 +267,10 @@ export function SubDetailModal({
             ? {
                 label: '复制直链',
                 onClick: () => {
-                  navigator.clipboard?.writeText(res.url!).then(
-                    () => toast.success('已复制播放直链'),
-                    () => toast.error('复制失败'),
-                  )
+                  void copyTextSafe(res.url!).then((ok) => {
+                    if (ok) toast.success('已复制播放直链')
+                    else toast.error('复制失败')
+                  })
                 },
               }
             : undefined,

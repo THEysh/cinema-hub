@@ -22,7 +22,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isEmbyServer, mediaServerDisplayName, resolvePortalUrls } from '@/lib/api'
-import { setLanBaseOrigin } from '@/lib/player'
+import { copyTextSafe, setLanBaseOrigin } from '@/lib/player'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
 import { cn, fmtSpeed } from '@/lib/utils'
 import { useAppStore } from '@/store/app'
@@ -222,25 +222,14 @@ export function AppShell() {
 
   const copyLanUrl = async () => {
     if (!lanUrl) return
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(lanUrl)
-      } else {
-        const ta = document.createElement('textarea')
-        ta.value = lanUrl
-        ta.style.position = 'fixed'
-        ta.style.opacity = '0'
-        document.body.appendChild(ta)
-        ta.select()
-        document.execCommand('copy')
-        document.body.removeChild(ta)
-      }
+    const ok = await copyTextSafe(lanUrl)
+    if (ok) {
       setLanCopied(true)
       toast.success(`已复制局域网地址：${lanUrl}`, {
         description: '同一 Wi-Fi / 局域网下的手机、平板或电视浏览器打开即可访问',
       })
       window.setTimeout(() => setLanCopied(false), 1800)
-    } catch {
+    } else {
       toast.error('复制失败，请手动复制：' + lanUrl)
     }
   }

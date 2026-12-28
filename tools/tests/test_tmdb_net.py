@@ -248,15 +248,27 @@ not-an-ip api.themoviedb.org
     check("example.com" not in d, "非白名单域名不进来")
 
 
-try:
-    main()
-finally:
-    T._STOP.set()
-    shutil.rmtree(BASE, ignore_errors=True)
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        T._STOP.set()
+        shutil.rmtree(BASE, ignore_errors=True)
 
-print()
-if FAILED:
-    print("ok=0 fail=%d" % len(FAILED))
-    print("失败项：%r" % (FAILED,))
-    sys.exit(1)
-print("ok=%d fail=0" % len(PASSED))
+    print()
+    if FAILED:
+        print("ok=0 fail=%d" % len(FAILED))
+        print("失败项：%r" % (FAILED,))
+        sys.exit(1)
+    print("ok=%d fail=0" % len(PASSED))
+else:
+    import unittest
+
+    class TestTmdbNetScript(unittest.TestCase):
+        def test_tmdb_net_suite(self):
+            try:
+                main()
+            finally:
+                T._STOP.set()
+                shutil.rmtree(BASE, ignore_errors=True)
+            self.assertEqual(FAILED, [], f"tmdb_net assertions failed: {FAILED}")

@@ -606,11 +606,11 @@ def status():
     with _lock:
         out = {}
         for host, items in _ips.items():
-            ok = [x for x in items if x["ok"]]
+            ok = [x for x in items if isinstance(x, dict) and x.get("ok")]
             out[host] = {
                 "ok": len(ok),
                 "total": len(items),
-                "best_ms": ok[0]["ms"] if ok else None,
-                "current": ok[0]["ip"] if ok else (items[0]["ip"] if items else None),
+                "best_ms": ok[0].get("ms") if ok else None,
+                "current": ok[0].get("ip") if ok else (items[0].get("ip") if items and isinstance(items[0], dict) else None),
             }
     return {"enabled": _installed, "refreshed_at": int(_last_refresh), "hosts": out}

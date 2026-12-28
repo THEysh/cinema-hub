@@ -1222,74 +1222,74 @@ export function BrushSection() {
               </button>
             )}
 
-            {acc && (
-              <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
-                {/* Compact frameless single-row Daily Upload Cap (24h calendar day 00:00 reset) */}
-                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-[11px]">
-                  <div
-                    className="flex flex-wrap items-center gap-1.5 min-w-0"
-                    title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复（0 = 不限）"
+            {/* Compact frameless single-row Daily Upload Cap (driven by local qB, always visible even if M-Team JWT expired) */}
+            <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-[11px]">
+                <div
+                  className="flex flex-wrap items-center gap-1.5 min-w-0"
+                  title="按 24 小时自然日（00:00 重置）统计本机 qB 全机上传；达标后自动将上传限速压至 1 KB/s（保持做种不掉时魔），次日 00:00 自动恢复（0 = 不限）"
+                >
+                  <span className="font-medium text-slate-200 whitespace-nowrap">每日上传上限</span>
+                  <span className="tnum text-slate-400 whitespace-nowrap">
+                    今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
+                    {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
+                  </span>
+                  <span
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-white/15 text-[10px] text-slate-400 cursor-help"
+                    aria-label="自然日 00:00 重置，达标自动压至 1 KB/s 保时魔，0 = 不限"
                   >
-                    <span className="font-medium text-slate-200 whitespace-nowrap">每日上传上限</span>
-                    <span className="tnum text-slate-400 whitespace-nowrap">
-                      今日已传 <strong className="text-emerald-300">{Number(st?.daily_ul?.today_gb ?? 0).toFixed(1)} GB</strong>
-                      {Number(dailyUploadLimitGb) > 0 ? ` / ${Number(dailyUploadLimitGb)} GB` : ''}
-                    </span>
-                    <span
-                      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-white/15 text-[10px] text-slate-400 cursor-help"
-                      aria-label="自然日 00:00 重置，达标自动压至 1 KB/s 保时魔，0 = 不限"
-                    >
-                      ?
-                    </span>
-                    {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <div className="inline-flex items-center gap-1">
-                      <Input
-                        type="number"
-                        min={0}
-                        max={100000}
-                        value={dailyUploadLimitGb}
-                        onChange={(e) => {
-                          setCfgDirty(true)
-                          setDailyUploadLimitGb(e.target.value)
-                        }}
-                        placeholder="0"
-                        className="tnum h-7 w-16 px-2 text-[11px]"
-                      />
-                      <span className="text-[10px] text-slate-500">GB</span>
-                    </div>
-                    {[0, 100, 200].map((gb) => (
-                      <button
-                        key={gb}
-                        type="button"
-                        onClick={() => {
-                          setCfgDirty(true)
-                          setDailyUploadLimitGb(String(gb))
-                        }}
-                        className={cn(
-                          'h-7 rounded-md border px-2 text-[11px] tnum cursor-pointer transition-colors',
-                          Number(dailyUploadLimitGb) === gb
-                            ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
-                            : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
-                        )}
-                      >
-                        {gb === 0 ? '不限' : `${gb}G`}
-                      </button>
-                    ))}
-                    {cfgDirty && (
-                      <button
-                        type="button"
-                        onClick={() => saveCfgMut.mutate()}
-                        disabled={saveCfgMut.isPending}
-                        className="h-7 rounded-md bg-blue-600 px-2.5 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
-                      >
-                        {saveCfgMut.isPending ? '保存中…' : '保存'}
-                      </button>
-                    )}
-                  </div>
+                    ?
+                  </span>
+                  {st?.daily_ul?.capped && <Badge variant="warn">1 KB/s 保护中</Badge>}
                 </div>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <div className="inline-flex items-center gap-1">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={dailyUploadLimitGb}
+                      onChange={(e) => {
+                        setCfgDirty(true)
+                        setDailyUploadLimitGb(e.target.value)
+                      }}
+                      placeholder="0"
+                      className="tnum h-7 w-16 px-2 text-[11px]"
+                    />
+                    <span className="text-[10px] text-slate-500">GB</span>
+                  </div>
+                  {[0, 100, 200].map((gb) => (
+                    <button
+                      key={gb}
+                      type="button"
+                      onClick={() => {
+                        setCfgDirty(true)
+                        setDailyUploadLimitGb(String(gb))
+                      }}
+                      className={cn(
+                        'h-7 rounded-md border px-2 text-[11px] tnum cursor-pointer transition-colors',
+                        Number(dailyUploadLimitGb) === gb
+                          ? 'border-blue-400/40 bg-blue-500/20 text-blue-200'
+                          : 'border-white/[0.07] bg-white/[0.03] text-slate-400 hover:text-white',
+                      )}
+                    >
+                      {gb === 0 ? '不限' : `${gb}G`}
+                    </button>
+                  ))}
+                  {cfgDirty && (
+                    <button
+                      type="button"
+                      onClick={() => saveCfgMut.mutate()}
+                      disabled={saveCfgMut.isPending}
+                      className="h-7 rounded-md bg-blue-600 px-2.5 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
+                    >
+                      {saveCfgMut.isPending ? '保存中…' : '保存'}
+                    </button>
+                  )}
+                </div>
+              </div>
 
+              {acc && (
                 <div className="tnum flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-slate-400">
                   <span>
                     本机累计 ↑ {fmtTrafficUnit(qb?.alltime_ul, trafficUnit)} / ↓ {fmtTrafficUnit(qb?.alltime_dl, trafficUnit)}
@@ -1302,8 +1302,8 @@ export function BrushSection() {
                     </span>
                   ) : null}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           {/* 3. M-Team Keepalive Login Card */}

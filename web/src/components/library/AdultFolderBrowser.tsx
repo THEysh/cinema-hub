@@ -38,7 +38,7 @@ import {
   type AdultFsVideo,
   type AdultJavMeta,
 } from '@/lib/api'
-import { launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
+import { copyTextSafe, launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
 import { parseAdultVideoTags } from '@/lib/adultTags'
 import { restoreScrollWhenReady } from '@/lib/scrollMemory'
@@ -524,12 +524,9 @@ export function AdultFolderBrowser({
   }, [activeImageIdx, images.length])
 
   const copyText = async (txt: string) => {
-    try {
-      await navigator.clipboard.writeText(txt)
-      toast.success('已复制路径')
-    } catch {
-      toast.info(txt)
-    }
+    const ok = await copyTextSafe(txt)
+    if (ok) toast.success('已复制到剪贴板')
+    else toast.info(txt)
   }
 
   const goParent = () => {
