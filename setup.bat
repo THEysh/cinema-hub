@@ -19,7 +19,7 @@ if "%DATA_DIR:~-1%"=="/" set "DATA_DIR=%DATA_DIR:~0,-1%"
 echo.
 echo 请选择部署模式：
 echo   [1] 模式一：基础 (finder + streamer) + Jellyfin（3 容器，默认）
-echo   [2] 模式二：基础轻量 (finder + streamer)（2 容器，适合已有 Jellyfin）
+echo   [2] 模式二：基础轻量 (finder + streamer)（2 容器，适合已有 Jellyfin / Emby）
 set /p "MODE=请输入 1 或 2（回车默认 1）: "
 if "%MODE%"=="" set "MODE=1"
 
@@ -30,15 +30,14 @@ mkdir "%DATA_DIR:/=\%\media\movies" 2>nul
 mkdir "%DATA_DIR:/=\%\media\tv" 2>nul
 mkdir "%DATA_DIR:/=\%\media\adult" 2>nul
 
-echo [2/3] 正在写入 .env 配置（已存在则保留原文件并更新 D1_ROOT）...
+echo [2/3] 正在记住数据盘挂载路径（后续更新与重启自动生效）...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$envFile = Join-Path '%~dp0' '.env'; $d1 = '%DATA_DIR%';" ^
   "if (-not (Test-Path $envFile)) {" ^
-  "  @('D1_ROOT=' + $d1, 'QB_URL=http://host.docker.internal:8080', 'QB_PATH_MAP=/data=' + $d1, 'TZ=Asia/Shanghai') | Set-Content -Encoding UTF8 $envFile" ^
+  "  @('D1_ROOT=' + $d1, 'TZ=Asia/Shanghai') | Set-Content -Encoding UTF8 $envFile" ^
   "} else {" ^
   "  $lines = Get-Content $envFile;" ^
   "  if ($lines -match '^D1_ROOT=') { $lines = $lines -replace '^D1_ROOT=.*', ('D1_ROOT=' + $d1) } else { $lines += ('D1_ROOT=' + $d1) };" ^
-  "  if (-not ($lines -match '^QB_PATH_MAP=')) { $lines += ('QB_PATH_MAP=/data=' + $d1) };" ^
   "  $lines | Set-Content -Encoding UTF8 $envFile" ^
   "}"
 

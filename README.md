@@ -235,11 +235,16 @@ $env:D1_ROOT="D:/media"; docker compose -f docker-compose.lite.yml up -d
 <details>
 <summary>进阶：按需叠加 NVIDIA 显卡硬解 / 代理 / Docker 版 qBittorrent</summary>
 
-在项目根目录 `.env` 中通过 `COMPOSE_FILE` 按需叠加（Windows 用 `;` 分隔，Linux/macOS 用 `:` 分隔）：
+启动时用 `-f` 直接叠加对应文件即可（全程无需手动编辑配置文件）：
 
 - `compose/docker-compose.gpu.yml`：为 Jellyfin 开启 NVIDIA 显卡硬件转码
 - `compose/docker-compose.proxy.yml`：外网字幕/刮削显式走宿主机代理
 - `compose/docker-compose.qb.yml`：在 Docker 容器内运行 qBittorrent
+
+```bash
+# 示例：开启 NVIDIA 显卡硬解
+docker compose -f docker-compose.yml -f compose/docker-compose.gpu.yml up -d
+```
 
 </details>
 

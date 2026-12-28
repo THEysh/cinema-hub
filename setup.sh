@@ -18,7 +18,7 @@ DATA_DIR="${DATA_DIR%/}"
 echo ""
 echo "请选择部署模式："
 echo "  [1] 模式一：基础 (finder + streamer) + Jellyfin（3 容器，默认）"
-echo "  [2] 模式二：基础轻量 (finder + streamer)（2 容器，适合已有 Jellyfin）"
+echo "  [2] 模式二：基础轻量 (finder + streamer)（2 容器，适合已有 Jellyfin / Emby）"
 read -r -p "请输入 1 或 2（回车默认 1）: " MODE
 MODE="${MODE:-1}"
 
@@ -26,11 +26,10 @@ echo ""
 echo "[1/3] 正在创建数据盘目录骨架：$DATA_DIR"
 mkdir -p "$DATA_DIR/downloads" "$DATA_DIR/media/movies" "$DATA_DIR/media/tv" "$DATA_DIR/media/adult"
 
-echo "[2/3] 正在写入 .env 配置..."
+echo "[2/3] 正在记住数据盘挂载路径（后续更新与重启自动生效）..."
 if [ ! -f .env ]; then
   cat > .env <<EOF
 D1_ROOT=${DATA_DIR}
-QB_URL=http://host.docker.internal:8080
 TZ=Asia/Shanghai
 EOF
 else
