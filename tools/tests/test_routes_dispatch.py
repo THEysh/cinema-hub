@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+import glob
 import os
 import sys
 import unittest
@@ -123,6 +125,24 @@ class RouteDispatchTests(unittest.TestCase):
         h5 = _MockHandler()
         self.assertTrue(ops_routes.handle_post(h5, "/api/eps/prio", {}, server))
         self.assertEqual(h5.resp[0], 400)
+
+    def test_all_route_srv_refs_exist(self):
+        routes_dir = os.path.join(os.path.dirname(__file__), "..", "routes")
+        route_files = sorted(glob.glob(os.path.join(routes_dir, "*_routes.py")))
+        self.assertGreaterEqual(len(route_files), 11)
+        missing = []
+        for fp in route_files:
+            with open(fp, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fp)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "srv"
+                    and not hasattr(server, node.attr)
+                ):
+                    missing.append(f"{os.path.basename(fp)}:{node.lineno} srv.{node.attr}")
+        self.assertEqual(missing, [], f"路由模块引用了 server.py 不存在的符号: {missing}")
 
 
 if __name__ == "__main__":
