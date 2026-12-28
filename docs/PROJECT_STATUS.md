@@ -1,150 +1,91 @@
 # Cinema Hub 项目当前状态汇总
 
-> 更新时间：2026-12-21  
+> 更新时间：2026-12-28  
 > 当前版本：**`v2.10.6`**（GitHub：`THEysh/cinema-hub`，分支 `main`）
 
 ---
 
 ## 1. 项目定位与架构总览
 
-**Cinema Hub** 是一套面向家庭宽带 / NAS 用户的轻量级私有影院与 M-Team（馒头）PT 自动化中枢，采用「**极简容器 + 宿主机 qBittorrent**」架构：
+**Cinema Hub（影视助手）** 是一套面向家庭宽带 / NAS 用户的轻量级私有影院与 M-Team（馒头）PT 自动化中枢，采用「**极简容器 + 宿主机 qBittorrent**」架构：
 
-| 部署模式          | Compose 文件                | 包含容器                                     | 适用场景                          |
-| ------------- | ------------------------- | ---------------------------------------- | ----------------------------- |
-| **标准全家桶（推荐）** | `docker-compose.yml`      | `finder` + `jellyfin` + `streamer`（3 容器） | 新手一键部署，自带 Jellyfin 与内置转码流媒体服务 |
-| **轻量接入模式**    | `docker-compose.lite.yml` | `finder` + `streamer`（2 容器）              | 已有现成 Jellyfin 的 NAS / 老用户     |
+| 部署模式 | Compose 文件 | 包含容器 | 适用场景 |
+| --- | --- | --- | --- |
+| **标准全家桶（推荐）** | `docker-compose.yml` | `finder` + `jellyfin` + `streamer`（3 容器） | 新手一键部署，自带 Jellyfin 与内置转码流媒体服务 |
+| **轻量接入模式** | `docker-compose.lite.yml` | `finder` + `streamer`（2 容器） | 已有现成 **Jellyfin** 或 **Emby** 的 NAS / 老用户 |
 
-- **已废弃并移除**：Prowlarr、FlareSolverr（消除冗余容器与维护负担，改为可插拔直连 PT 站点适配层）。
-- **下载器接入**：推荐宿主机安装 qBittorrent（Windows / Linux / NAS），通过 `host.docker.internal` 或局域网 IP 接入，支持自动端口探测与默认保存路径自动对齐。
-- **Web 一键更新**：默认挂载 `/var/run/docker.sock`，支持网页端检测 GitHub Release、实时显示拉取进度条，并在官方 `ghcr.io` 遇到 `EOF`/断流时自动回落至国内加速源（`ghcr.nju.edu.cn` / `ghcr.m.daocloud.io`）并自动 retag。
+- **媒体服务器双支持**：通过统一适配层 `tools/media_server.py` 原生兼容 **Jellyfin** 与 **Emby**（自动探测识别或手动指定，前后端文案与 API 路径动态适配）。
+- **下载器接入**：推荐宿主机安装 qBittorrent（Windows / Linux / NAS），通过 `host.docker.internal` 或局域网 IP 接入，支持自动端口探测、默认保存路径一键对齐与 qB 存量种子无痛导入（`tools/qb_importer.py`）。
+- **后端模块化路由层（`tools/routes/`）**：11 个独立领域路由模块（`adult` / `brush` / `cards` / `catalog` / `library` / `notify` / `ops` / `search` / `stream` / `system` / `tier`）+ 独立底层客户端（`qb_client.py`、`mteam_api.py`、`tmdb_client.py`、`atomic_io.py`、`media_server.py`），并由 `test_routes_dispatch.py` 自动守护全量符号引用。
+- **前端模块化架构（`web/src/`）**：React 19 + TypeScript + Vite + Tailwind CSS + TanStack Query + Radix UI；全路由与管理中心 5 大子 Tab 启用 `React.lazy` 按需拆包 + `ErrorBoundary` 陈旧 Chunk 自愈；数据层按领域拆分为 11 个 `web/src/lib/api/*.ts` 模块，全站剪贴板统一收敛至 `web/src/lib/clipboard.ts`。
+- **Web 一键更新**：默认挂载 `/var/run/docker.sock`，支持多镜像源并发测速自动选源（`ghcr.io` / `ghcr.nju.edu.cn` / `ghcr.m.daocloud.io`）、实时速度进度条、随时取消更新与失败自动回滚。
 
 ---
 
 ## 2. 核心子系统现状
 
-### 2.1 片源搜索与可扩展站点适配层（`tools/pt_sites/`）
+### 2.1 片源搜索、可扩展站点适配层与馒头分类库（`tools/pt_sites/`、`tools/mteam_catalog.py`）
 
-- **架构**：`base.py`（抽象基类）+ `registry.py`（注册表）+ `http_client.py`（修复 OpenSSL 3.x `SSLEOFError`）+ `mteam.py`（M-Team 官方 API 适配器）+ `nexusphp_base.py`（预留 NexusPHP 站点扩展基类）。
-- **能力**：M-Team 三入口（`api2.m-team.cc` / `api.m-team.io` / `api.m-team.cc`）自动容错切换，支持全局令牌桶限流保护。
+- **全站搜索**：`pt_sites/`（`base.py` / `registry.py` / `http_client.py` / `mteam.py` / `nexusphp_base.py`）支持 M-Team 三入口自动容错与全局令牌桶限流；搜片页（`SearchPage.tsx` + `SearchFilterBar` / `SearchResultCard` / `SearchShowGroupCard`）支持 4K/1080P/HDR/DV/REMUX/60fps/免费/中字/只看未下筛选、剧集归组选集、4 态集号覆盖网格与一键凑齐目标集数。
+- **馒头分类库（`MteamCatalogView.tsx` + SQLite 缓存）**：动态同步馒头官网两级分类树与「⭐ 我的收藏」，本地 SQLite 分页缓存 + 被动合流（刷流/追剧/搜索结果 5ms 本地首屏秒开）+ 视口懒识别（TMDB / JAV）+ 独立「↗ 馒头」外链按钮。
 
-### 2.2 自动追剧订阅系统（`tools/subscribe.py`）
+### 2.2 媒体入库、账本、保种锚点与三向删除（`tools/organizer.py`、`tools/file_vault.py`、`tools/resource_ledger.py`）
 
-- **能力**：支持电影 / 剧集（单季与全季模式）自动追更、分辨率/中字/Free 过滤、多版本按做种数择优、本地片库与 qB 三重去重、磁盘余量保护。
-- **稳定性加固（`v2.4.1`）**：
-  - 引入 `_aired_ep_ceiling()` 按 `air_dates` / `aired_episodes` 计算真实已播集上限；
-  - 无明确集号的 `S01` 整季包在已播集已全部收齐时自动跳过，防止重复抓取旧包；
-  - 整季包集数标记严格不超过已播集上限，绝不误标未来未播集导致后续漏抓。
+- **零空间硬链入库**：同盘秒级硬链接整理进 Jellyfin / Emby 媒体库，后台维护隐藏保种仓库 `.seed_vault` 改名永不掉种；支持用户在文件夹与 qBittorrent 内自由移动（`vault_user_moved` 尊重用户自定义路径不再强行拉回）。
+- **片库与多端播放**：支持单集绿点进度矩阵、外挂字幕搜索下载（`subtitle_fetch.py`）、成人区影片墙与目录浏览（`jav_meta.py`）、三向联动删除；全平台外部播放器唤起（iOS / Android / 纯血鸿蒙 OpenHarmony 识别）+ **一键复制局域网原画直链**（自动替换 `localhost` 为局域网 IP、支持剧集点集复制与 iOS Safari / Radix Dialog 同步复制）。
 
-### 2.3 媒体入库、账本与三向删除（`tools/organizer.py`、`tools/resource_ledger.py`）
+### 2.3 原生边下边播（`StreamPage.tsx`、`tools/streamerlib/`、`tools/routes/stream_routes.py`）
 
-- **能力**：同盘硬链接零拷贝入库（保留原种继续做种）、TMDB 元数据与海报本地 LRU 缓存、成人区独立库与番号识别（`jav_meta.py`）、自动补字幕（`subtitle_fetch.py`）、片库/下载/qB 三向联动删除（非阻塞后台任务 + 右下角卡片式 Toast 反馈）。
-- **自愈加固（`v2.4.1`）**：`scan_once()` 自动清理「源路径已不存在、且 0 文件入库」的纯冲突失败记录，避免片库残留无海报幽灵异常卡片。
+- **与片库各司其职**：专注展示「正在下载」与「刷流临时已下完」两类未入库实时资源，并提供一键直达「片库」入口；
+- **观影体验**：封面五态可播提示、一键开启/关闭 qB 顺序下载预热、内置 FFmpeg 实时 H.264 转码与内嵌字幕抽取、前后端全链路 L1/L2 内容分级隔离（`/stream/` 自动 302 跳转至 `/#/stream`）。
 
-### 2.4 智能刷流引擎（`tools/brush.py`）
+### 2.4 智能刷流引擎 & 刷时魔（`tools/brush.py`、`web/src/components/admin/Brush*.tsx`）
 
-- **双模式切换（`v2.3.5` / `v2.3.6`）**：
-  - **循环刷流模式（默认）**：落盘 `{盘根}/brush`，做种到期 / 低产换血 / 超配额自动删种删文件腾空间；
-  - **刷流并入库模式**：下载完成后立即按分区默认分类（电影→`movies`、剧集→`tv`、成人→`adult/...`、其他→`other`）同盘零拷贝转正入库并继续做种，盘满前自动暂停拉新、绝不删已入库资源。
-- **上传稳态四大优化（`v2.4.0`）**：
-  1. **新种 90 秒安全补汇报（Reannounce）**：每颗种终身最多 1 次，抢首发 Peer；
-  2. **保上传下行自适应让路**：总上传 ≥ 65% 时温和抑制刷流新种下载，防机械盘 I/O 卡顿与上行 ACK 拥塞（与用户影片下载优先避让互斥协调）；
-  3. **选种防盒子红海 + 快速换血**：真蓝海首发加权、盒子扎堆红海惩罚；循环模式下无 Peer 持续 10 分钟提前换血、下载期变红海持续 15 分钟提前止损；
-  4. **qB 家宽刷流参数体检与一键优化**：可视化检查并一键写入 7 项核心参数（`FastestUpload`、`FixedSlots`、上传槽位、连接数、异步 I/O 线程）。
-- **免费期防计费止损护栏（`v2.5.3`）**：
-  - 统一提取 `discountEndTime`、`promotionRule.endDate` 与魔力商城单种免费 `mallSingleFree.endDate`，强制按东八区（`UTC+8`）解析精确时间戳；
-  - 无论循环模式还是刷流并入库模式，只要未手动标记「保留入库」且距离免费结束不足 **5 分钟**仍未下完，立即执行「**先 `pause` 止血 → 趁免费期 `reannounce` 结清流量 → 删除种子和文件**」；冻结态同样强制 `pause` 兜底；
-  - 手动输入 `tid` 加种不在候选池时，自动调用 `/api/torrent/detail` 实查免费状态与精确截止时间，非免费或临期（<5 分钟）直接拦截。
-- **其他护栏**：代理出口直连合规检测（防 TUN/代理白刷）、Windows 网卡失效自动自愈、用户普通影片下载优先避让。
+- **单层双模式**：**刷上传（追新热种）** vs **刷时魔（`50~500` 人免费老种甜蜜区，满盘自动停手养老不删种，对接站方真实每小时时魔）**。
+- **全链路家宽与账号护栏**：
+  - 免费期提前 5 分钟止损（`pause → reannounce → delete`，含魔力商城免费与 UTC+8 时区解析）；
+  - 每日全机上传上限（无外框单行常驻条，24h 00:00 重置，达标压至 `1 KB/s` 保做种不掉时魔）；
+  - 低分享率防封号保护线（默认 `0.30`，拦收费种、免费/刷流永久放行）；
+  - 代理出口防风控保护（含可视化 `v2rayN` TUN 分流指南）、用户看片下行避让、qB 家宽参数一键体检优化；
+  - M-Team 每日 `03:00` 自动网页登录保活（`tools/mteam_login.py`，支持 2FA/TOTP 与邮箱验证码兜底）。
 
-### 2.5 M-Team 馒头卡市（`tools/mteam_cards.py`、`web/src/components/admin/MteamCardsSection.tsx`）
+### 2.5 馒头卡市（`tools/mteam_cards.py`、`MteamCardsSection.tsx`）
 
-- **零额外配置（`v2.5.0` ~ `v2.5.5`）**：直接复用现有 `MTEAM_API_KEY`（`x-api-key`）调用馒头官方 `/api/pt-card/*` 接口，挂载在「管理中心 → 馒头卡市」。
-- **核心功能**：
-  - **背包一键卖卡与批量卖卡**：默认按**同类别（N/R/SR/SSR/UR）当前市场在售最低价（地板价）**挂卖，支持行内或批量自定义净价覆盖、一键「全选多余卡（每种留 1 张）」；
-  - **市场实时行情与盘口**：按稀有度查全市场卖一/买一/24h 成交量，支持单卡实时盘口弹窗快捷买入/挂卖与我的挂单撤单；
-  - **防限流架构（`v2.5.4` / `v2.5.5`）**：全局单通道匀速请求节流（`1.1s` 间隔 + 限流 8s 冷却）、按单稀有度独立缓存 120s、仅拉取地板价（砍掉多余历史成交请求）、批量挂卖 `3.5s` 稳态串行 + 偶发限流自动退避重试（10s / 20s 最多 2 次）+ 连续限流自动熔断保护；
-  - **移动端适配（`v2.5.2`）**：响应式卡片布局，手机端与桌面端均清晰无挤压。
+- 复用 `MTEAM_API_KEY` 免额外配置，支持按稀有度实时查价、盘口买卖、撤单、**一键卖卡 / 批量卖卡 / 挂单中一键降价**（支持「比同类别最低价少 X 魔力」并自动扣除站方 5% 手续费反推净价 `ask_to_net_price()`），配合 SWR 缓存与全局匀速节流防限流。
 
-### 2.6 馒头账号防删号保活（`tools/mteam_login.py`）
+### 2.6 自动追剧、两级内容分级锁与消息通知推送
 
-- **能力**：每日凌晨 03:00 自动执行网页协议真实登录（multipart/form-data + HMAC-SHA1 `_sgin` 签名 + `did` 设备号复用 + 2FA/TOTP 自动算码 + 邮箱验证码兜底），维护 `lastLogin` 防 40 天删号，并持久化最新 JWT。
-- **连通性测试（`v2.3.7`）**：系统设置与开机配置向导均支持「测试 API」与「测试登录」分开实测，含本地 Base32 密钥格式预检。
-
-### 2.7 新手向导、配置管理与自更新（`tools/settings_store.py`、`tools/updater.py`）
-
-- **零门槛配置**：UI 修改写入 `state/settings.json` 热生效（优先级高于 `.env`）；支持部署模式自动识别、qB 端口自动检测与路径同步、Jellyfin 端口自动检测 + 直达 API 密钥页、本机代理（v2rayN/Clash）自动检测。
-- **自更新与容错（`v2.3.8` / `v2.3.9`）**：GHCR 瞬时 `EOF` 自动重试 + 自动回落至 `ghcr.nju.edu.cn` / `ghcr.m.daocloud.io` 并 retag。
-
-### 2.8 前端界面（`web/`）
-
-- React 19 + TypeScript + Vite + Tailwind + TanStack Query，编译产物直接输出至 `tools/web-dist/` 由后端托管，零额外前端容器。
+- **自动追剧（`tools/subscribe.py`）**：支持电影/剧集单季与全季自动追更、已播集上限防误抓、本地片库与 qB 三重去重。
+- **6 位 PIN 码两级内容分级（`tools/tier_guard.py`、`TierProvider.tsx`）**：L1 纯净模式 ↔ L2 完整模式全链路硬隔离（API + 边下边播 + 分类库），支持系统设置内切换、`Alt+Shift+L` / 连点图标 5 次解锁，以及命令行/环境变量双渠道忘记 PIN 重置。
+- **消息通知推送（`tools/notifier.py`、`NotifyGuideModal.tsx`）**：精简为 **Bark（iOS）** + **MeoW（鸿蒙 / 安卓）** 双通道，自动携带 Cinema Hub 应用图标，内置分步图文配置教程。
 
 ---
 
-## 3. 近期版本演进里程碑
+## 3. 版本演进里程碑
 
-| 版本                  | 核心变更                                                                      |
-| ------------------- | ------------------------------------------------------------------------- |
-| `v2.2.x`            | 移除 Prowlarr/FlareSolverr；新增 `pt_sites/` 适配层与 SSL 修复；上线 Web 一键更新与流式进度条     |
-| `v2.3.0` ~ `v2.3.4` | 新手部署精简与 README 重写；馒头防删号保活（含 2FA/TOTP）；片库后台删除 + Toast；Jellyfin/代理/部署模式自动检测 |
-| `v2.3.5` ~ `v2.3.9` | 刷流「并入库模式」切换；保活登录测试；GHCR 瞬时 `EOF` 重试与国内镜像源自动回落 + retag                     |
-| `v2.4.0` ~ `v2.4.1` | 刷流上传稳态四大优化；修复订阅无集号 `S01` 包误抓与未播集误标；自动清理片库幽灵异常记录                           |
-| `v2.5.0` ~ `v2.5.2` | 上线「馒头卡市」（背包查价、一键卖卡、批量卖卡、盘口买卖、撤单）；修复移动端排版重叠与新增同类别地板价定价                     |
-| `v2.5.3`            | 刷流免费期防计费止损全面加固（提前 5 分钟暂停→汇报→删除、补齐魔力商城免费与 UTC+8 时区解析、手动加种详情校验）             |
-| `v2.5.4` ~ `v2.5.5` | 馒头卡市全局请求节流、按稀有度 120s 独立缓存与限流自动退避重试；精简卖卡策略仅保留「同类别当前最低价（地板价）」，再降 50% 请求量    |
-| `v2.6.0`            | 全面稳定性与体验加固：修复 5 处必炸/静默失效 Bug（删除护栏/网卡自愈/退役盘账本/Streamer 路径映射/重排）；硬链原子替换与 `rmtree` 护栏；刷流免费期 Fail-Closed；流媒体 `ffmpeg` 管道防死锁与 HLS 拖动路由；配置测试防密钥泄露；自更新启动稳定性校验回滚；前端设置防丢草稿、卡市防呆停轮询、搜片/片库性能优化；CI 接入 `ruff` 静态门禁 |
-| `v2.6.1`            | 统一全站暗色弹窗体系：替换馒头卡市全部 6 处浏览器原生 `window.confirm` 为暗色 `ConfirmDialog`，单卡实时盘口弹窗统一迁移至 `ModalShell` |
-| `v2.6.2`            | 镜像更新提速：修复 `Dockerfile` `APP_VERSION` 位置避免破坏 `ffmpeg`/`pip` 层缓存（日常更新从 62MB 降至 ~1~2MB）；`updater.py` 新增并发网络测速自动选源、龟速（<150 KB/s）自动熔断切源与实时速度显示 |
-| `v2.6.3`            | Web 一键更新新增「取消更新」能力（`POST /api/system/update/cancel`）：拉取阶段可秒级中断并释放锁直接切换新版，容器切换阶段防误取消；修复刷新页面后更新按钮未禁用的体验缺陷 |
-| `v2.6.4`            | 刷流策略极简化（5 项底层技术开关与限速收拢进默认折叠的「高级参数与智能护栏」）；新增下载期龟速占槽止损（<500 KB/s 持续 15 分钟自动腾槽）、低速安全补汇报、qB 体检新增 TCP+uTP 与 UPnP 一键修复；修复开启管理员密码时 `Dockerfile` 健康检查误报 `unhealthy` |
-| `v2.7.0`            | 循环刷流升级为「上传 + 时魔」统一引擎：内置 3 档收益目标（`抢上传` / `均衡双修` / `专刷时魔`），支持按 `SEEDERS ASC` 拉取冷门免费老种、A 值与单 GB 时魔效率打分、高时魔豁免与满盘低时魔优胜劣汰、顶部时魔总 A 值实时展示 |
-| `v2.7.1`            | 进一步精简刷流策略面板：移除多余的「一键场景预设（家宽省心/均衡推荐/大盘满速）」，保留清晰的运行模式、循环收益目标与核心参数直调 |
-| `v2.7.2`            | 刷流策略极简定型：合并为单层 2 模式（`刷上传` / `刷时魔`），移除冗余「刷流并入库」卡片与双层嵌套；新增刷时魔「满盘后策略」（`自动优化 ≥1.5×只升不降` / `停手养老不删`），做种人数与天数门槛收拢进高级参数；账号卡片升级 5 列直观展示全机「预计时魔（`+XX.X /h` · `≈ +X,XXX /天`）」 |
-| `v2.7.3`            | 取消刷流 20 颗人为任务数硬上限：刷上传与刷时魔均完全由磁盘配额与安全余量控制（仅保留 300 颗防极端死循环底层安全阀） |
-| `v2.7.4`            | 修复刷流页账号卡片 5 列对齐偏移并压缩「馒头防删号保活」宽度占比；对接 M-Team `/api/tracker/mybonus` 展示站方真实「当前时魔」；全站品牌标题统一更名为 `cinema-hub` |
-| `v2.7.5`            | 废弃代码与冗余导入安全清理：清理 `streamerlib/` 7 个模块中 91 处拆包残留无用导入、清理 `organizer.py`/`server.py` 160+ 行零调用历史残留函数与锁/缓存、清理 `api.ts` 未调用方法，并新增站方时魔解析与全量模块导入回归测试 |
-| `v2.7.6`            | 修复移动端播放器切换下拉菜单向右/底部溢出裁切问题：`PlayerPicker` 移动端升级为自适应底部抽屉，桌面端升级为视口防溢出智能定位浮层 |
-| `v2.7.7`            | 修复边下边播在 qB 非预分配稀疏下载文件与单文件种子（`ENOTDIR`）下的播放失败并兼容 `.!qB` 后缀；刷流策略新增「每日全机上传上限（GB，24 小时 00:00 重置）」参数，达标自动压至 1 KB/s 保做种不掉时魔、次日 00:00 自动恢复 |
-| `v2.7.8`            | 刷时魔防 0 速孤种全面优化：新增最小做种人数门槛（默认 `10~50` 人甜蜜区，自动补拉第 2 页防孤种占满候选池）、新增下载期 15 分钟冷启动无源 / 30 分钟半路断源快踢（下完永久保护）与 7 天冷却黑名单防复抓 |
-| `v2.7.9`            | 重构「M-Team API Key 与 2FA 保活配置指南」与「v2rayN 分流规则 + Docker Desktop 代理配置教程」为深色原生可视化步骤卡片组件，支持全项一键复制与实时出口验证，完美适配移动端与桌面端 |
-| `v2.7.10`           | 修复刷流引擎卡片中「qB 体检」按钮窄屏越界问题；精简高级参数面板，移除冗余的「单种下载限速」与「家宽上行参考值」输入框（统一由 qB 全局限速控制） |
-| `v2.7.11`           | 刷流界面彻底隔离「刷上传」与「刷时魔」两套参数与文案：刷上传隐藏时魔专属门槛，刷时魔隐藏无 Peer 换血开关并展示专属 0 速快筛/永久保种护栏说明，顶部引擎简介同步按模式动态展示 |
-| `v2.7.12`           | 全仓品牌统一更名为「Cinema Hub · 影视助手」（彻底消除「找片助手」残留，更新 PWA `manifest.webmanifest` 名称与 `no-cache`）；全面升级 `README.md` 视觉排版并嵌入 4 张真实软件截图与 Mermaid 链路图 |
-| `v2.7.13`           | 优化刷流中心遇到 M-Team 站方 `HTTP 502 / 503 / 504 / 52x` 波动时的错误文案与 UI 提示：明确区分网关异常、服务不可用、网关超时与 Cloudflare 回源异常，并以温和黄条提示「已在刷流的下载与做种不受影响」 |
-| `v2.7.14`           | 修复 Docker 版 qBittorrent 5.x 在白名单免密登录（返回 `200 Ok.` / `204` 且无 `Set-Cookie`）时「测试连接成功但刷流中心报无法连接」的 Bug；修复未配置 M-Team Key 时刷流中心未注入 `QB_CLIENT` 及 Windows+Docker qB 路径误映射问题 |
-| `v2.7.15`           | 修复刷流删种 `_drop()` 未等 qB 异步卸载任务就抢跑删目录导致的 Windows qB `file_open` I/O 错误弹窗（改为先停种 → 删种 → 轮询确认任务消失后再兜底清残留）；刷时魔默认做种人数升级为 `50~500` 人（单 GB 时魔几乎零衰减、下载速度跑满宽带），并在下限 `≥ 30` 时自动切为 `SEEDERS DESC` 拉高做种免费老种 |
-| `v2.7.16`           | 刷流默认策略调优：单种体积范围统一调整为 `5~100 GB`、磁盘配额占比默认 `75%`、同时下载并发默认 `2`；移除刷时魔「满盘自动优化（低换高删种）」选项及相关清理代码，刷时魔满盘后统一自动停手养老、绝不删除已完成保种老种 |
-| `v2.7.17`           | 补齐 `PTerWEB` / `HHWEB` / `UBWEB` / `MWeb` / `OurTV` / `ZmWeb` / `CHDWEB` 等国内 PT 官方 WEB-DL 组内嵌硬字识别（修复航海王等 PTerWEB 资源未显示「内嵌硬字」徽标问题）；顶栏「局域网直连」左侧新增可一键复制的宿主机真实局域网地址（自动过滤虚拟网卡/TUN/WSL，提示同 Wi-Fi 手机/电视直接打开） |
-| `v2.7.18`           | 新增「从 qBittorrent 导入存量资源」向导（`tools/qb_importer.py` + `QbImportModal.tsx`）：自动扫描 qB 已完成种子并过滤刷流/已入库/非视频项，按「原地硬链 / 同盘秒移（qB `setLocation` 不断种）/ 跨盘待挂载」分级体检并支持逐条分类修改与后台异步批量入库，同步接入「管理中心 → 资源与巡检」与开机配置向导 |
-| `v2.7.19`           | 新增 M-Team 低分享率防封号保护线（`min_share_ratio`，默认 `0.30`，可在刷流策略高级参数中手动调整或填 `0` 关闭）：站内分享率低于保护线时自动拦截 M-Team 收费资源下载（含手动下载与订阅自动追更）并弹出深色影院风警告窗（支持一键跳转刷流救分享率 / 跳转调整保护线）；免费种与刷流引擎永久放行 |
-| `v2.7.20`           | 搜片页升级对齐发现页规格标签筛选（`不限 / 4K / 1080P` + `HDR / DV / REMUX / 60fps` + `免费 / 中字 / 只看未下`），指定集数搜索时新增「一键凑齐目标集数 · 去重组合一键下载」卡片（含合集包一键「解析仅下目标集」）；同步统一「同步种子仓库」按钮样式并将「从 qB 导入不存在于影视库的资源」独立成行 |
-| `v2.7.21`           | 馒头卡市卖卡与调价全面升级：一键卖卡新增「比同类别最低价少 X 魔力（默认 `0`，带 `0/-10/-50/-100` 快捷预设与实时目标价预览）」；「我的挂单与成交」新增「挂单中一键降价」（支持单笔降价与批量一键降价，同样支持比最低价少 X 魔力，已是最优价自动跳过、安全串行撤单重挂并自动防限流） |
-| `v2.7.22`           | 修复馒头卡市「一键降价 / 挂卖 / 撤单」后点击「刷新行情」未绕过后端缓存导致看不到最新挂单状态的问题：补全 `market:` / `rfloor:` 缓存失效、手动刷新透传 `force=1` 并显示刷新动画、修复 502/超时异常被吞成空列表的问题、同步修正降价进度条文案 |
-| `v2.7.23`           | 修复馒头卡市一键卖卡与一键降价未扣除站方 **5% 交易手续费**导致挂牌价虚高 5%（例如目标 `1,574` 被站方加 5% 挂成 `1,653`）的核心 Bug：新增 `ask_to_net_price()`（`floor(目标挂牌价 × 100 / 105)`）精准反推卖家净价提交，确保最终市场挂牌价严格对齐目标价 |
-| `v2.7.24`           | 全链路秒开性能专项优化：馒头卡市 `overview`/`rarity-avg`、刷流中心 `candidates` 与 `mteam/account` 全面升级为 SWR（旧缓存 1ms 秒回 + 后台单飞静默刷新）；消除 `/api/jobs` 重复全量拉取 qB 种子列表的冗余 RPC；前端全路由与管理中心 5 大子 Tab 全面启用 `React.lazy` 按需拆包（首屏主包大幅瘦身）并补齐 `/admin?tab=...` URL 参数同步 |
-| `v2.8.0`            | 架构模块化、多通道通知与两级内容分级大版本升级：① **核心解耦与稳健性**：新增统一原子写盘 `tools/atomic_io.py` 与端到端 HTTP 冒烟测试 `test_http_smoke.py`；从 `server.py` 抽离 `tools/qb_client.py`、`tools/mteam_api.py`、`tools/tmdb_client.py` 与 `tools/routes/` 路由包（净瘦身超 2,000 行）；前端拆出 `BrushQbTunePanel`、`BrushCandidatePool`、`BrushSpeedChart` 及 `lib/api/{core,cards,qbImport,brush,notify,tier}.ts`；② **多通道消息通知推送**：新增零依赖异步推送引擎 `tools/notifier.py`（Telegram / Bark / 企微·钉钉·飞书·通用 Webhook / Server酱·PushPlus）与系统设置配置卡片；③ **6 位 PIN 码两级内容分级（L1 纯净 ↔ L2 完整）**：新增 `tools/tier_guard.py`、`TierProvider.tsx`，前后端全链路强拦截与无痕隐藏成人内容，支持 `Alt+Shift+L` 与连点图标 5 次隐蔽解锁、Session Cookie 关浏览器/超时自动落锁与一键落锁 |
-| `v2.8.1`            | 修复与体验打磨：① 修复 `settings_store.apply_to_runtime()` 未同步 `NOTIFY_*` 与 `ADULT_PIN` 到 `os.environ` 导致保存 PushPlus 后仍提示「未配置任何推送通道」的问题；② 支持 PushPlus 直接填 32 位 Token 自动识别（无需前缀），并移除 Telegram Bot 相关代码与界面；③ 内容分级锁新增系统设置内直接切换「L1 纯净模式 ↔ L2 完整模式」按钮，移除「无操作自动落锁时长」超时踢回机制；④ 为系统设置页密钥输入框添加 `autoComplete="new-password"`，彻底杜绝浏览器自动填充引发的 qB 403 误报 |
-| `v2.8.2`            | 优化连通性测试 403 报错提示（`settings_store._friendly_net_err`）：读取响应正文精准区分「本机 IP 已被 qBittorrent 临时封禁（请先核对密码再重启 qB 解封）」、「Host / CSRF 保护拦截」与「账号密码或 API Key 不正确」，不再笼统显示冰冷的 `HTTP 403` |
-| `v2.8.3`            | 精简消息通知推送通道：彻底移除 PushPlus / Server酱（`notify_sckey`）相关前后端代码与配置项，保留更清爽易用的「群机器人 Webhook（企微 / 钉钉 / 飞书 / 通用）」与「Bark (iOS)」双通道 |
-| `v2.8.4`            | 修复 Bark (iOS) 推送通知未显示项目图标的问题：导出 Cinema Hub 192×192 PNG 应用图标（`docs/images/app-icon-192.png`）并通过 jsDelivr CDN 随 Bark 报文自动携带 `icon` 字段（国内 iOS 直连免代理可见） |
-| `v2.8.5`            | 消息通知推送新增 **MeoW (鸿蒙 / 安卓 / iOS)** 原生支持（自动携带 Cinema Hub 图标 `imgUrl` 与 `category: CinemaHub`），并彻底移除 Webhook 通道相关前后端代码，界面精简为 **Bark (iOS)** + **MeoW (鸿蒙 / 安卓)** 双通道 |
-| `v2.8.6`            | 为消息通知推送新增深色影院风可视化配置教程弹窗（`NotifyGuideModal.tsx`，对齐 M-Team 教程风格）：分步图文卡片详解 **Bark (iOS)** 与 **MeoW (鸿蒙 / 安卓)** 安装、专属地址拼接（含一键复制前缀与避坑提示）与测试生效流程 |
-| `v2.8.7`            | 打磨消息通知推送教程弹窗：内置 Bark 与 MeoW 官方应用图标（避免用户下载错 App）、放宽弹窗宽度并改为自动换行完整展示推送地址（不再截断省略），修复示例文案反引号显示与 MeoW 文档链接 |
-| `v2.8.8`            | 修复在 qBittorrent 手动更改种子保存位置后被后台巡检强行拉回 `.seed_vault/<hash>` 的问题（`file_vault.reconcile_all`）：首次入库仍自动迁入做种锚点，若用户随后在 qB 手动移出则自动标记 `vault_user_moved=True`，此后尊重用户自定义路径不再接管拉回（文件夹与 qB 均支持自由移动） |
+| 版本 | 核心变更 |
+| --- | --- |
+| `v2.2.x` ~ `v2.4.x` | 移除 Prowlarr/FlareSolverr；新增 `pt_sites/` 适配层与 Web 一键更新；上线馒头防删号保活、刷流上传稳态四大优化与订阅已播集上限加固 |
+| `v2.5.x` | 上线「馒头卡市」（背包查价、一键/批量卖卡、盘口买卖、撤单与防限流节流）；刷流免费期提前 5 分钟防计费止损全面加固 |
+| `v2.6.x` | 全面稳定性加固与暗色弹窗体系（`ConfirmDialog` / `ModalShell`）；CI 接入 `ruff`；Dockerfile 分层提速 + 更新多源并发测速与「取消更新」；刷流策略极简化与龟速占槽止损 |
+| `v2.7.0` ~ `v2.7.19` | 刷流升级为「刷上传 / 刷时魔」单层双模式 + 站方真实时魔 + 每日上传上限 + 低分享率保号（`0.30`）；全仓统一品牌为「Cinema Hub · 影视助手」；新增「从 qB 导入存量资源」向导与可视化 M-Team / v2rayN 教程卡片 |
+| `v2.7.20` ~ `v2.7.24` | 搜片页对齐规格标签筛选与指定集数一键凑齐；馒头卡市支持「比最低价少 X 魔力」一键卖卡与一键降价（含 5% 手续费精准反推）；全链路 SWR 秒开与前端 `React.lazy` 按需拆包 |
+| `v2.8.0` ~ `v2.8.8` | 首轮核心解耦（`qb_client` / `mteam_api` / `tmdb_client` / `atomic_io` / `routes/`）；上线 **6 位 PIN 码两级内容分级锁（L1 ↔ L2）**；上线 **Bark (iOS) + MeoW (鸿蒙/安卓)** 双通道通知推送与图文教程；支持 qB 与文件夹双向自由移动（`vault_user_moved`） |
+| `v2.9.0` ~ `v2.9.5` | 上线 **馒头分类库**（官网两级分类树 + 我的收藏 + SQLite 本地缓存 + 视口懒识别 TMDB/JAV + 被动合流 5ms 首屏）；边下边播升级为原生 React 页面并接入全链路 L1/L2 隔离与 `/stream/` 重定向；新增 6 位 PIN 码双渠道重置 |
+| `v2.9.6` ~ `v2.9.11` | 边下边播聚焦未入库实时资源（五态可播徽标 + 一键顺序下载 + TMDB ±2 年防错配）；刷流顶部新增无外框单行每日上传上限条；全站手机（375px）与平板（768px）响应式深度适配；新增 Android 主流播放器与纯血鸿蒙 OpenHarmony 识别；馒头分类库独立「↗ 馒头」外链按钮 |
+| `v2.10.0` ~ `v2.10.4` | 完整支持 **Emby + Jellyfin 双媒体服务器**（`tools/media_server.py` 自动识别 + 动态 UI）；新增 `ErrorBoundary` + `lazyWithRetry` 根治版本升级/久置切页白屏；新增片库与剧集 **一键复制局域网原画直链**（自动替换 `localhost` 为局域网 IP，修复 Radix Dialog 与 iOS Safari 同步复制） |
+| `v2.10.5` ~ `v2.10.6` | 全链路 E2E 测试（16/16 PASS）并修复 JWT 过期隐藏每日上限条与 `tmdb_net` `KeyError`；**渐进式架构重构**：全站剪贴板收敛至 `lib/clipboard.ts`，`tools/server.py` 抽离 `library` / `search` / `adult` / `system` / `ops` 5 大路由模块（净瘦身 3,140 行，`do_GET` 降至 502 行）并新增 `srv.*` AST 守护单测；`web/src/lib/api.ts` 领域化拆分为 11 个模块（1,802 → 109 行）；拆解 `BrushSection.tsx` 与 `SearchPage.tsx` 两大超大前端页面 |
 
 ---
 
 ## 4. 质量保障与 CI/CD
 
-- **CI 流水线（`.github/workflows/ci-release.yml`）**：每次 push `main` 或打 `v*` tag 自动执行：
-  - Python 语法检查（`py_compile`）
-  - 全部核心回归测试套件（`test_subscribe.py`、`test_brush_engine.py`、`test_brush_free_guard.py`、`test_mteam_cards.py`、`test_settings_store.py`、`test_updater.py`、`test_pt_sites.py`、`test_disk_manager.py`、`test_resource_sync.py`、`test_file_vault.py`、`test_jav_meta.py`、`test_stream_split.py` 等）
-  - 前端类型检查与生产构建（`tsc -b && vite build`）
-  - 多架构 Docker 镜像自动构建并推送至 `ghcr.io/theysh/cinema-hub`
+- **自动化单测（147 项）**：`py -3.10 -m unittest discover -s tools/tests -p "test_*.py"` 全量通过，覆盖 `test_routes_dispatch.py`（含全部 11 个路由模块 `srv.*` AST 守护）、`test_media_server.py`、`test_mteam_catalog.py`、`test_tier_guard.py`、`test_notifier.py`、`test_http_smoke.py`、`test_subscribe.py`、`test_brush_engine.py`、`test_brush_free_guard.py`、`test_mteam_cards.py`、`test_settings_store.py`、`test_updater.py`、`test_pt_sites.py`、`test_disk_manager.py`、`test_resource_sync.py`、`test_file_vault.py`、`test_jav_meta.py`、`test_seedguard.py`、`test_tmdb_net.py`、`test_stream_split.py`。
+- **CI 流水线（`.github/workflows/ci-release.yml`）**：每次 push `main` 或打 `v*` tag 自动执行 `ruff` 静态门禁、`py_compile`、全量单元测试、前端 `tsc -b && vite build` 以及多架构 Docker 镜像构建发布至 `ghcr.io/theysh/cinema-hub`。
 
 ---
 
-## 5. 待演进方向（Backlog）
+## 5. 可选演进方向（Backlog）
 
 1. **更多 PT 站点接入**：基于 `tools/pt_sites/nexusphp_base.py` 按需扩展其他主流 NexusPHP 站点适配器。
-2. **成人区目录浏览增强**：评估是否增加目录浏览模式下的受控删除与二次确认能力。
+2. **后端核心模块进一步解耦（按需）**：后续有新需求触及对应区域时，可逐步将 `tools/server.py` 内的成人媒体辅助函数抽至 `tools/adult_media.py`，或按锁边界拆分 `tools/organizer.py` 的 TMDB / 媒体服务器同步子模块。
