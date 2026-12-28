@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  Star,
   Terminal,
   XCircle,
 } from 'lucide-react'
@@ -240,6 +241,17 @@ export function VersionUpdateCard() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <a
+            href="https://github.com/THEysh/cinema-hub"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="喜欢 Cinema Hub？前往 GitHub 点一颗 Star 支持项目持续迭代"
+            className="group inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/20 hover:text-amber-100"
+          >
+            <Star className="h-3.5 w-3.5 text-amber-400 transition-transform group-hover:scale-110 group-hover:fill-amber-400" />
+            <span>GitHub Star</span>
+            <ExternalLink className="h-3 w-3 opacity-65" />
+          </a>
           <Button
             size="sm"
             variant="secondary"
