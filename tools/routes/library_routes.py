@@ -589,6 +589,9 @@ def handle_post(handler, parsed, payload, srv) -> bool:
     if path == "/api/media/play-ticket":
         kind = str(payload.get("kind") or "").strip().lower()
         if kind == "adult":
+            if not tier_guard.adult_allowed_for_handler(handler):
+                handler._json({"ok": False, "error": "当前处于纯净模式"}, 403)
+                return True
             rel = str(payload.get("rel") or "").strip()
             fpath = srv._adult_resolve_file(rel)
             if not rel or not fpath:

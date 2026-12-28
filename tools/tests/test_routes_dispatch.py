@@ -9,6 +9,7 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -143,6 +144,24 @@ class RouteDispatchTests(unittest.TestCase):
                 ):
                     missing.append(f"{os.path.basename(fp)}:{node.lineno} srv.{node.attr}")
         self.assertEqual(missing, [], f"路由模块引用了 server.py 不存在的符号: {missing}")
+
+    def test_adult_play_ticket_tier_and_scope(self):
+        # 1. L1 纯净模式禁止签发成人播放票据
+        h_l1 = _MockHandler()
+        p = SimpleNamespace(path="/api/media/play-ticket", query="")
+        with patch("tier_guard.adult_allowed_for_handler", return_value=False):
+            self.assertTrue(
+                library_routes.handle_post(h_l1, p, {"kind": "adult", "rel": "movies/demo/VAGU-289.mp4"}, server)
+            )
+        self.assertEqual(h_l1.resp[0], 403)
+
+        # 2. L2 签发的单文件票据：仅放行对应 /api/adult/file* 且 rel 精确匹配，拒绝篡改路径或其他成人接口
+        rel = "movies/demo/VAGU-289.mp4"
+        tok = server._issue_play_ticket("adult", rel)
+        self.assertTrue(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": [rel], "pt": [tok]}))
+        self.assertFalse(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": ["movies/other.mp4"], "pt": [tok]}))
+        self.assertFalse(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": [rel], "pt": ["bogus"]}))
+        self.assertFalse(server._play_ticket_ok("/api/adult/movies", {"rel": [rel], "pt": [tok]}))
 
 
 if __name__ == "__main__":

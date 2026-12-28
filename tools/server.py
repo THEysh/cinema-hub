@@ -9534,7 +9534,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/adult/"):
             import tier_guard
-            if not tier_guard.adult_allowed_for_handler(self):
+            # 外部播放器/复制直链不会携带浏览器 L2 解锁 Cookie，仅凭 L2 签发的单文件短时票据放行 /api/adult/file*
+            if not _play_ticket_ok(path, qs) and not tier_guard.adult_allowed_for_handler(self):
                 self._json({"ok": False, "error": "当前处于纯净模式"}, 403)
                 return
 
