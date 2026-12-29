@@ -6,6 +6,8 @@ export { copyTextSafe, copyTextSync }
 
 export type ExternalPlayerId =
   | 'web'
+  | 'potplayer'
+  | 'iina'
   | 'vlc'
   | 'vidhub'
   | 'copy_url'
@@ -23,7 +25,7 @@ export type ExternalPlayerId =
   | 'mxplayer'
   | 'android_chooser'
 
-export type PlayerPlatform = 'all' | 'ios' | 'android' | 'mobile'
+export type PlayerPlatform = 'all' | 'windows' | 'macos' | 'ios' | 'android' | 'mobile'
 
 export interface ExternalPlayerOption {
   id: ExternalPlayerId
@@ -41,6 +43,20 @@ export const EXTERNAL_PLAYERS: ExternalPlayerOption[] = [
     badge: '全平台',
     platform: 'all',
     desc: '浏览器默认行为，支持网页播放与 Jellyfin 详情页/单集直达',
+  },
+  {
+    id: 'potplayer',
+    name: 'PotPlayer',
+    badge: 'Windows',
+    platform: 'windows',
+    desc: 'Windows 主流全能硬解播放器，安装时默认注册 potplayer:// 协议，支持浏览器一键拉起原画直放',
+  },
+  {
+    id: 'iina',
+    name: 'IINA',
+    badge: 'macOS',
+    platform: 'macos',
+    desc: 'macOS 原生开源 mpv 播放器，内置 iina:// 协议一键拉起，4K HDR 与 ASS 特效字幕体验极佳',
   },
   {
     id: 'vlc',
@@ -229,6 +245,17 @@ export function isHarmonyDevice(): boolean {
   return /OpenHarmony/i.test(ua) && !/Android/i.test(ua)
 }
 
+export function isWindowsDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /Windows/i.test(navigator.userAgent || '')
+}
+
+export function isMacDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /Macintosh|Mac OS X/i.test(ua) && !isIosDevice()
+}
+
 export function isStandalonePwa(): boolean {
   if (typeof window === 'undefined') return false
   const nav = window.navigator as Navigator & { standalone?: boolean }
@@ -236,7 +263,7 @@ export function isStandalonePwa(): boolean {
 }
 
 /**
- * Group players by device relevance so mobile pickers stay focused while still exposing all options.
+ * Group players by device relevance so desktop & mobile pickers stay focused while still exposing all options.
  */
 export function getGroupedPlayers(includeWeb = true): {
   primaryLabel: string
@@ -245,35 +272,50 @@ export function getGroupedPlayers(includeWeb = true): {
   secondary: ExternalPlayerOption[]
 } {
   const list = includeWeb ? EXTERNAL_PLAYERS : EXTERNAL_PLAYERS.filter((p) => p.id !== 'web')
+  const splitBy = (pred: (p: ExternalPlayerOption) => boolean) => ({
+    primary: list.filter(pred),
+    secondary: list.filter((p) => !pred(p)),
+  })
+
   if (isHarmonyDevice()) {
     return {
       primaryLabel: '当前设备可用（纯血鸿蒙 / 全平台）',
-      primary: list.filter((p) => p.platform === 'all'),
-      secondaryLabel: 'Android / iOS 播放器',
-      secondary: list.filter((p) => p.platform !== 'all'),
+      secondaryLabel: '其他平台播放器',
+      ...splitBy((p) => p.platform === 'all'),
     }
   }
   if (isIosDevice()) {
     return {
       primaryLabel: '当前设备可用（全平台 / iOS）',
-      primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios' || p.platform === 'mobile'),
-      secondaryLabel: '安卓端播放器',
-      secondary: list.filter((p) => p.platform === 'android'),
+      secondaryLabel: '桌面端 / Android 播放器',
+      ...splitBy((p) => p.platform === 'all' || p.platform === 'ios' || p.platform === 'mobile'),
     }
   }
   if (isAndroidDevice()) {
     return {
       primaryLabel: '当前设备可用（全平台 / Android）',
-      primary: list.filter((p) => p.platform === 'all' || p.platform === 'android' || p.platform === 'mobile'),
-      secondaryLabel: 'iOS / Mac 播放器',
-      secondary: list.filter((p) => p.platform === 'ios'),
+      secondaryLabel: '桌面端 / iOS 播放器',
+      ...splitBy((p) => p.platform === 'all' || p.platform === 'android' || p.platform === 'mobile'),
+    }
+  }
+  if (isWindowsDevice()) {
+    return {
+      primaryLabel: '当前设备可用（Windows / 全平台）',
+      secondaryLabel: '移动端 / macOS 播放器',
+      ...splitBy((p) => p.platform === 'windows' || p.platform === 'all'),
+    }
+  }
+  if (isMacDevice()) {
+    return {
+      primaryLabel: '当前设备可用（macOS / 全平台）',
+      secondaryLabel: 'Windows / 移动端播放器',
+      ...splitBy((p) => p.platform === 'macos' || p.platform === 'all' || p.id === 'infuse' || p.id === 'fileball'),
     }
   }
   return {
-    primaryLabel: '全平台 / iOS / Mac',
-    primary: list.filter((p) => p.platform === 'all' || p.platform === 'ios' || p.platform === 'mobile'),
-    secondaryLabel: 'Android 播放器',
-    secondary: list.filter((p) => p.platform === 'android'),
+    primaryLabel: '全平台播放器',
+    secondaryLabel: '其他平台播放器',
+    ...splitBy((p) => p.platform === 'all'),
   }
 }
 
@@ -288,6 +330,10 @@ export function buildExternalPlayerUrl(
   const stripped = absoluteMediaUrl.replace(/^https?:\/\//i, '')
 
   switch (player) {
+    case 'potplayer':
+      return { url: `potplayer://${absoluteMediaUrl}`, passedSub: false }
+    case 'iina':
+      return { url: `iina://weblink?url=${enc}`, passedSub: false }
     case 'outplayer':
       return { url: `outplayer://${absoluteMediaUrl}`, passedSub: false }
     case 'nplayer':
