@@ -68,14 +68,40 @@ const LANGS = [
 function HotRail({
   board,
   onPick,
+  eager = false,
 }: {
   board: { id: string; title: string; subtitle: string }
   onPick: (it: TmdbItem) => void
+  eager?: boolean
 }) {
+  const sectionRef = useRef<HTMLElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(eager)
+
+  useEffect(() => {
+    if (visible) return
+    const el = sectionRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setVisible(true)
+      return
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true)
+          io.disconnect()
+        }
+      },
+      { rootMargin: '250px 0px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [visible])
+
   const q = useQuery({
     queryKey: ['hot', board.id],
     queryFn: () => api.hotBoard(board.id),
+    enabled: visible,
     staleTime: 180_000,
     refetchInterval: (query) => (query.state.data?.warming ? 3000 : false),
   })
@@ -88,7 +114,7 @@ function HotRail({
   }
 
   return (
-    <section className="space-y-3">
+    <section ref={sectionRef} className="space-y-3">
       <div className="flex items-end justify-between gap-2 px-0.5">
         <div>
           <h2 className="text-base font-semibold tracking-tight text-white md:text-lg">
@@ -303,8 +329,17 @@ export function DiscoverPage() {
             </div>
           )}
         </section>
-      ) : (
+      ) : trendQ.isLoading ? (
         <Skeleton className="h-[320px] w-full rounded-3xl" />
+      ) : (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-3xl border border-dashed border-white/[0.1] bg-[#0F131F]/60 px-6 py-12 text-center">
+          <p className="text-sm text-slate-400">
+            {trendQ.isError ? 'TMDB 趋势榜单加载失败，请检查网络或代理设置' : '暂无可展示的趋势海报'}
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => trendQ.refetch()}>
+            重新加载
+          </Button>
+        </div>
       )}
 
       {/* Mode Switcher: Hot Rails vs Explore Filter Grid */}
@@ -342,8 +377,8 @@ export function DiscoverPage() {
       {/* View 1: Curated Cinema Rails */}
       {tab === 'hot' ? (
         <div className="space-y-8">
-          {HOT_BOARDS.map((b) => (
-            <HotRail key={b.id} board={b} onPick={setSelected} />
+          {HOT_BOARDS.map((b, idx) => (
+            <HotRail key={b.id} board={b} onPick={setSelected} eager={idx < 2} />
           ))}
         </div>
       ) : (
@@ -494,7 +529,7 @@ export function DiscoverPage() {
 
           {/* Results Grid */}
           {discQ.isLoading && accItems.length === 0 ? (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
               {Array.from({ length: 12 }).map((_, i) => (
                 <div key={i}>
                   <Skeleton className="aspect-[2/3] w-full rounded-xl" />
@@ -502,13 +537,20 @@ export function DiscoverPage() {
                 </div>
               ))}
             </div>
+          ) : discQ.isError && accItems.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/[0.04] py-14 text-center text-sm text-slate-300">
+              <span>探索列表加载失败，请检查 TMDB 网络或代理</span>
+              <Button size="sm" variant="secondary" onClick={() => discQ.refetch()}>
+                重试
+              </Button>
+            </div>
           ) : accItems.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-white/[0.1] py-16 text-center text-sm text-slate-400">
               {discQ.data?.warming ? '正在从 TMDB 预热推荐数据，请稍候…' : '当前筛选条件下没有找到作品'}
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
                 {accItems.map((it) => (
                   <PosterCard key={`${it.kind}-${it.id}`} item={it} onClick={setSelected} />
                 ))}

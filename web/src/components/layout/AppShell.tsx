@@ -131,7 +131,7 @@ export function AppShell() {
   const brushStQ = useQuery({
     queryKey: ['brush-status'],
     queryFn: api.brushStatus,
-    refetchInterval: 8000,
+    refetchInterval: location.pathname.startsWith('/admin') ? 8000 : 30_000,
     refetchIntervalInBackground: false,
   })
   const subStQ = useQuery({
@@ -141,17 +141,23 @@ export function AppShell() {
     refetchIntervalInBackground: false,
   })
 
-  // Global "/" shortcut to jump to Search
+  // Global "/" shortcut to jump to Search (or focus search input if already on /search)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
-        e.preventDefault()
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
+      const el = e.target as HTMLElement | null
+      if (el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable)) return
+      e.preventDefault()
+      if (location.pathname === '/search') {
+        const inp = document.querySelector<HTMLInputElement>('main input[type="search"], main input[type="text"], main input:not([type])')
+        inp?.focus()
+      } else {
         navigate('/search')
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [navigate])
+  }, [navigate, location.pathname])
 
   const fixIfaceMut = useMutation({
     mutationFn: api.fixQbIface,

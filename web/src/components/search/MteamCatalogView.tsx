@@ -190,7 +190,8 @@ export function MteamCatalogView() {
   const pendingAdultRef = useRef<Set<string>>(new Set())
   const flushTimerRef = useRef<number | null>(null)
   const observerRef = useRef<IntersectionObserver | null>(null)
-  const rowElMapRef = useRef<Map<Element, { title: string; adult: boolean }>>(new Map())
+  const rowElMapRef = useRef<WeakMap<Element, { title: string; adult: boolean }>>(new WeakMap())
+  const metaAbortRef = useRef<AbortController | null>(null)
   const autoSyncedRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -268,25 +269,43 @@ export function MteamCatalogView() {
 
   const items = useMemo(() => itemsQ.data?.items || [], [itemsQ.data])
 
+  // 切换分类或分页时中止旧的在途识别请求
+  useEffect(() => {
+    if (metaAbortRef.current) {
+      metaAbortRef.current.abort()
+    }
+    metaAbortRef.current = new AbortController()
+    pendingNormalRef.current.clear()
+    pendingAdultRef.current.clear()
+    return () => {
+      if (metaAbortRef.current) {
+        metaAbortRef.current.abort()
+        metaAbortRef.current = null
+      }
+    }
+  }, [activeCatId, offset])
+
   // 微批量冲刷视口内待识别的标题到 streamMetaBatch：综合区显式 jav=false 走 TMDB，成人区 jav=true 走 JAV
   const scheduleMetaFlush = useCallback(() => {
     if (flushTimerRef.current != null) return
     flushTimerRef.current = window.setTimeout(() => {
       flushTimerRef.current = null
+      const signal = metaAbortRef.current?.signal
       const normBatch = Array.from(pendingNormalRef.current).slice(0, 15)
       for (const t of normBatch) {
         pendingNormalRef.current.delete(t)
         requestedMetaRef.current.add(t)
       }
-      if (normBatch.length > 0) {
+      if (normBatch.length > 0 && !signal?.aborted) {
         void streamMetaBatch(
           normBatch,
           (title, meta) => {
+            if (signal?.aborted) return
             if (meta && (meta.poster || meta.title || meta.tmdb_id)) {
               setMetaMap((prev) => ({ ...prev, [title]: meta }))
             }
           },
-          undefined,
+          signal,
           { jav: false },
         ).catch(() => {})
       }
@@ -296,15 +315,16 @@ export function MteamCatalogView() {
         pendingAdultRef.current.delete(t)
         requestedMetaRef.current.add(t)
       }
-      if (adultBatch.length > 0) {
+      if (adultBatch.length > 0 && !signal?.aborted) {
         void streamMetaBatch(
           adultBatch,
           (title, meta) => {
+            if (signal?.aborted) return
             if (meta && (meta.poster || meta.title || meta.jav_code)) {
               setMetaMap((prev) => ({ ...prev, [title]: meta }))
             }
           },
-          undefined,
+          signal,
           { jav: true },
         ).catch(() => {})
       }

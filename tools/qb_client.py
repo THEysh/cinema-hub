@@ -31,6 +31,7 @@ class QB:
         self.cookies = None
         self._authed = False
         self.lock = threading.Lock()
+        self._login_lock = threading.Lock()
 
     def _headers(self):
         h = {"User-Agent": _rt.UA, "Referer": _rt.QB_URL, "Origin": _rt.QB_URL}
@@ -78,8 +79,12 @@ class QB:
         with self.lock:
             if self._authed or self.cookies:
                 return self._headers()
-        if not self.login():
-            raise RuntimeError("qBittorrent 登录失败")
+        with self._login_lock:
+            with self.lock:
+                if self._authed or self.cookies:
+                    return self._headers()
+            if not self.login():
+                raise RuntimeError("qBittorrent 登录失败")
         with self.lock:
             return self._headers()
 
@@ -140,9 +145,7 @@ class QB:
                     continue
                 raise
             except Exception:
-                if attempt == 0:
-                    self._drop_session()
-                    continue
+                # 网络超时/瞬断不丢弃已建立的 session，也不盲目重发（避免最坏 50s 阻塞与登录风暴）
                 raise
         return ""
 
@@ -179,9 +182,7 @@ class QB:
                     continue
                 raise
             except Exception:
-                if attempt == 0:
-                    self._drop_session()
-                    continue
+                # 网络超时/瞬断不丢弃已建立的 session，也不盲目重发（避免最坏 50s 阻塞与登录风暴）
                 raise
         return ""
 
@@ -203,9 +204,7 @@ class QB:
                     continue
                 raise
             except Exception:
-                if attempt == 0:
-                    self._drop_session()
-                    continue
+                # 网络超时/瞬断不丢弃已建立的 session，也不盲目重发（避免最坏 50s 阻塞与登录风暴）
                 raise
         return b""
 

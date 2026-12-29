@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { Check, Film, Star } from 'lucide-react'
 import { posterUrl, type TmdbItem } from '@/lib/api'
 import { useOwnedStatus } from '@/lib/ownedStatus'
@@ -11,7 +11,7 @@ interface PosterCardProps {
   className?: string
 }
 
-export function PosterCard({ item, rank, onClick, className }: PosterCardProps) {
+export const PosterCard = memo(function PosterCard({ item, rank, onClick, className }: PosterCardProps) {
   const [imgErr, setImgErr] = useState(false)
   const { matchMedia } = useOwnedStatus()
   const owned = matchMedia(item.id, item.kind, item.in_lib)
@@ -32,6 +32,7 @@ export function PosterCard({ item, rank, onClick, className }: PosterCardProps) 
             src={src}
             alt={item.title}
             loading="lazy"
+            decoding="async"
             onError={() => setImgErr(true)}
             className="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
           />
@@ -95,4 +96,4 @@ export function PosterCard({ item, rank, onClick, className }: PosterCardProps) 
       </div>
     </button>
   )
-}
+})

@@ -285,6 +285,7 @@ export function SearchPage() {
       es.onerror = () => {
         if (esRef.current !== es) return
         stopStream()
+        toast.error('搜索连接中断，已保留当前已返回的结果')
       }
     },
     [pickedSources, stopStream],
@@ -502,17 +503,32 @@ export function SearchPage() {
       const ac = new AbortController()
       metaAbortRef.current = ac
       setMetaLoading(true)
+      const pendingPatch: Record<string, MetaItem> = {}
+      let flushTid: number | null = null
+      const flushPatch = () => {
+        flushTid = null
+        const keys = Object.keys(pendingPatch)
+        if (!keys.length) return
+        const chunk = { ...pendingPatch }
+        for (const k of keys) delete pendingPatch[k]
+        setMetaMap((prev) => ({ ...prev, ...chunk }))
+      }
       streamMetaBatch(
         titles,
         (title, meta) => {
           if (metaAbortRef.current !== ac) return
-          setMetaMap((prev) => ({ ...prev, [title]: meta }))
+          pendingPatch[title] = meta
+          if (flushTid == null) {
+            flushTid = window.setTimeout(flushPatch, 90)
+          }
         },
         ac.signal,
         { jav: useJav },
       )
         .catch(() => {})
         .finally(() => {
+          if (flushTid != null) window.clearTimeout(flushTid)
+          flushPatch()
           if (metaAbortRef.current === ac) {
             metaInFlightRef.current = false
             setMetaLoading(false)

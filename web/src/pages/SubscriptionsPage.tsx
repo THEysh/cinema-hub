@@ -9,6 +9,7 @@ import {
   Edit3,
   Film,
   HardDrive,
+  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -342,6 +343,13 @@ export function SubscriptionsPage() {
       {/* List / Empty State */}
       {subsQ.isLoading ? (
         <div className="py-16 text-center text-sm text-slate-400">正在加载订阅列表…</div>
+      ) : subsQ.isError ? (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/[0.04] py-14 text-center text-sm text-slate-300">
+          <span>订阅列表加载失败，请稍后重试</span>
+          <Button size="sm" variant="secondary" onClick={() => subsQ.refetch()}>
+            重试
+          </Button>
+        </div>
       ) : items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-white/10 bg-white/[0.02] px-6 py-16 text-center space-y-4">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-500/15 text-blue-300">
@@ -403,7 +411,7 @@ export function SubscriptionsPage() {
                   {/* Poster */}
                   <div className="h-24 w-16 sm:h-28 sm:w-20 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#151B2A]">
                     {posterSrc ? (
-                      <img src={posterSrc} alt={target.title} className="h-full w-full object-cover" />
+                      <img src={posterSrc} alt={target.title} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center text-slate-600">
                         {target.type === 'tv' ? <Tv className="h-6 w-6" /> : <Film className="h-6 w-6" />}
@@ -423,6 +431,12 @@ export function SubscriptionsPage() {
                         </Badge>
                       )}
                       {target.year && <span className="tnum text-xs text-slate-400">({target.year})</span>}
+                      {checkMut.isPending && checkMut.variables?.id === sub.id && (
+                        <Badge variant="primary" className="gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          检查中…
+                        </Badge>
+                      )}
 
                       {state.done ? (
                         <Badge variant="ok">

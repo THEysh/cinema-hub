@@ -68,14 +68,19 @@ def handle_get(handler, path, qs, srv) -> bool:
             handler._json({"ok": False, "error": "文件不存在"}, 404)
             return True
         want_gen = (qs.get("generate") or ["1"])[0].strip().lower() not in ("0", "false", "no")
-        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=want_gen)
+        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=False)
         if not info:
-            handler._json({"ok": True, "ready": False})
+            if want_gen:
+                srv.jav_meta.enqueue_preview_sheet(fpath)
+                handler._json({"ok": True, "ready": False, "generating": True})
+            else:
+                handler._json({"ok": True, "ready": False, "generating": False})
             return True
         img_url = "/api/adult/preview_grid_img?rel=" + urllib.parse.quote(rel, safe="/") + f"&v={info.get('mtime', 0)}"
         handler._json({
             "ok": True,
             "ready": True,
+            "generating": False,
             "image_url": img_url,
             "duration": info.get("duration") or 0,
             "cols": info.get("cols") or 8,
@@ -92,9 +97,10 @@ def handle_get(handler, path, qs, srv) -> bool:
         if not fpath:
             handler._send(404, "文件不存在", "text/plain; charset=utf-8", cache="no-store")
             return True
-        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=True)
+        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=False)
         if not info or not info.get("img_path") or not os.path.isfile(info["img_path"]):
-            handler._send(404, "生成拼图失败", "text/plain; charset=utf-8", cache="no-store")
+            srv.jav_meta.enqueue_preview_sheet(fpath)
+            handler._send(202, "拼图后台生成中，请稍后刷新", "text/plain; charset=utf-8", cache="no-store")
             return True
         try:
             with open(info["img_path"], "rb") as _fp:
@@ -111,9 +117,10 @@ def handle_get(handler, path, qs, srv) -> bool:
         if not fpath:
             handler._send(404, "文件不存在", "text/plain; charset=utf-8", cache="no-store")
             return True
-        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=True)
+        info = srv.jav_meta.get_preview_sheet(fpath, cols=8, rows=8, generate=False)
         if not info:
-            handler._send(404, "生成拼图失败", "text/plain; charset=utf-8", cache="no-store")
+            srv.jav_meta.enqueue_preview_sheet(fpath)
+            handler._send(202, "拼图后台生成中，请稍后刷新", "text/plain; charset=utf-8", cache="no-store")
             return True
         img_u = "/api/adult/preview_grid_img?rel=" + urllib.parse.quote(rel, safe="/") + f"&v={info.get('mtime', 0)}"
         title = _html.escape(os.path.basename(fpath))

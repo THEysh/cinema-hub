@@ -152,10 +152,11 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
     queryFn: async () => {
       const items = (group?.items || []).filter((it) => !it.manual)
       if (!items.length) return {}
-      const results = await Promise.all(items.map((it) => api.librarySubtitleStatus(it.src)))
+      const settled = await Promise.allSettled(items.map((it) => api.librarySubtitleStatus(it.src)))
       const map: Record<string, SubtitleStatusResp> = {}
       items.forEach((it, i) => {
-        map[it.src] = results[i] || {}
+        const r = settled[i]
+        map[it.src] = r.status === 'fulfilled' ? r.value || {} : {}
       })
       return map
     },

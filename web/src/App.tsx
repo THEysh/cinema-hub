@@ -5,6 +5,7 @@ import { AppShell } from '@/components/layout/AppShell'
 import { ErrorBoundary, lazyWithRetry } from '@/components/shared/ErrorBoundary'
 import { PushQueuePanel } from '@/components/shared/PushQueuePanel'
 import { TierProvider } from '@/components/shared/TierProvider'
+import { OwnedStatusProvider } from '@/lib/ownedStatus'
 
 const DiscoverPage = lazyWithRetry(() => import('@/pages/DiscoverPage').then((m) => ({ default: m.DiscoverPage })))
 const SearchPage = lazyWithRetry(() => import('@/pages/SearchPage').then((m) => ({ default: m.SearchPage })))
@@ -29,21 +30,23 @@ export function App() {
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <TierProvider>
-          <HashRouter>
-            <Routes>
-              <Route element={<AppShell />}>
-                <Route index element={<Navigate to="/discover" replace />} />
-                <Route path="/discover" element={<DiscoverPage />} />
-                <Route path="/search" element={<SearchPage />} />
-                <Route path="/subscriptions" element={<SubscriptionsPage />} />
-                <Route path="/library" element={<LibraryPage />} />
-                <Route path="/stream" element={<StreamPage />} />
-                <Route path="/admin" element={<AdminPage />} />
-                <Route path="*" element={<Navigate to="/discover" replace />} />
-              </Route>
-            </Routes>
-          </HashRouter>
-          <PushQueuePanel />
+          <OwnedStatusProvider>
+            <HashRouter>
+              <Routes>
+                <Route element={<AppShell />}>
+                  <Route index element={<Navigate to="/discover" replace />} />
+                  <Route path="/discover" element={<DiscoverPage />} />
+                  <Route path="/search" element={<SearchPage />} />
+                  <Route path="/subscriptions" element={<SubscriptionsPage />} />
+                  <Route path="/library" element={<LibraryPage />} />
+                  <Route path="/stream" element={<StreamPage />} />
+                  <Route path="/admin" element={<AdminPage />} />
+                  <Route path="*" element={<Navigate to="/discover" replace />} />
+                </Route>
+              </Routes>
+            </HashRouter>
+            <PushQueuePanel />
+          </OwnedStatusProvider>
         </TierProvider>
         <Toaster
           theme="dark"

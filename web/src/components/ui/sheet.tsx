@@ -24,7 +24,7 @@ export function SheetContent({
         className={cn(
           // Mobile: smooth Bottom Sheet; Desktop (md+): crisp Right Drawer
           'fixed z-50 flex flex-col border-white/[0.09] bg-[#10141F]/95 backdrop-blur-2xl shadow-2xl shadow-black/70 focus:outline-none',
-          'inset-x-0 bottom-0 max-h-[88vh] rounded-t-2xl border-t animate-slide-bottom',
+          'inset-x-0 bottom-0 max-h-[88dvh] pb-[var(--safe-bottom)] md:pb-0 rounded-t-2xl border-t animate-slide-bottom',
           'md:inset-y-0 md:right-0 md:left-auto md:max-h-none md:w-[440px] md:rounded-t-none md:rounded-l-2xl md:border-t-0 md:border-l md:animate-slide-right',
           className,
         )}

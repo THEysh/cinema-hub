@@ -122,6 +122,7 @@ LEGACY_CAT_ALIASES = {
 _ADULT_PARENT_FALLBACK = {"115", "120", "445", "446"}
 
 _DB_LOCK = threading.RLock()
+_INITIALIZED_DBS: set[str] = set()
 _INGEST_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cat-ingest")
 _RE_4K = re.compile(r"(?:2160p|4k|uhd)", re.I)
 _RE_1080P = re.compile(r"1080[pi]", re.I)
@@ -138,9 +139,14 @@ def _connect(state_dir: str) -> sqlite3.Connection:
     path = db_path_for(state_dir)
     conn = sqlite3.connect(path, timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA synchronous=NORMAL")
-    _init_schema(conn)
+    if path not in _INITIALIZED_DBS:
+        with _DB_LOCK:
+            if path not in _INITIALIZED_DBS:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _init_schema(conn)
+                _INITIALIZED_DBS.add(path)
     return conn
 
 
@@ -1011,106 +1017,108 @@ def query_items(
     """毫秒级查询本地分类缓存（支持动态一级/二级分类与收藏），实时判定促销过期。"""
     now = float(now_fn()) if callable(now_fn) else time.time()
 
-    with _DB_LOCK:
-        conn = _connect(state_dir)
-        try:
-            spec = _resolve_category_spec(conn, cat_id)
-            if spec["adult"] and not include_adult:
-                raise PermissionError("当前处于纯净模式，无法访问成人分类")
+    conn = _connect(state_dir)
+    try:
+        spec = _resolve_category_spec(conn, cat_id)
+        if spec["adult"] and not include_adult:
+            raise PermissionError("当前处于纯净模式，无法访问成人分类")
 
-            norm_id = spec["id"]
-            where_sql, params = _spec_where_clause(spec)
-            clauses = [where_sql]
+        norm_id = spec["id"]
+        where_sql, params = _spec_where_clause(spec)
+        clauses = [where_sql]
 
-            if only_4k:
-                clauses.append("res = '4k'")
-            elif only_1080p:
-                clauses.append("res = '1080p'")
-            if only_sub:
-                clauses.append("sub_zh = 1")
+        if only_4k:
+            clauses.append("res = '4k'")
+        elif only_1080p:
+            clauses.append("res = '1080p'")
+        if only_sub:
+            clauses.append("sub_zh = 1")
 
-            kw = str(keyword or "").strip()
-            if kw:
-                like = f"%{kw}%"
-                clauses.append("(name LIKE ? OR small_descr LIKE ? OR labels_json LIKE ? OR adult_tag LIKE ?)")
-                params.extend([like, like, like, like])
+        kw = str(keyword or "").strip()
+        if kw:
+            like = f"%{kw}%"
+            clauses.append("(name LIKE ? OR small_descr LIKE ? OR labels_json LIKE ? OR adult_tag LIKE ?)")
+            params.extend([like, like, like, like])
 
-            if only_free:
-                clauses.append(
-                    "((mall_free_end_ts = -1 OR mall_free_end_ts >= ?) "
-                    "OR (discount IN ('FREE', '_2X_FREE') AND (discount_end_ts = 0 OR discount_end_ts >= ?)))"
-                )
-                params.extend([now, now])
-
-            sort_key = str(sort or "newest").strip().lower()
-            if sort_key == "seeders":
-                order_sql = "seeders DESC, created_ts DESC"
-            elif sort_key == "size":
-                order_sql = "size_bytes DESC, created_ts DESC"
-            else:
-                order_sql = "created_ts DESC, tid DESC"
-
-            full_where = " AND ".join(clauses)
-            lim = max(1, min(200, int(limit or 60)))
-            off = max(0, int(offset or 0))
-
-            prog = conn.execute(
-                "SELECT * FROM cat_progress WHERE cat_id = ?", (norm_id,)
-            ).fetchone()
-            base_where, base_params = _spec_where_clause(spec)
-            cached_count = int(
-                conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {base_where}", base_params).fetchone()[0] or 0
+        if only_free:
+            clauses.append(
+                "((mall_free_end_ts = -1 OR mall_free_end_ts >= ?) "
+                "OR (discount IN ('FREE', '_2X_FREE') AND (discount_end_ts = 0 OR discount_end_ts >= ?)))"
             )
+            params.extend([now, now])
 
-            if only_undownloaded and qb_tids:
-                all_rows = conn.execute(
-                    f"SELECT * FROM torrents WHERE {full_where} ORDER BY {order_sql}",
-                    params,
-                ).fetchall()
-                filtered_rows = [r for r in all_rows if r["tid"] not in qb_tids]
-                total_matched = len(filtered_rows)
-                page_rows = filtered_rows[off: off + lim]
+        if only_undownloaded and qb_tids:
+            tid_list = [str(t) for t in qb_tids if t]
+            if len(tid_list) <= 500:
+                ph = ",".join("?" for _ in tid_list)
+                clauses.append(f"tid NOT IN ({ph})")
+                params.extend(tid_list)
             else:
-                total_matched = int(
-                    conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {full_where}", params).fetchone()[0] or 0
-                )
-                page_rows = conn.execute(
-                    f"SELECT * FROM torrents WHERE {full_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    params + [lim, off],
-                ).fetchall()
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS _excl_tids (tid TEXT PRIMARY KEY)")
+                conn.execute("DELETE FROM _excl_tids")
+                conn.executemany("INSERT OR IGNORE INTO _excl_tids (tid) VALUES (?)", [(t,) for t in tid_list])
+                clauses.append("tid NOT IN (SELECT tid FROM _excl_tids)")
 
-            items = [_format_item(r, now, qb_tids=qb_tids, cat_path_fn=cat_path_fn) for r in page_rows]
-            loaded_pages = int(prog["loaded_pages"]) if prog else 0
-            total_pages = int(prog["total_pages"]) if prog else 0
-            total_count = int(prog["total_count"]) if prog else 0
-            last_sync_at = float(prog["last_sync_at"]) if prog else 0.0
-            stale_sec = max(0, int(now - last_sync_at)) if last_sync_at > 0 else 0
+        sort_key = str(sort or "newest").strip().lower()
+        if sort_key == "seeders":
+            order_sql = "seeders DESC, created_ts DESC"
+        elif sort_key == "size":
+            order_sql = "size_bytes DESC, created_ts DESC"
+        else:
+            order_sql = "created_ts DESC, tid DESC"
 
-            return {
-                "ok": True,
-                "cat_id": norm_id,
-                "parent_id": spec.get("parent_id"),
-                "only_fav": bool(spec.get("only_fav")),
-                "label": spec["label"],
-                "mode": spec["mode"],
-                "adult": spec["adult"],
-                "items": items,
-                "total": total_matched,
-                "limit": lim,
-                "offset": off,
-                "progress": {
-                    "cached_count": cached_count,
-                    "loaded_pages": loaded_pages,
-                    "total_pages": total_pages,
-                    "total_count": total_count,
-                    "has_more": total_pages <= 0 or loaded_pages < total_pages,
-                    "last_sync_at": last_sync_at,
-                    "stale": last_sync_at > 0 and stale_sec >= STALE_THRESHOLD_SEC,
-                    "stale_sec": stale_sec,
-                },
-            }
-        finally:
-            conn.close()
+        full_where = " AND ".join(clauses)
+        lim = max(1, min(200, int(limit or 60)))
+        off = max(0, int(offset or 0))
+
+        prog = conn.execute(
+            "SELECT * FROM cat_progress WHERE cat_id = ?", (norm_id,)
+        ).fetchone()
+        base_where, base_params = _spec_where_clause(spec)
+        cached_count = int(
+            conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {base_where}", base_params).fetchone()[0] or 0
+        )
+
+        total_matched = int(
+            conn.execute(f"SELECT COUNT(1) FROM torrents WHERE {full_where}", params).fetchone()[0] or 0
+        )
+        page_rows = conn.execute(
+            f"SELECT * FROM torrents WHERE {full_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            params + [lim, off],
+        ).fetchall()
+
+        items = [_format_item(r, now, qb_tids=qb_tids, cat_path_fn=cat_path_fn) for r in page_rows]
+        loaded_pages = int(prog["loaded_pages"]) if prog else 0
+        total_pages = int(prog["total_pages"]) if prog else 0
+        total_count = int(prog["total_count"]) if prog else 0
+        last_sync_at = float(prog["last_sync_at"]) if prog else 0.0
+        stale_sec = max(0, int(now - last_sync_at)) if last_sync_at > 0 else 0
+
+        return {
+            "ok": True,
+            "cat_id": norm_id,
+            "parent_id": spec.get("parent_id"),
+            "only_fav": bool(spec.get("only_fav")),
+            "label": spec["label"],
+            "mode": spec["mode"],
+            "adult": spec["adult"],
+            "items": items,
+            "total": total_matched,
+            "limit": lim,
+            "offset": off,
+            "progress": {
+                "cached_count": cached_count,
+                "loaded_pages": loaded_pages,
+                "total_pages": total_pages,
+                "total_count": total_count,
+                "has_more": total_pages <= 0 or loaded_pages < total_pages,
+                "last_sync_at": last_sync_at,
+                "stale": last_sync_at > 0 and stale_sec >= STALE_THRESHOLD_SEC,
+                "stale_sec": stale_sec,
+            },
+        }
+    finally:
+        conn.close()
 
 
 def mark_deleted(state_dir: str, tid: str) -> bool:

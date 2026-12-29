@@ -582,7 +582,7 @@ export function ResourcesSection() {
 
       {/* Inline Sticky Batch Control Bar (placed right below status filter bar for immediate visibility) */}
       {batchMode && (
-        <div className="sticky top-2 z-20 rounded-2xl border border-blue-500/35 bg-[#111624]/95 px-4 py-2.5 shadow-lg shadow-black/40 backdrop-blur-xl">
+        <div className="sticky top-[60px] z-20 rounded-2xl border border-blue-500/35 bg-[#111624]/95 px-4 py-2.5 shadow-lg shadow-black/40 backdrop-blur-xl">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="tnum font-semibold text-white">

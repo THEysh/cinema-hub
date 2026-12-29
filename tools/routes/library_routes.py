@@ -256,7 +256,7 @@ def handle_get(handler, path, qs, srv) -> bool:
                 _mc.poster_url(jid, width=400, quality=88),
                 headers=_mc.auth_headers(),
             )
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with srv.OPENER.open(req, timeout=5) as r:
                 data = r.read()
                 ct = r.headers.get("Content-Type") or "image/jpeg"
             handler._send(200, data, ct, cache="public, max-age=86400")
@@ -285,7 +285,7 @@ def handle_get(handler, path, qs, srv) -> bool:
                     _mc.poster_url(jf_fb, width=420, quality=88),
                     headers=_mc.auth_headers(),
                 )
-                with urllib.request.urlopen(jreq, timeout=5) as jr:
+                with srv.OPENER.open(jreq, timeout=5) as jr:
                     jdata = jr.read()
                     jct = jr.headers.get("Content-Type") or "image/jpeg"
                 if jdata:
@@ -366,11 +366,7 @@ def handle_post(handler, parsed, payload, srv) -> bool:
                 return True
             import subtitle_fetch as _sf
 
-            rec = None
-            for r in (srv.organizer.snapshot(limit=srv._LIB_MAX_ROWS, slim=False).get("recent") or []):
-                if r.get("src") == src:
-                    rec = r
-                    break
+            rec = srv.organizer.get_entry(src)
             if not rec:
                 handler._json({"ok": False, "error": "找不到该条目的入库记录"}, 200)
                 return True

@@ -48,22 +48,63 @@ export class ApiError extends Error {
   }
 }
 
+export interface ApiFetchInit extends RequestInit {
+  /** Timeout in milliseconds (default 30000; pass 0 to disable). */
+  timeoutMs?: number
+}
+
+const DEFAULT_API_TIMEOUT_MS = 30_000
+
 export async function apiFetch<T = unknown>(
   path: string,
-  init: RequestInit = {},
+  init: ApiFetchInit = {},
 ): Promise<T> {
-  const headers = new Headers(init.headers)
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: userSignal, ...restInit } = init
+  const headers = new Headers(restInit.headers)
   if (!headers.has('Accept')) headers.set('Accept', 'application/json')
   const tok = getAuthToken()
   if (tok && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${tok}`)
   }
 
-  const res = await fetch(apiUrl(path), {
-    credentials: 'same-origin',
-    ...init,
-    headers,
-  })
+  let controller: AbortController | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let timedOut = false
+  let effectiveSignal: AbortSignal | undefined = userSignal ?? undefined
+
+  if (timeoutMs > 0) {
+    controller = new AbortController()
+    const onUserAbort = () => controller?.abort()
+    if (userSignal) {
+      if (userSignal.aborted) {
+        controller.abort()
+      } else {
+        userSignal.addEventListener('abort', onUserAbort, { once: true })
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      controller?.abort()
+    }, timeoutMs)
+    effectiveSignal = controller.signal
+  }
+
+  let res: Response
+  try {
+    res = await fetch(apiUrl(path), {
+      credentials: 'same-origin',
+      ...restInit,
+      headers,
+      signal: effectiveSignal,
+    })
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError('请求超时，请检查网络或稍后重试', 408)
+    }
+    throw err
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 
   if (res.status === 401) {
     // Redirect to existing server login page on Web
@@ -104,10 +145,14 @@ export async function apiFetch<T = unknown>(
 export async function apiPost<T = unknown>(
   path: string,
   body?: unknown,
+  init: ApiFetchInit = {},
 ): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   return apiFetch<T>(path, {
+    ...init,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? '{}' : JSON.stringify(body),
   })
 }
@@ -115,14 +160,21 @@ export async function apiPost<T = unknown>(
 export async function apiPatch<T = unknown>(
   path: string,
   body?: unknown,
+  init: ApiFetchInit = {},
 ): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   return apiFetch<T>(path, {
+    ...init,
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? '{}' : JSON.stringify(body),
   })
 }
 
-export async function apiDelete<T = unknown>(path: string): Promise<T> {
-  return apiFetch<T>(path, { method: 'DELETE' })
+export async function apiDelete<T = unknown>(
+  path: string,
+  init: ApiFetchInit = {},
+): Promise<T> {
+  return apiFetch<T>(path, { ...init, method: 'DELETE' })
 }

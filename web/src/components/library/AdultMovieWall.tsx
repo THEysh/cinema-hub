@@ -400,6 +400,11 @@ export function AdultMovieWall({
     }
   }
 
+  const [renderLimit, setRenderLimit] = useState(60)
+  useEffect(() => {
+    setRenderLimit(60)
+  }, [searchQuery, activeActress, wallMode, sortBy, filtered.length])
+
   const selected: AdultMovieItem | null = useMemo(() => {
     if (!selectedRel) return null
     return allItems.find((it) => it.rel === selectedRel) || null
@@ -427,7 +432,8 @@ export function AdultMovieWall({
     setRescrapeCode(it.code)
   }
 
-  const closeModal = () => {
+  const closeModal = (skipHistoryBack?: unknown) => {
+    const skip = skipHistoryBack === true
     setSelectedRel(null)
     setPlayingRel(null)
     setPlayingTime(0)
@@ -435,10 +441,12 @@ export function AdultMovieWall({
     setRescrapeOpen(false)
     if (modalHistPushedRef.current) {
       modalHistPushedRef.current = false
-      try {
-        window.history.back()
-      } catch {
-        // ignore
+      if (!skip) {
+        try {
+          window.history.back()
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -456,6 +464,7 @@ export function AdultMovieWall({
     enabled: Boolean(selected && primaryVideo?.rel),
     staleTime: 600_000,
     retry: 1,
+    refetchInterval: (q) => (q.state.data?.generating && !q.state.data?.ready ? 2500 : false),
   })
 
   const fmtTimecode = (sec: number) => {
@@ -769,7 +778,7 @@ export function AdultMovieWall({
 
       {/* Poster Wall Grid (Actress Wall OR Movie Poster Wall) */}
       {moviesQ.isLoading ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
           {Array.from({ length: 12 }).map((_, i) => (
             <div key={i}>
               <Skeleton className="aspect-[2/3] w-full rounded-xl" />
@@ -805,7 +814,7 @@ export function AdultMovieWall({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
             {actressGroups.map((g) => (
               <button
                 key={g.name}
@@ -886,13 +895,14 @@ export function AdultMovieWall({
           )}
         </div>
       ) : (
+        <>
         <div
           className={cn(
-            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6',
+            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6',
             batchMode && 'pb-24',
           )}
         >
-          {filtered.map((it) => {
+          {filtered.slice(0, renderLimit).map((it) => {
             const checked = batchMode && selectedRels.has(it.rel)
             const tags = tagsMap.get(it.rel)
             return (
@@ -991,6 +1001,18 @@ export function AdultMovieWall({
             )
           })}
         </div>
+        {renderLimit < filtered.length && (
+          <div className="flex justify-center pt-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setRenderLimit((n) => n + 60)}
+            >
+              加载更多（已显示 {Math.min(renderLimit, filtered.length)} / {filtered.length}）
+            </Button>
+          </div>
+        )}
+        </>
       )}
 
       {/* JAV Detail Modal */}
@@ -1128,7 +1150,7 @@ export function AdultMovieWall({
                           onClick={() => {
                             setWallMode('actress')
                             setActiveActress(act)
-                            closeModal()
+                            closeModal(true)
                           }}
                           className="inline-flex items-center gap-1 rounded-full border border-rose-400/30 bg-rose-500/10 px-2.5 py-0.5 text-xs text-rose-200 hover:bg-rose-500/25 cursor-pointer"
                           title={`点击筛选「${act}」的全部影片`}
@@ -1207,7 +1229,7 @@ export function AdultMovieWall({
                       size="sm"
                       onClick={() => {
                         const targetRel = selected.rel
-                        closeModal()
+                        closeModal(true)
                         onOpenFolder(targetRel)
                       }}
                     >
@@ -1306,7 +1328,7 @@ export function AdultMovieWall({
                     )}
                   </div>
 
-                  {previewGridQ.isLoading ? (
+                  {previewGridQ.isLoading || previewGridQ.data?.generating ? (
                     <div className="flex aspect-video w-full flex-col items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0B0E16] text-xs text-slate-400">
                       <Loader2 className="h-5 w-5 animate-spin text-rose-400" />
                       <span>正在抽取 8×8（64 帧）时间轴拼图（首次约 4~8 秒，后续秒开）…</span>

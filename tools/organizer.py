@@ -8149,6 +8149,10 @@ def _org_recs():
     return [r for r in _SNAP["organized"].values() if isinstance(r, dict)]
 
 
+_PENDING_CACHE = {"ts": 0.0, "val": 0}
+_PENDING_CACHE_TTL = 8.0
+
+
 def snapshot(limit=500, slim=True):
     """入库记录 + 待入库数。
 
@@ -8164,41 +8168,47 @@ def snapshot(limit=500, slim=True):
     rows = _org_recs()
     rows.sort(key=lambda r: r.get("ts") or 0, reverse=True)
     ok = [r for r in rows if r.get("ok")]
-    pending = 0
-    try:
-        reg = set(cats())
-        roots = _root_cats()
-        roots_low = {r.lower() for r in roots}
-        for disk in DISKS:
-            dl_root = disk_dl_root(disk["id"])
-            for cat in list(cats()) + [""]:
-                base = os.path.join(dl_root, *cat.split("/")) if cat else dl_root
-                if not os.path.isdir(base):
-                    continue
-                for name in os.listdir(base):
-                    # 隐藏/内部目录与文件（如 .seed / .seed_vault / .trash / .DS_Store）绝不算待整理
-                    if name.startswith("."):
+    now_t = time.time()
+    if now_t - _PENDING_CACHE["ts"] < _PENDING_CACHE_TTL:
+        pending = _PENDING_CACHE["val"]
+    else:
+        pending = 0
+        try:
+            reg = set(cats())
+            roots = _root_cats()
+            roots_low = {r.lower() for r in roots}
+            for disk in DISKS:
+                dl_root = disk_dl_root(disk["id"])
+                for cat in list(cats()) + [""]:
+                    base = os.path.join(dl_root, *cat.split("/")) if cat else dl_root
+                    if not os.path.isdir(base):
                         continue
-                    if cat and f"{cat}/{name}" in reg:
-                        continue           # 子分类目录，不是条目
-                    if not cat and (name in roots or name.lower() in roots_low):
-                        continue
-                    if name in _SNAP["ignored"]:
-                        continue
-                    p = os.path.join(base, name)
-                    if p in _SNAP["organized"]:
-                        continue
-                    if os.path.isdir(p):
-                        if cat and _maybe_new_category(cat, name):
+                    for name in os.listdir(base):
+                        # 隐藏/内部目录与文件（如 .seed / .seed_vault / .trash / .DS_Store）绝不算待整理
+                        if name.startswith("."):
                             continue
-                        if _real_files(p):
-                            pending += 1
-                    else:
-                        # 散装文件只有本身是媒体文件才会被入库器整理，非媒体文件不计入待整理
-                        if not _is_junk(p) and _media_file_name(name):
-                            pending += 1
-    except OSError:
-        pass
+                        if cat and f"{cat}/{name}" in reg:
+                            continue           # 子分类目录，不是条目
+                        if not cat and (name in roots or name.lower() in roots_low):
+                            continue
+                        if name in _SNAP["ignored"]:
+                            continue
+                        p = os.path.join(base, name)
+                        if p in _SNAP["organized"]:
+                            continue
+                        if os.path.isdir(p):
+                            if cat and _maybe_new_category(cat, name):
+                                continue
+                            if _real_files(p):
+                                pending += 1
+                        else:
+                            # 散装文件只有本身是媒体文件才会被入库器整理，非媒体文件不计入待整理
+                            if not _is_junk(p) and _media_file_name(name):
+                                pending += 1
+        except OSError:
+            pass
+        _PENDING_CACHE["ts"] = now_t
+        _PENDING_CACHE["val"] = pending
     recent = [_enrich(r) for r in rows[:limit]]
     if slim:
         # 浅拷贝丢掉 files：_enrich 是原地改记录，直接 pop 会污染内存里的正式状态。

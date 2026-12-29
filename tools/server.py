@@ -4757,15 +4757,22 @@ def _adult_folder_summary(dir_path, rel_prefix):
 
 
 _ADULT_CODE_EXTRACT_RE = re.compile(r"\b([A-Za-z]{2,6})[-_ ]?(\d{3,5})\b")
+_ADULT_ORIG_IDX_CACHE = {"ts": 0.0, "val": None}
+_ADULT_ORIG_IDX_LOCK = threading.Lock()
+_ADULT_ORIG_IDX_TTL = 45.0
 
 
 def _adult_orig_name_index():
-    """从 organizer._state['organized'] 与 resources.db 构建原始种子/文件名索引。
+    """从 organizer._state['organized'] 与 resources.db 构建原始种子/文件名索引（45s 内存缓存）。
 
     organizer 整理成人片时会把文件重命名为干净的 `CODE.mp4`，导致磁盘文件名丢失
     `-UC / -U / -C / 4K / restored` 等规格后缀；此索引把目标目录、目标文件与番号
     反查回原始入库名，供片库前端解析「无码破解 / 中字 / 4K」等标签。
     """
+    now_t = time.time()
+    with _ADULT_ORIG_IDX_LOCK:
+        if _ADULT_ORIG_IDX_CACHE["val"] is not None and (now_t - _ADULT_ORIG_IDX_CACHE["ts"]) < _ADULT_ORIG_IDX_TTL:
+            return _ADULT_ORIG_IDX_CACHE["val"]
     by_dir = {}   # norm_dir -> list[str]
     by_file = {}  # norm_file -> list[str]
     by_code = {}  # UPPER_CODE -> list[str]
@@ -4840,7 +4847,11 @@ def _adult_orig_name_index():
     except Exception:
         pass
 
-    return by_dir, by_file, by_code
+    result = (by_dir, by_file, by_code)
+    with _ADULT_ORIG_IDX_LOCK:
+        _ADULT_ORIG_IDX_CACHE["ts"] = time.time()
+        _ADULT_ORIG_IDX_CACHE["val"] = result
+    return result
 
 
 def adult_fs_list(rel="", q="", show_all=False):
@@ -5527,6 +5538,7 @@ def _adult_delete_job(responder, rels):
         # 顺手清理 organized.json 中已失效的成人记录
         if deleted_paths:
             _adult_movies_cache_invalidate()
+            paths_changed()
             try:
                 snap = organizer.snapshot(limit=_LIB_MAX_ROWS, slim=False)
                 for rec in (snap.get("recent") or []):
@@ -6480,13 +6492,8 @@ def jf_find_item(title, year=""):
         "searchTerm": title, "Recursive": "true", "Limit": "20",
         "IncludeItemTypes": "Movie,Series", "Fields": "ProductionYear",
     })
-    try:
-        req = urllib.request.Request(
-            organizer.JF_URL + "/Items?" + qs,
-            headers={"Authorization": 'MediaBrowser Token="%s"' % organizer.JF_KEY})
-        with urllib.request.urlopen(req, timeout=4) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))
-    except Exception:                  # noqa: BLE001 —— Jellyfin 挂了就当没找到
+    d = _jf_api_get("/Items?" + qs, timeout=4)
+    if not d:
         return ""
     best, best_score = "", -1
     for it in (d or {}).get("Items") or []:
@@ -6544,28 +6551,39 @@ def jf_find_item_smart(title="", year="", tmdb_id="", kind="", media_path=""):
     elif kind_l in ("movie", "movies"):
         want_type = "Movie"
 
-    # 1) TMDB ID 精准匹配
+    # 1) TMDB ID 精准匹配（先查内存快照，未命中再按 AnyProviderIdEquals 精准查询，不再全量拉 5000 条）
     tid = str(tmdb_id or "").strip()
     if tid.isdigit():
         ck = "tmdb:%s:%s" % (want_type, tid)
         hit = _JF_ITEM.get(ck)
         if hit and now - hit[1] < _JF_CACHE_TTL:
             return hit[0]
-        qs = urllib.parse.urlencode({
-            "Recursive": "true",
-            "IncludeItemTypes": want_type or "Movie,Series",
-            "Fields": "ProviderIds,ProductionYear,Path",
-            "Limit": "5000",
-        })
-        d = _jf_api_get("/Items?" + qs)
         best = ""
-        for it in (d or {}).get("Items") or []:
-            pids = it.get("ProviderIds") or {}
-            it_tid = str(pids.get("Tmdb") or pids.get("tmdb") or "").strip()
-            if it_tid == tid:
-                best = str(it.get("Id") or "")
-                if not want_type or it.get("Type") == want_type:
-                    break
+        try:
+            for snap_it in (_jf_library_snapshot() or []):
+                if str(snap_it.get("tmdb_id") or "") == tid and snap_it.get("jf_id"):
+                    sk = str(snap_it.get("tmk") or snap_it.get("kind") or "").lower()
+                    if not want_type or (want_type == "Series" and sk == "tv") or (want_type == "Movie" and sk in ("movie", "movies")):
+                        best = str(snap_it["jf_id"])
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+        if not best:
+            qs = urllib.parse.urlencode({
+                "Recursive": "true",
+                "IncludeItemTypes": want_type or "Movie,Series",
+                "AnyProviderIdEquals": f"tmdb.{tid}",
+                "Fields": "ProviderIds,ProductionYear,Path",
+                "Limit": "20",
+            })
+            d = _jf_api_get("/Items?" + qs)
+            for it in (d or {}).get("Items") or []:
+                pids = it.get("ProviderIds") or {}
+                it_tid = str(pids.get("Tmdb") or pids.get("tmdb") or "").strip()
+                if it_tid == tid:
+                    best = str(it.get("Id") or "")
+                    if not want_type or it.get("Type") == want_type:
+                        break
         if best:
             if len(_JF_ITEM) > 500:
                 _JF_ITEM.clear()
@@ -7582,6 +7600,10 @@ def paths_changed():
     _EXIST_CACHE.clear()
     disk_set_drop()
     _jf_lib_invalidate()
+    _lib_swr_invalidate()
+    with _ADULT_ORIG_IDX_LOCK:
+        _ADULT_ORIG_IDX_CACHE["ts"] = 0.0
+        _ADULT_ORIG_IDX_CACHE["val"] = None
     _BADFILES.update({"at": 0.0, "val": None})
 
 
@@ -8770,6 +8792,9 @@ class Handler(BaseHTTPRequestHandler):
                     print(f"[find-helper] 入库事件已写账本：{_n} 条")
             except Exception as _exc:      # noqa: BLE001 账本坏了不影响入库
                 print(f"[find-helper] 入库事件写账本失败：{type(_exc).__name__}: {_exc}")
+            if added:
+                paths_changed()
+                _adult_movies_cache_invalidate()
             self._json({"ok": True, "count": len(added),
                         "pending": organizer.scan_pending(),
                         "dup": organizer.scan_duplicate(),
@@ -10596,10 +10621,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "old 和 new 都要给"}, 400)
                 return
             dry = bool(payload.get("dry"))
-            res = organizer.migrate_roots(old_root, new_root, dry=dry)
-            if not res.get("ok"):
-                self._json(res, 400)
-                return
             if not dry:
                 expect = payload.get("confirm")
                 if expect is not None:
@@ -10607,11 +10628,21 @@ class Handler(BaseHTTPRequestHandler):
                         expect_n = int(expect)
                     except (TypeError, ValueError):
                         expect_n = -1
-                    if expect_n != int(res.get("records") or 0):
+                    preview = organizer.migrate_roots(old_root, new_root, dry=True)
+                    if not preview.get("ok"):
+                        self._json(preview, 400)
+                        return
+                    actual_n = int(preview.get("records") or 0)
+                    if expect_n != actual_n:
                         self._json({"ok": False,
                                     "error": "可迁移的记录数变了（现在 %d 条），刷新预览再试"
-                                             % (res.get("records") or 0)}, 409)
+                                             % actual_n}, 409)
                         return
+            res = organizer.migrate_roots(old_root, new_root, dry=dry)
+            if not res.get("ok"):
+                self._json(res, 400)
+                return
+            if not dry:
                 paths_changed()
             self._json(res)
             return

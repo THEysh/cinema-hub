@@ -88,14 +88,16 @@ export function DownloadDrawer() {
   const jobsQ = useQuery({
     queryKey: ['jobs'],
     queryFn: api.jobs,
-    refetchInterval: open ? 3000 : 10000,
+    enabled: open,
+    refetchInterval: open ? 3000 : false,
     refetchIntervalInBackground: false,
   })
   // Real-time numeric total speeds from brush/status.qb
   const stQ = useQuery({
     queryKey: ['brush-status'],
     queryFn: api.brushStatus,
-    refetchInterval: open ? 4000 : 12000,
+    enabled: open,
+    refetchInterval: open ? 4000 : false,
     refetchIntervalInBackground: false,
   })
 

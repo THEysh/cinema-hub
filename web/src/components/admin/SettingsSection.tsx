@@ -795,7 +795,7 @@ export function SettingsSection() {
       />
 
       {dirty && (
-        <div className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-blue-500/35 bg-[#111520]/95 px-4 py-3 shadow-2xl backdrop-blur-md">
+        <div className="sticky bottom-[calc(68px+var(--safe-bottom))] md:bottom-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-blue-500/35 bg-[#111520]/95 px-4 py-3 shadow-2xl backdrop-blur-md">
           <div className="flex items-center gap-2 text-xs text-slate-200">
             <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
             <span>

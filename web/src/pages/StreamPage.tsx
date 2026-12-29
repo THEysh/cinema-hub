@@ -252,6 +252,7 @@ export function StreamPage() {
     queryKey: ['stream-overview', adultAllowed],
     queryFn: api.streamOverview,
     refetchInterval: (q) => ((q.state.data?.counts?.downloading || 0) > 0 ? 6000 : 15000),
+    refetchIntervalInBackground: false,
     staleTime: 3000,
   })
 
@@ -308,10 +309,20 @@ export function StreamPage() {
     ).catch(() => {})
   }, [rawItems, adultAllowed])
 
-  // 五态可播性探测（含对 waiting 状态的定期复测）
+  const probeInFlightRef = useRef<Set<string>>(new Set())
+  const unmountedRef = useRef(false)
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+    }
+  }, [])
+
+  // 五态可播性探测（有限并发 5 路；含对 waiting 状态的定期复测；不被 6 秒轮询打断丢条目）
   useEffect(() => {
     const toProbe = rawItems
       .filter((it) => {
+        if (probeInFlightRef.current.has(it.hash)) return false
         const cur = probeMap[it.hash]
         if (!probedHashesRef.current.has(it.hash)) return true
         // 正在等待首片的下载任务允许复测以自动变绿
@@ -320,23 +331,28 @@ export function StreamPage() {
       })
       .slice(0, 20)
     if (toProbe.length === 0) return
-    let cancelled = false
-    for (const it of toProbe) probedHashesRef.current.add(it.hash)
-    ;(async () => {
-      for (const it of toProbe) {
-        if (cancelled) break
-        try {
-          const r = await api.streamPlayable(it.hash)
-          if (!cancelled && r && r.status) {
-            setProbeMap((prev) => ({ ...prev, [it.hash]: r }))
+
+    const queue = [...toProbe]
+    for (const it of queue) probeInFlightRef.current.add(it.hash)
+    const workers = Math.min(5, queue.length)
+    for (let i = 0; i < workers; i++) {
+      void (async () => {
+        while (queue.length > 0 && !unmountedRef.current) {
+          const it = queue.shift()
+          if (!it) break
+          try {
+            const r = await api.streamPlayable(it.hash)
+            if (!unmountedRef.current && r && r.status) {
+              probedHashesRef.current.add(it.hash)
+              setProbeMap((prev) => ({ ...prev, [it.hash]: r }))
+            }
+          } catch {
+            // 单条失败不写入 probedHashesRef，下次轮询可自动重试
+          } finally {
+            probeInFlightRef.current.delete(it.hash)
           }
-        } catch {
-          // 静默忽略单条探测失败
         }
-      }
-    })()
-    return () => {
-      cancelled = true
+      })()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawItems])

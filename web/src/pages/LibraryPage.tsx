@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { Check, CheckSquare, Film, FolderOpen, LayoutGrid, Lock, RefreshCw, Search, Trash2, X } from 'lucide-react'
@@ -161,6 +161,16 @@ export function LibraryPage() {
       return (b.ts || 0) - (a.ts || 0)
     })
   }, [mediaGroups, kind, q, sortBy])
+
+  const [renderLimit, setRenderLimit] = useState(60)
+  useEffect(() => {
+    setRenderLimit(60)
+  }, [section, kind, q, sortBy])
+
+  const displayedMedia = useMemo(
+    () => filteredMedia.slice(0, renderLimit),
+    [filteredMedia, renderLimit],
+  )
 
   const portalUrls = resolvePortalUrls(portalQ.data)
 
@@ -448,7 +458,7 @@ export function LibraryPage() {
 
       {/* Main Content */}
       {libQ.isLoading ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
           {Array.from({ length: 12 }).map((_, i) => (
             <div key={i}>
               <Skeleton className="aspect-[2/3] w-full rounded-xl" />
@@ -480,13 +490,14 @@ export function LibraryPage() {
           当前分类下没有片库条目
         </div>
       ) : (
+        <>
         <div
           className={cn(
-            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6',
+            'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6',
             batchMode && 'pb-24',
           )}
         >
-          {filteredMedia.map((g) => {
+          {displayedMedia.map((g) => {
             const img = g.poster ? apiUrl(g.poster) : ''
             const checked = batchMode && selectedKeys.has(g.key)
             const mtags = mediaTagsMap.get(g.key)
@@ -510,6 +521,7 @@ export function LibraryPage() {
                       src={img}
                       alt={g.title}
                       loading="lazy"
+                      decoding="async"
                       className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
                     />
                   ) : (
@@ -596,6 +608,18 @@ export function LibraryPage() {
             )
           })}
         </div>
+        {displayedMedia.length < filteredMedia.length && (
+          <div className="flex justify-center pt-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setRenderLimit((n) => n + 60)}
+            >
+              加载更多（已显示 {displayedMedia.length} / {filteredMedia.length}）
+            </Button>
+          </div>
+        )}
+        </>
       )}
 
       <LibraryDetailModal

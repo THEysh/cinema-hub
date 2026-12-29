@@ -165,6 +165,49 @@ class RouteDispatchTests(unittest.TestCase):
         self.assertFalse(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": [rel], "pt": ["bogus"]}))
         self.assertFalse(server._play_ticket_ok("/api/adult/movies", {"rel": [rel], "pt": [tok]}))
 
+    def test_p0_known_mteam_tids_and_paths_changed_swr(self):
+        from routes import catalog_routes
+
+        # 1. _known_mteam_tids 正确读取 get_default_ledger() + _torrent_map_load()
+        fake_ledger = SimpleNamespace(
+            list_resources=lambda **kw: {
+                "items": [
+                    {"source_url": "mteam:123456"},
+                    {"mteam_tid": "654321"},
+                ]
+            }
+        )
+        fake_srv = SimpleNamespace(
+            resource_ledger=SimpleNamespace(get_default_ledger=lambda: fake_ledger),
+            _torrent_map_load=lambda: {"mt:999888": "deadbeef"},
+        )
+        tids = catalog_routes._known_mteam_tids(fake_srv)
+        self.assertEqual(tids, {"123456", "654321", "999888"})
+
+        # 2. paths_changed() 同步作废 _LIB_SWR_CACHE
+        with server._LIB_SWR_LOCK:
+            server._LIB_SWR_CACHE["ts"] = 999999999.0
+            server._LIB_SWR_CACHE["data"] = {"groups": [{"title": "stale"}]}
+        server.paths_changed()
+        with server._LIB_SWR_LOCK:
+            self.assertEqual(server._LIB_SWR_CACHE.get("ts", 0.0), 0.0)
+            self.assertIsNone(server._LIB_SWR_CACHE.get("data"))
+
+    def test_p0_preview_grid_non_blocking_enqueue(self):
+        h = _MockHandler()
+        enqueued = []
+        with patch.object(server, "_adult_resolve_file", return_value="/tmp/demo.mp4"), \
+             patch.object(server.jav_meta, "get_preview_sheet", return_value=None) as mock_get, \
+             patch.object(server.jav_meta, "enqueue_preview_sheet", side_effect=lambda p: enqueued.append(p)):
+            self.assertTrue(
+                adult_routes.handle_get(h, "/api/adult/preview_grid", {"rel": ["movies/a.mp4"]}, server)
+            )
+        mock_get.assert_called_once_with("/tmp/demo.mp4", cols=8, rows=8, generate=False)
+        self.assertEqual(enqueued, ["/tmp/demo.mp4"])
+        self.assertEqual(h.resp[0], 200)
+        self.assertTrue(h.resp[2]["generating"])
+        self.assertFalse(h.resp[2]["ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

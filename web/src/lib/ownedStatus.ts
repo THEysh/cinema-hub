@@ -1,6 +1,7 @@
-import { useCallback, useMemo } from 'react'
+import { createContext, createElement, useCallback, useContext, useMemo, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, type JobItem, type MetaItem, type SearchRow } from '@/lib/api'
+import { useTier } from '@/components/shared/TierProvider'
 
 export type OwnedKind =
   | 'downloading'
@@ -158,7 +159,24 @@ function pickHigher(a: OwnedBadgeInfo | undefined, b: OwnedBadgeInfo): OwnedBadg
   return KIND_PRIORITY[b.kind] > KIND_PRIORITY[a.kind] ? b : a
 }
 
-export function useOwnedStatus() {
+export interface OwnedStatusApi {
+  matchTorrent: (rowOrTitle: string | Partial<SearchRow>, meta?: Partial<MetaItem> | null) => OwnedBadgeInfo | null
+  matchGroup: (
+    rows: SearchRow[],
+    repMeta?: Partial<MetaItem> | null,
+    season?: number | null,
+  ) => GroupOwnedInfo
+  matchMedia: (
+    tmdbId?: number | string | null,
+    kind?: string | null,
+    inLibFlag?: boolean,
+  ) => OwnedBadgeInfo | null
+}
+
+const OwnedStatusContext = createContext<OwnedStatusApi | null>(null)
+
+function useOwnedStatusStore(): OwnedStatusApi {
+  const { adultAllowed } = useTier()
   const jobsQ = useQuery({
     queryKey: ['jobs'],
     queryFn: api.jobs,
@@ -177,6 +195,7 @@ export function useOwnedStatus() {
   const adultQ = useQuery({
     queryKey: ['adult-movies'],
     queryFn: api.adultMovies,
+    enabled: adultAllowed,
     staleTime: 180_000,
   })
 
@@ -552,5 +571,18 @@ export function useOwnedStatus() {
     return null
   }, [index])
 
-  return { matchTorrent, matchGroup, matchMedia }
+  return useMemo(() => ({ matchTorrent, matchGroup, matchMedia }), [matchTorrent, matchGroup, matchMedia])
+}
+
+export function OwnedStatusProvider({ children }: { children: ReactNode }) {
+  const value = useOwnedStatusStore()
+  return createElement(OwnedStatusContext.Provider, { value }, children)
+}
+
+export function useOwnedStatus(): OwnedStatusApi {
+  const ctx = useContext(OwnedStatusContext)
+  if (!ctx) {
+    throw new Error('useOwnedStatus must be used within OwnedStatusProvider')
+  }
+  return ctx
 }

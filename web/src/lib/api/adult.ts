@@ -126,6 +126,7 @@ export interface AdultMoviesResp {
 export interface AdultPreviewGridResp {
   ok: boolean
   ready: boolean
+  generating?: boolean
   image_url?: string
   duration?: number
   cols?: number

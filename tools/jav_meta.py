@@ -878,6 +878,7 @@ def get_fanart_path(code, refresh=False):
 # ---------------------------------------------------------------- 8×8 (64帧) 时间轴拼图预览
 PREVIEW_DIR = os.path.join(CACHE_DIR, "previews")
 _PREVIEW_LOCK = threading.Lock()
+_PREVIEW_GEN_SEM = threading.Semaphore(2)
 _PREVIEW_INFLIGHT: dict[str, threading.Event] = {}
 _PREVIEW_BG_Q: list[str] = []
 _PREVIEW_BG_SET: set[str] = set()
@@ -1046,13 +1047,14 @@ def get_preview_sheet(video_path: str, cols: int = 8, rows: int = 8, cell_w: int
         timestamps = [round(start_t + i * step, 1) for i in range(total)]
 
         frames = [None] * total
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="jav-sheet") as pool:
-            futs = {pool.submit(_extract_one_frame, video_path, sec, cell_w, cell_h): idx for idx, sec in enumerate(timestamps)}
-            for fut, idx in futs.items():
-                try:
-                    frames[idx] = fut.result()
-                except Exception:
-                    frames[idx] = None
+        with _PREVIEW_GEN_SEM:
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="jav-sheet") as pool:
+                futs = {pool.submit(_extract_one_frame, video_path, sec, cell_w, cell_h): idx for idx, sec in enumerate(timestamps)}
+                for fut, idx in futs.items():
+                    try:
+                        frames[idx] = fut.result()
+                    except Exception:
+                        frames[idx] = None
 
         if not any(f is not None for f in frames):
             return None

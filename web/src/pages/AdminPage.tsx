@@ -51,7 +51,7 @@ export function AdminPage() {
   const smartQ = useQuery({ queryKey: ['smart'], queryFn: api.smart, staleTime: 60_000 })
   const verQ = useQuery({ queryKey: ['system-version'], queryFn: () => api.systemVersion(true), staleTime: 30 * 60_000 })
   const resQ = useQuery({
-    queryKey: ['resources', 'issues', 'all', ''],
+    queryKey: ['resources-badge', 'issues'],
     queryFn: () => api.resources({ status: 'issues', limit: 1 }),
     staleTime: 30_000,
   })
