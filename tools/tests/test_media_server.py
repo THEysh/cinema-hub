@@ -76,6 +76,14 @@ class TestMediaServer(unittest.TestCase):
         em_sub = ms.EmbyClient("http://192.168.1.10:8096/emby", "secret_emby")
         self.assertEqual(em_sub.api_url("/Items?Limit=10"), "http://192.168.1.10:8096/emby/Items?Limit=10")
         self.assertEqual(em.stream_path("42"), "/emby/Videos/42/stream?static=true")
+        self.assertIn("/emby/Videos/42/stream.mp4?", em.stream_path("42", quality="720p"))
+        self.assertIn("maxWidth=1280", em.stream_path("42", quality="720p"))
+        self.assertIn("videoBitrate=4000000", em.stream_path("42", quality="720p"))
+        jf = ms.JellyfinClient("http://127.0.0.1:8096", "secret_jf")
+        self.assertEqual(jf.stream_path("abc"), "/Videos/abc/stream?static=true")
+        self.assertIn("/Videos/abc/stream.mp4?", jf.stream_path("abc", quality="1080p"))
+        self.assertIn("maxWidth=1920", jf.stream_path("abc", quality="1080p"))
+        self.assertIn("maxWidth=854", jf.stream_path("abc", quality="480p"))
         self.assertEqual(em.auth_headers().get("X-Emby-Token"), "secret_emby")
         self.assertEqual(
             em.web_item_url("http://192.168.1.10:8096", "42", "srv2"),

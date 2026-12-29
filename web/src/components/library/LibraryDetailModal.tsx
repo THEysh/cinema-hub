@@ -37,6 +37,14 @@ import { Badge } from '@/components/ui/badge'
 import { ModalShell } from '@/components/ui/ModalShell'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PlayerPicker } from '@/components/shared/PlayerPicker'
+import {
+  CopyStreamLinkButton,
+  applyQualityToPlayUrl,
+  getAvailableQualities,
+  inferSourceHeight,
+  qualityLabelOf,
+  type StreamQualityId,
+} from '@/components/shared/CopyStreamLinkButton'
 import { ManualMatchModal } from '@/components/library/ManualMatchModal'
 import { SubtitlePickerModal } from '@/components/library/SubtitlePickerModal'
 import { SubFormDrawer } from '@/components/subscriptions/SubFormDrawer'
@@ -90,6 +98,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
 
   const [deletingSrcs, setDeletingSrcs] = useState<Record<string, boolean>>({})
   const [epClickMode, setEpClickMode] = useState<'play' | 'copy'>('play')
+  const [epCopyQuality, setEpCopyQuality] = useState<StreamQualityId>('original')
   const [copiedUrlOk, setCopiedUrlOk] = useState(false)
 
   const startBackgroundDelete = (src: string) => {
@@ -291,8 +300,15 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
   const formatEpLabel = (s: number, e: number) =>
     `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')}`
 
-  const playTarget = async (opts?: { season?: number; episode?: number; forceCopy?: boolean }) => {
+  const playTarget = async (opts?: {
+    season?: number
+    episode?: number
+    forceCopy?: boolean
+    quality?: StreamQualityId
+  }) => {
     if (!group) return
+    const quality: StreamQualityId = opts?.quality || 'original'
+    const qLabel = qualityLabelOf(quality)
     const hasEp = opts?.season != null && opts?.episode != null
     const season = opts?.season
     const episode = opts?.episode
@@ -317,7 +333,7 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
 
     // 外部播放器模式 / 复制直链
     if (!group.jf_id) {
-      toast.error(`该影片尚未被 ${mediaName} 索引，暂无法生成原画直链`)
+      toast.error(`该影片尚未被 ${mediaName} 索引，暂无法生成直链`)
       return
     }
     const buildTarget = (): { kind: 'jf'; id: string; season?: number; episode?: number; title?: string } => {
@@ -337,17 +353,18 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
     }
 
     const playHint = hasEp
-      ? epLabel
+      ? `${epLabel}${quality !== 'original' ? ` · ${qLabel}` : ''}`
       : group.kind === 'tv' && defaultTvEp
-        ? formatEpLabel(defaultTvEp.season, defaultTvEp.episode)
-        : '原画'
+        ? `${formatEpLabel(defaultTvEp.season, defaultTvEp.episode)} · ${qLabel}`
+        : qLabel
 
-    // iOS Safari 同步快速路径：若直链已预取，直接在点击事件同步栈内复制（零 await）
+    // iOS Safari 同步快速路径：若直链已预取，直接在点击事件同步栈内按清晰度重写并复制（零 await）
     const target = buildTarget()
     if (opts?.forceCopy || extPlayer === 'copy_url') {
       const cachedUrl = getCachedPlayUrl(target)
       if (cachedUrl) {
-        const ok = copyTextSync(cachedUrl)
+        const finalUrl = applyQualityToPlayUrl(cachedUrl, quality)
+        const ok = copyTextSync(finalUrl)
         if (!hasEp && ok) {
           setCopiedUrlOk(true)
           window.setTimeout(() => setCopiedUrlOk(false), 2000)
@@ -361,8 +378,8 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
             action: {
               label: ok ? '再次复制' : '点此复制',
               onClick: () => {
-                const ok2 = copyTextSync(cachedUrl)
-                if (ok2) toast.success('已复制视频直链')
+                const ok2 = copyTextSync(finalUrl)
+                if (ok2) toast.success(`已复制 ${qLabel} 视频直链`)
               },
             },
           },
@@ -378,23 +395,25 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
       const res = await launchExternalPlayer(target, opts?.forceCopy ? 'copy_url' : extPlayer)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
       if (res.player === 'copy_url') {
-        if (!hasEp && res.copied) {
+        const finalUrl = res.url ? applyQualityToPlayUrl(res.url, quality) : ''
+        const copiedFinal = finalUrl && quality !== 'original' ? copyTextSync(finalUrl) : Boolean(res.copied)
+        if (!hasEp && copiedFinal) {
           setCopiedUrlOk(true)
           window.setTimeout(() => setCopiedUrlOk(false), 2000)
         }
         toast.success(
-          res.copied
+          copiedFinal
             ? `已复制 ${playHint} 视频直链，可粘贴至任意播放器打开`
             : `已生成 ${playHint} 视频直链（iOS 需点右侧按钮完成复制）`,
           {
-            duration: res.copied ? 4000 : 12000,
-            action: res.url
+            duration: copiedFinal ? 4000 : 12000,
+            action: finalUrl
               ? {
-                  label: res.copied ? '再次复制' : '点此复制',
+                  label: copiedFinal ? '再次复制' : '点此复制',
                   onClick: () => {
-                    const ok2 = copyTextSync(res.url!)
-                    if (ok2) toast.success('已复制视频直链')
-                    else copyPath(res.url!)
+                    const ok2 = copyTextSync(finalUrl)
+                    if (ok2) toast.success(`已复制 ${qLabel} 视频直链`)
+                    else copyPath(finalUrl)
                   },
                 }
               : undefined,
@@ -544,46 +563,17 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                     <PlayerPicker variant="button" />
                   )}
                   {group?.jf_id && (
-                    <Button
-                      variant="secondary"
-                      size="default"
-                      disabled={playingKey === 'main'}
-                      onClick={() => void playTarget({ forceCopy: true })}
+                    <CopyStreamLinkButton
+                      sourceHints={[...items.flatMap((it) => [it.src, it.target]), group.title]}
+                      loading={playingKey === 'main'}
+                      copied={copiedUrlOk}
                       title={
                         group.kind === 'tv' && defaultTvEp
-                          ? `复制 ${formatEpLabel(defaultTvEp.season, defaultTvEp.episode)} 原画视频直链，可粘贴到任意播放器打开`
-                          : '复制原画视频直链，可粘贴到任意播放器打开'
+                          ? `复制 ${formatEpLabel(defaultTvEp.season, defaultTvEp.episode)} 原画直链，或点右侧箭头选择清晰度`
+                          : '复制原画直链，或点右侧箭头选择清晰度'
                       }
-                      className={copiedUrlOk ? 'border-emerald-500/40 text-emerald-300' : undefined}
-                    >
-                      {playingKey === 'main' ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : copiedUrlOk ? (
-                        <Check className="h-4 w-4 text-emerald-400" />
-                      ) : (
-                        <Link2 className="h-4 w-4 text-sky-400" />
-                      )}
-                      {copiedUrlOk ? '已复制直链' : '复制直链'}
-                    </Button>
-                  )}
-                  {jellyfinUrl && group && group.jf_id && extPlayer !== 'web' && (
-                    <Button asChild size="default" variant="secondary">
-                      <a
-                        href={jfOpenUrl({
-                          jfId: group.jf_id,
-                          title: group.title,
-                          year: group.year,
-                          tmdbId: group.tmdb_id,
-                          kind: group.tmk || group.kind,
-                          path: items[0]?.target,
-                        })}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        <ExternalLink className="h-4 w-4" />
-                        在 {mediaName} 中打开
-                      </a>
-                    </Button>
+                      onCopy={(q) => void playTarget({ forceCopy: true, quality: q })}
+                    />
                   )}
                   <Button
                     variant="secondary"
@@ -660,7 +650,28 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                         点集复制直链
                       </button>
                     </div>
-                    {epClickMode === 'play' && <PlayerPicker variant="inline" />}
+                    {epClickMode === 'play' ? (
+                      <PlayerPicker variant="inline" />
+                    ) : (
+                      <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0E16] p-0.5 text-[11px]">
+                        {getAvailableQualities(
+                          inferSourceHeight([...items.flatMap((it) => [it.src, it.target]), group?.title]),
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setEpCopyQuality(opt.id)}
+                            className={`rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                              epCopyQuality === opt.id
+                                ? 'bg-sky-600/80 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   {missingInSeason.length > 0 && (
                     <span className="tnum rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
@@ -732,11 +743,12 @@ export function LibraryDetailModal({ group, jellyfinUrl, onClose }: LibraryDetai
                                 season: currentSeasonObj.season,
                                 episode: e,
                                 forceCopy: epClickMode === 'copy',
+                                quality: epClickMode === 'copy' ? epCopyQuality : 'original',
                               })
                             }
                             title={
                               epClickMode === 'copy'
-                                ? `已入库 · 点击复制 ${epLbl} 原画视频直链`
+                                ? `已入库 · 点击复制 ${epLbl} ${qualityLabelOf(epCopyQuality)}视频直链`
                                 : `已入库 · 用 ${extPlayer === 'web' ? mediaName : playerDisplayName(extPlayer)} 播放 ${epLbl}`
                             }
                             className="tnum group rounded-lg border border-emerald-500/40 bg-emerald-500/18 px-1.5 py-1.5 text-center text-xs font-medium text-emerald-200 transition-all hover:border-emerald-400/70 hover:bg-emerald-500/30 active:scale-95 cursor-pointer disabled:opacity-60"

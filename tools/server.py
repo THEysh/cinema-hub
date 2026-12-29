@@ -680,7 +680,11 @@ def _play_ticket_ok(path, qs):
     if not rec or rec[2] <= now:
         return False
     kind, target, _exp = rec
-    if kind == "adult" and (path == "/api/adult/file" or path.startswith("/api/adult/file/")):
+    if kind == "adult" and (
+        path == "/api/adult/file"
+        or path.startswith("/api/adult/file/")
+        or path == "/api/adult/stream"
+    ):
         rel = (qs.get("rel") or [""])[0]
         return bool(rel) and rel == target
     if kind == "jf" and (path == "/api/jf/stream" or path.startswith("/api/jf/stream/")):

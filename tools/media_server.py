@@ -35,6 +35,13 @@ _ADMIN_UID_TTL = 600.0
 # 合法的 Jellyfin (32位hex) 与 Emby (纯数字或短ID) 条目 ID
 ITEM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
+# 外部直链可选转码清晰度档位（默认原画 static=true，不转码）
+STREAM_QUALITY_PROFILES: Dict[str, Dict[str, int]] = {
+    "1080p": {"max_width": 1920, "video_bitrate": 8_000_000, "audio_bitrate": 192_000},
+    "720p": {"max_width": 1280, "video_bitrate": 4_000_000, "audio_bitrate": 160_000},
+    "480p": {"max_width": 854, "video_bitrate": 1_500_000, "audio_bitrate": 128_000},
+}
+
 
 def normalize_server_type(raw: Optional[str]) -> str:
     s = (raw or "").strip().lower()
@@ -203,9 +210,19 @@ class MediaServerClient:
             hdrs.update(extra)
         return hdrs
 
-    def stream_path(self, item_id: str) -> str:
+    def stream_path(self, item_id: str, quality: str = "") -> str:
         jid = urllib.parse.quote(str(item_id))
-        p = f"/Videos/{jid}/stream?static=true"
+        q = (quality or "").strip().lower()
+        prof = STREAM_QUALITY_PROFILES.get(q)
+        if prof:
+            p = (
+                f"/Videos/{jid}/stream.mp4?"
+                f"videoCodec=h264&audioCodec=aac&maxWidth={prof['max_width']}"
+                f"&videoBitrate={prof['video_bitrate']}&audioBitrate={prof['audio_bitrate']}"
+                f"&audioChannels=2"
+            )
+        else:
+            p = f"/Videos/{jid}/stream?static=true"
         prefix = self.api_prefix
         if prefix and not self.base_url.lower().endswith(prefix):
             return prefix + p

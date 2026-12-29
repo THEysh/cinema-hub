@@ -155,11 +155,13 @@ class RouteDispatchTests(unittest.TestCase):
             )
         self.assertEqual(h_l1.resp[0], 403)
 
-        # 2. L2 签发的单文件票据：仅放行对应 /api/adult/file* 且 rel 精确匹配，拒绝篡改路径或其他成人接口
+        # 2. L2 签发的单文件票据：仅放行对应 /api/adult/file* 与 /api/adult/stream 且 rel 精确匹配，拒绝篡改路径或其他成人接口
         rel = "movies/demo/VAGU-289.mp4"
         tok = server._issue_play_ticket("adult", rel)
         self.assertTrue(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": [rel], "pt": [tok]}))
+        self.assertTrue(server._play_ticket_ok("/api/adult/stream", {"rel": [rel], "pt": [tok], "q": ["720p"]}))
         self.assertFalse(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": ["movies/other.mp4"], "pt": [tok]}))
+        self.assertFalse(server._play_ticket_ok("/api/adult/stream", {"rel": ["movies/other.mp4"], "pt": [tok]}))
         self.assertFalse(server._play_ticket_ok("/api/adult/file/video.mp4", {"rel": [rel], "pt": ["bogus"]}))
         self.assertFalse(server._play_ticket_ok("/api/adult/movies", {"rel": [rel], "pt": [tok]}))
 

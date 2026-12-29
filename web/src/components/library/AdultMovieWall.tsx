@@ -30,7 +30,15 @@ import {
   waitAsyncJob,
   type AdultMovieItem,
 } from '@/lib/api'
-import { copyTextSafe, launchExternalPlayer, playerDisplayName, useExternalPlayer } from '@/lib/player'
+import {
+  copyTextSafe,
+  copyTextSync,
+  getCachedPlayUrl,
+  launchExternalPlayer,
+  playerDisplayName,
+  prefetchPlayUrl,
+  useExternalPlayer,
+} from '@/lib/player'
 import { cn, fmtBytes } from '@/lib/utils'
 import { parseAdultTags, parseAdultVideoTags, type ParsedAdultTags } from '@/lib/adultTags'
 import { loadRouteScroll, restoreScrollWhenReady, saveRouteScroll } from '@/lib/scrollMemory'
@@ -42,6 +50,12 @@ import { AdultVideoPlayer } from '@/components/library/AdultVideoPlayer'
 import { BatchActionBar } from '@/components/shared/BatchActionBar'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PlayerPicker } from '@/components/shared/PlayerPicker'
+import {
+  CopyStreamLinkButton,
+  applyQualityToPlayUrl,
+  qualityLabelOf,
+  type StreamQualityId,
+} from '@/components/shared/CopyStreamLinkButton'
 
 interface AdultMovieWallProps {
   searchQuery: string
@@ -461,17 +475,67 @@ export function AdultMovieWall({
     }
   }
 
-  const openExternal = async (rel: string, title: string, forcePlayer?: 'copy_url') => {
+  // 详情弹窗打开时后台预取首个视频直链，保证 iOS Safari 点任意清晰度均可同步零延迟复制
+  useEffect(() => {
+    const firstRel = selected?.videos?.[0]?.rel
+    if (!firstRel) return
+    void prefetchPlayUrl({ kind: 'adult', rel: firstRel })
+  }, [selected?.videos])
+
+  const openExternal = async (
+    rel: string,
+    title: string,
+    forcePlayer?: 'copy_url',
+    quality: StreamQualityId = 'original',
+  ) => {
     try {
       const target = forcePlayer || (extPlayer === 'web' ? 'vlc' : extPlayer)
+      const qLabel = qualityLabelOf(quality)
+      if (target === 'copy_url') {
+        const cached = getCachedPlayUrl({ kind: 'adult', rel })
+        if (cached) {
+          const finalUrl = applyQualityToPlayUrl(cached, quality)
+          const ok = copyTextSync(finalUrl)
+          toast.success(
+            ok
+              ? `已复制 ${qLabel} 播放直链，可粘贴至任意播放器打开`
+              : `已生成 ${qLabel} 播放直链，请点右侧按钮复制`,
+            {
+              duration: ok ? 4000 : 10000,
+              action: {
+                label: ok ? '再次复制' : '点此复制',
+                onClick: () => {
+                  const ok2 = copyTextSync(finalUrl)
+                  if (ok2) toast.success(`已复制 ${qLabel} 播放直链`)
+                  else copyPath(finalUrl)
+                },
+              },
+            },
+          )
+          return
+        }
+      }
       const res = await launchExternalPlayer({ kind: 'adult', rel, title }, target)
       if (!res.ok) return toast.error(res.error || '唤起外部播放器失败')
       if (res.player === 'copy_url') {
+        const finalUrl = res.url ? applyQualityToPlayUrl(res.url, quality) : ''
+        const copiedFinal = finalUrl && quality !== 'original' ? copyTextSync(finalUrl) : Boolean(res.copied)
         toast.success(
-          res.copied
-            ? '已复制原画播放直链，可粘贴至任意播放器打开'
-            : '已生成原画播放直链，请点右侧按钮复制',
-          { action: res.url ? { label: '再次复制', onClick: () => copyPath(res.url!) } : undefined },
+          copiedFinal
+            ? `已复制 ${qLabel} 播放直链，可粘贴至任意播放器打开`
+            : `已生成 ${qLabel} 播放直链，请点右侧按钮复制`,
+          {
+            action: finalUrl
+              ? {
+                  label: copiedFinal ? '再次复制' : '点此复制',
+                  onClick: () => {
+                    const ok2 = copyTextSync(finalUrl)
+                    if (ok2) toast.success(`已复制 ${qLabel} 播放直链`)
+                    else copyPath(finalUrl)
+                  },
+                }
+              : undefined,
+          },
         )
         return
       }
@@ -1112,15 +1176,12 @@ export function AdultMovieWall({
                       </Button>
                     )}
                     {selected.videos[0] && (
-                      <Button
-                        variant="secondary"
-                        size="default"
-                        onClick={() => openExternal(selected.videos[0].rel, `${selected.code} ${selected.title}`, 'copy_url')}
-                        title="复制原画视频直链，可粘贴到任意播放器打开"
-                      >
-                        <Copy className="h-4 w-4 text-sky-400" />
-                        复制直链
-                      </Button>
+                      <CopyStreamLinkButton
+                        sourceHints={[selected.videos[0].name, selected.videos[0].rel, selected.title]}
+                        onCopy={(q) =>
+                          void openExternal(selected.videos[0].rel, `${selected.code} ${selected.title}`, 'copy_url', q)
+                        }
+                      />
                     )}
                     {selected.videos.length > 0 && <PlayerPicker variant="inline" includeWeb={false} />}
 

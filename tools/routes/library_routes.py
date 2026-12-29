@@ -154,16 +154,19 @@ def handle_get(handler, path, qs, srv) -> bool:
         if not _ms.is_valid_item_id(jid) or not srv.organizer.JF_KEY:
             handler._send(404, "找不到视频", "text/plain; charset=utf-8", cache="no-store")
             return True
+        quality = (qs.get("q") or [""])[0].strip().lower()
+        is_transcode = quality in _ms.STREAM_QUALITY_PROFILES
         _mc = srv._media_client()
         u = urllib.parse.urlparse(srv.organizer.JF_URL)
         jhost = u.hostname or "jellyfin"
         jport = u.port or (443 if u.scheme == "https" else 8096)
         method = "HEAD" if getattr(handler, "_head", False) else "GET"
         hdrs = _mc.auth_headers()
-        for k in ("Range", "If-Range", "If-None-Match", "If-Modified-Since"):
-            v = handler.headers.get(k)
-            if v:
-                hdrs[k] = v
+        if not is_transcode:
+            for k in ("Range", "If-Range", "If-None-Match", "If-Modified-Since"):
+                v = handler.headers.get(k)
+                if v:
+                    hdrs[k] = v
         try:
             handler.connection.settimeout(srv.STREAM_PROXY_TIMEOUT)
         except OSError:
@@ -175,11 +178,13 @@ def handle_get(handler, path, qs, srv) -> bool:
         )
         headers_sent = False
         try:
-            conn.request(method, _mc.stream_path(jid), headers=hdrs)
+            conn.request(method, _mc.stream_path(jid, quality=quality), headers=hdrs)
             r = conn.getresponse()
             handler.send_response(r.status, r.reason)
             ct = (r.getheader("Content-Type") or "").strip()
-            if (not ct or ct.lower() == "application/octet-stream") and url_fname:
+            if (not ct or ct.lower() == "application/octet-stream") and is_transcode:
+                ct = "video/mp4"
+            elif (not ct or ct.lower() == "application/octet-stream") and url_fname:
                 ext_l = os.path.splitext(url_fname)[1].lower()
                 ct = {
                     ".mkv": "video/x-matroska",

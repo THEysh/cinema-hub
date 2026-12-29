@@ -159,6 +159,13 @@ def handle_get(handler, path, qs, srv) -> bool:
 
     if path == "/api/adult/stream":
         rel = (qs.get("rel") or [""])[0]
+        q_opt = (qs.get("q") or [""])[0].strip().lower()
+        _q_map = {
+            "1080p": (1920, "22", "8000k", "16000k", "192k"),
+            "720p": (1280, "23", "4000k", "8000k", "160k"),
+            "480p": (854, "25", "1500k", "3000k", "128k"),
+        }
+        max_w, crf_v, maxrate_v, bufsize_v, ab_v = _q_map.get(q_opt, (1920, "23", "", "", "128k"))
         try:
             start_sec = max(0.0, float((qs.get("t") or ["0"])[0] or 0))
         except (TypeError, ValueError):
@@ -189,10 +196,14 @@ def handle_get(handler, path, qs, srv) -> bool:
             cmd += [
                 "-i", fpath,
                 "-map", "0:v:0", "-map", "0:a:0?",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", crf_v,
                 "-pix_fmt", "yuv420p",
-                "-vf", "scale='min(1920,iw)':-2",
-                "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+                "-vf", f"scale='min({max_w},iw)':-2",
+            ]
+            if maxrate_v:
+                cmd += ["-maxrate", maxrate_v, "-bufsize", bufsize_v]
+            cmd += [
+                "-c:a", "aac", "-ac", "2", "-b:a", ab_v,
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4",
                 "pipe:1",
