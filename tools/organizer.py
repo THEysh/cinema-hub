@@ -806,23 +806,27 @@ def set_seed_aligner(fn):
     _seed_aligner = fn
 
 
-def _align_seed_after_organize(rec):
+def _align_seed_after_organize(rec, notify=True):
     """入库后把 qB 的落点对齐一次（后台线程，失败绝不影响入库）。"""
     if not isinstance(rec, dict) or not rec.get("ok"):
         return
-    try:
-        import notifier
-        title = str(rec.get("title") or os.path.basename(str(rec.get("src") or "")) or "新资源")
-        year = f" ({rec.get('year')})" if rec.get("year") else ""
-        kind = {"movie": "电影", "tv": "剧集", "adult": "成人"}.get(str(rec.get("kind") or ""), "影视")
-        n_files = len(rec.get("files") or [])
-        notifier.send(
-            "organize",
-            f"新片入库：{title}{year}",
-            f"分类：{kind}" + (f" · 入库 {n_files} 个文件" if n_files else ""),
-        )
-    except Exception:                              # noqa: BLE001
-        pass
+    # ★ 复扫去重：只有条目真的新增了文件（或首次入库）才推送。
+    #   以前每 120 秒的全量兜底复扫都会走到这里，给仍留在 downloads 的条目
+    #   反复发「新片入库」推送（用户侧表现为每两分钟推一次）。
+    if notify:
+        try:
+            import notifier
+            title = str(rec.get("title") or os.path.basename(str(rec.get("src") or "")) or "新资源")
+            year = f" ({rec.get('year')})" if rec.get("year") else ""
+            kind = {"movie": "电影", "tv": "剧集", "adult": "成人"}.get(str(rec.get("kind") or ""), "影视")
+            n_files = len(rec.get("files") or [])
+            notifier.send(
+                "organize",
+                f"新片入库：{title}{year}",
+                f"分类：{kind}" + (f" · 入库 {n_files} 个文件" if n_files else ""),
+            )
+        except Exception:                              # noqa: BLE001
+            pass
     if not _seed_aligner:
         return
     def _run():
@@ -6078,6 +6082,23 @@ def _media_file_name(name):
         VIDEO_EXT | AUDIO_EXT | EBOOK_EXT)
 
 
+def _record_changed(old, rec):
+    """这条记录相比台账里已有的那条，是否真的新增/变化了（决定是否推送与刷新）。
+
+    复扫同一批已入库条目时返回 False，避免每轮全量兜底扫描都重复推送
+    「新片入库」和重复刷新媒体库。首次入库、新增文件、目标路径变化返回 True。
+    """
+    if not isinstance(rec, dict) or not rec.get("ok"):
+        return False
+    if not (isinstance(old, dict) and old.get("ok")):
+        return True
+    old_to = {str(f.get("to") or "") for f in (old.get("files") or []) if isinstance(f, dict)}
+    new_to = {str(f.get("to") or "") for f in (rec.get("files") or []) if isinstance(f, dict)}
+    if new_to - old_to:
+        return True
+    return str(old.get("target") or "") != str(rec.get("target") or "")
+
+
 def _store_entry(key, rec, base_ts=None):
     """把一条刚算好的记录写进台账，但**不许拿旧基线覆盖别处的并发修改**。
 
@@ -6114,10 +6135,11 @@ def _store_entry(key, rec, base_ts=None):
                     print(f"[organizer] 记录「{os.path.basename(str(key))}」在此期间被别处改过，"
                           f"按现存版本并进 {len(add)} 个文件（不用旧列表覆盖）", flush=True)
                 return _state["organized"].get(key) or cur
+        notify = _record_changed(cur, rec)
         _state["organized"][key] = rec
         _save_state()
         _keep_seed_originals(key, rec)
-        _align_seed_after_organize(rec)
+        _align_seed_after_organize(rec, notify=notify)
         return rec
 
 
@@ -6838,7 +6860,9 @@ def _scan_category(cat, added, infer=False, disk_id="d1"):
             continue
         # ★ 第 86 轮：扫描这一轮的 `prev` 也是早先取的快照，写回同样要走「基线校验」
         _store_entry(path, rec, old.get("ts") if isinstance(old, dict) else None)
-        added.append(rec)
+        # 只有新增/变化的条目才算「新入库」，避免 120 秒全量复扫反复刷新媒体库与补字幕
+        if _record_changed(old, rec):
+            added.append(rec)
 
 
 _KEEP_LOG = {}
@@ -6957,7 +6981,7 @@ def scan_once(force=False):
                 if isinstance(old_rec, dict) and old_rec.get("ok") and not rec.get("ok"):
                     continue
                 _state["organized"][path] = rec
-                if rec.get("ok"):
+                if rec.get("ok") and _record_changed(old_rec, rec):
                     added.append(rec)
         pruned_ghosts = _prune_stale_failed_records()
         if added or pruned_ghosts:
